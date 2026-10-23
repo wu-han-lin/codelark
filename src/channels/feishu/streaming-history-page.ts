@@ -18,6 +18,8 @@ export function buildHistoryPage(
   let lastSourceItem = -1;
   while (next.historyItemOffset < history.length) {
     const source = history[next.historyItemOffset]!;
+    // 新用户输入开启新的展示页；runtime turn 和完整历史仍保持连续。
+    if (source.type === 'markdown' && source.role === 'user' && items.length > 0) break;
     const tool = source.type === 'tool_panel' ? source.tools[next.historyToolCallOffset] : undefined;
     if (source.type === 'tool_panel' && !tool) {
       next = { historyItemOffset: next.historyItemOffset + 1, historyToolCallOffset: 0, historyTextOffset: 0 };

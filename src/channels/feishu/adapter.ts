@@ -1321,7 +1321,8 @@ function buildStreamingCardRender(params: {
       tools, params.actionRows, params.chatId, params.metadata, historyItems);
     return { body, componentCount: countFeishuCardComponents(body), historyItems, tools };
   };
-  if (params.historyItems && (maxComponents !== Number.MAX_SAFE_INTEGER || params.historyTextOffset)) {
+  // 容量探测也遵守用户消息边界，不能把下一条输入计入当前卡片。
+  if (params.historyItems) {
     const page = buildHistoryPage(params.historyItems, {
       historyItemOffset, historyToolCallOffset, historyTextOffset: params.historyTextOffset,
     }, (items) => {
@@ -1336,9 +1337,7 @@ function buildStreamingCardRender(params: {
     return { ...render(page.items), historyItemOffset, historyToolCallOffset,
       historyTextOffset: params.historyTextOffset || 0, toolCallOffset, next: page.next, hasMore: page.hasMore };
   }
-  let result = render(params.historyItems
-    ? sliceStreamingHistoryItems(params.historyItems, historyItemOffset, historyToolCallOffset)
-    : undefined);
+  let result = render(undefined);
   // 无结构化历史的旧调用方仍使用原有工具列表裁剪规则。
   while (!params.historyItems && result.componentCount > maxComponents && toolCallOffset < params.tools.length) {
     toolCallOffset += 1;
@@ -1422,21 +1421,6 @@ function buildRenderedHistoryToolEventCounts(items: StreamingHistoryItem[] | und
 
 function renderedStreamingToolCount(state: FeishuCardState): number {
   return state.renderedToolEventCounts.stream_tool_1 || 0;
-}
-
-function sliceStreamingHistoryItems(
-  items: StreamingHistoryItem[],
-  historyItemOffset: number,
-  historyToolCallOffset: number,
-): StreamingHistoryItem[] {
-  const visible = items.slice(Math.max(0, historyItemOffset)).map((item) => (
-    item.type === 'tool_panel' ? { ...item, tools: item.tools.slice() } : { ...item }
-  ));
-  const first = visible[0];
-  if (first?.type === 'tool_panel' && historyToolCallOffset > 0) {
-    first.tools = first.tools.slice(historyToolCallOffset);
-  }
-  return visible;
 }
 
 function renderedHistoryContinuationCursor(
