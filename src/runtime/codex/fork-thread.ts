@@ -34,6 +34,21 @@ export function readCodexForkPrefix(filePath: string, threadId: string, signatur
   throw new Error('原始 Codex 历史中找不到该卡片的边界，未使用当前最新历史替代。');
 }
 
+/** A prefix is a standalone rollout, not another path for the registered source. */
+export function createCodexForkSnapshot(prefix: string, sourceThreadId: string): { threadId: string; content: string } {
+  const boundary = prefix.indexOf('\n');
+  const meta = JSON.parse(prefix.slice(0, boundary));
+  if (boundary < 0 || meta.type !== 'session_meta' || meta.payload?.id !== sourceThreadId) {
+    throw new Error('分叉快照缺少匹配的 Codex session_meta。');
+  }
+  const threadId = crypto.randomUUID();
+  meta.payload.id = threadId;
+  if ('session_id' in meta.payload) meta.payload.session_id = threadId;
+  // The copied JSONL is self-contained; it has no paginated storage in Codex's database.
+  delete meta.payload.history_mode;
+  return { threadId, content: `${JSON.stringify(meta)}${prefix.slice(boundary)}` };
+}
+
 export async function forkCodexThreadAtCheckpoint(options: {
   threadId: string;
   signature: string;
@@ -42,11 +57,12 @@ export async function forkCodexThreadAtCheckpoint(options: {
   const source = getCodexSessionByThreadId(options.threadId);
   if (!source) throw new Error('找不到卡片对应的本地 Codex 历史。');
   const prefix = readCodexForkPrefix(source.filePath, options.threadId, options.signature);
+  const snapshotHistory = createCodexForkSnapshot(prefix, options.threadId);
   const tempRoot = path.join(CODELARK_HOME, 'runtime', 'forks');
   fs.mkdirSync(tempRoot, { recursive: true, mode: 0o700 });
   const directory = fs.mkdtempSync(path.join(tempRoot, 'checkpoint-'));
-  const snapshot = path.join(directory, path.basename(source.filePath));
-  fs.writeFileSync(snapshot, prefix, { mode: 0o600 });
+  const snapshot = path.join(directory, path.basename(source.filePath).replace(options.threadId, snapshotHistory.threadId));
+  fs.writeFileSync(snapshot, snapshotHistory.content, { mode: 0o600 });
   try {
     const endpoint = await prepareCodexLocalAppServer({
       executable: resolveCodexCliExecutable({ requireInstalled: true }),
@@ -57,14 +73,16 @@ export async function forkCodexThreadAtCheckpoint(options: {
     try {
       // Fork from the immutable prefix, not the live source thread which may advance.
       const result = await client.request<{ thread: { id: string } }>('thread/fork', {
-        threadId: options.threadId,
+        threadId: snapshotHistory.threadId,
         path: snapshot,
         cwd: options.workingDirectory,
         persistExtendedHistory: true,
         deferGoalContinuation: true,
       });
       const threadId = result.thread?.id;
-      if (!threadId || threadId === options.threadId) throw new Error('Codex 未返回独立的分支 thread。');
+      if (!threadId || threadId === options.threadId || threadId === snapshotHistory.threadId) {
+        throw new Error('Codex 未返回独立的分支 thread。');
+      }
       await client.request('thread/unsubscribe', { threadId });
       return { threadId };
     } finally { client.close(); }
