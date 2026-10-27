@@ -205,7 +205,8 @@ run_worker() {
   if [ "$SKIP_TESTS" = "1" ]; then
     echo "[hot-update] npm test: skipped by --skip-tests"
   else
-    run_logged npm test
+    # 测试使用各自的 fake Codex；生产启动器只传给后续 Bridge 启动。
+    run_logged env -u CODELARK_CODEX_CLI_PATH npm test
   fi
 
   # Keep the user-facing executable on PATH in lockstep with the daemon built

@@ -1,11 +1,13 @@
 import '../../../setup/test-setup.js';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { it } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { FeishuAdapter } from '../../../../channels/feishu/adapter.js';
 import { buildHistoryPage } from '../../../../channels/feishu/streaming-history-page.js';
 import type { StreamingHistoryItem } from '../../../../domain/index.js';
 import { consumeMirrorRecords, type MirrorTurnStateHolder } from '../../../../bridge/mirror/turns.js';
+import { readCardForkCheckpoint } from '../../../../storage/card-fork-checkpoints.js';
 
 const user = (content: string): StreamingHistoryItem => ({ type: 'markdown', role: 'user', content });
 const answer = (content: string): StreamingHistoryItem => ({ type: 'markdown', role: 'assistant', content });
@@ -39,6 +41,7 @@ it('preserves long user input fragments before advancing to the next user', () =
 function fixture() {
   const cards = new Map<string, Record<string, any>>();
   const messages: string[] = [];
+  const messageIds: string[] = [];
   const adapter = new FeishuAdapter({
     id: 'user-boundary', provider: 'feishu', alias: 'test', enabled: true,
     config: { streamingEnabled: true },
@@ -63,7 +66,9 @@ function fixture() {
     im: { message: {
       create: async (payload: any) => {
         messages.push(JSON.parse(payload.data.content).data.card_id);
-        return { code: 0, data: { message_id: `message-${messages.length}` } };
+        const messageId = crypto.randomUUID();
+        messageIds.push(messageId);
+        return { code: 0, data: { message_id: messageId } };
       },
     } },
   };
@@ -79,8 +84,62 @@ function fixture() {
     }
     assert.fail('Card updates did not settle');
   };
-  return { adapter, internal, cards, messages, historyText, settle };
+  return { adapter, internal, cards, messages, messageIds, historyText, settle };
 }
+
+it('persists only sealed card boundaries, including duplicate native records and terminal history', async () => {
+  const { adapter, messageIds } = fixture();
+  const subscription: MirrorTurnStateHolder = { sessionId: 'fork-session', threadId: 'fork-thread', pendingTurn: null };
+  const base = { timestamp: '2026-10-27T10:00:00.000Z', turnId: 'fork-turn' };
+  const signature = (value: string) => crypto.createHash('sha1').update(value).digest('hex');
+  const updateHistory = (_: MirrorTurnStateHolder, turn: NonNullable<MirrorTurnStateHolder['pendingTurn']>) =>
+    adapter.onStreamHistory('fork-chat', turn.historyItems, turn.streamKey);
+  const hooks = { onStreamText: updateHistory, onHistoryCheckpoint: updateHistory };
+  consumeMirrorRecords(subscription, [
+    { ...base, signature: signature('user-a'), type: 'message', role: 'user', content: 'A' },
+    { ...base, signature: signature('event-a'), type: 'message', role: 'assistant', content: 'ANSWER-A' },
+    { ...base, signature: signature('response-a'), type: 'message', role: 'assistant', content: 'ANSWER-A' },
+  ], hooks);
+  const key = subscription.pendingTurn!.streamKey;
+  const firstId = await adapter.waitForStructuredStreamingUiMessageId('fork-chat', key);
+  assert.ok(firstId);
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'fork-chat', firstId), null);
+  const completed = consumeMirrorRecords(subscription, [
+    { ...base, signature: signature('user-b'), type: 'message', role: 'user', content: 'B' },
+    { ...base, signature: signature('answer-b'), type: 'message', role: 'assistant', content: 'ANSWER-B' },
+    { ...base, signature: signature('terminal-b'), type: 'task_complete', content: 'ANSWER-B' },
+  ], hooks);
+  assert.equal(await adapter.onStreamEnd('fork-chat', 'completed', completed[0]!.text, key), true);
+  assert.equal(messageIds.length, 2);
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'fork-chat', messageIds[0]!)?.signature, signature('response-a'));
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'fork-chat', messageIds[1]!)?.signature, signature('terminal-b'));
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'other-chat', messageIds[0]!), null);
+});
+
+it('does not checkpoint a failed final update', async () => {
+  const { adapter, internal, messageIds } = fixture();
+  const forkSource = { sessionId: 's', threadId: 't', signature: 'f'.repeat(40) };
+  adapter.onStreamHistory('failed-chat', [{ ...user('A'), forkSource }, { ...answer('B'), forkSource }], 'failed-turn');
+  await adapter.waitForStructuredStreamingUiMessageId('failed-chat', 'failed-turn');
+  internal.restClient.cardkit.v1.card.update = async () => ({ code: 999, msg: 'test rejection' });
+  await adapter.onStreamEnd('failed-chat', 'completed', '', 'failed-turn');
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'failed-chat', messageIds[0]!), null);
+});
+
+it('only checkpoints the final continuation of an oversized native record', async () => {
+  const { adapter, messageIds } = fixture();
+  const forkSource = { sessionId: 's', threadId: 't', signature: 'd'.repeat(40) };
+  const userSource = { ...forkSource, signature: 'c'.repeat(40) };
+  adapter.onStreamHistory('long-chat', [{ ...user('Long response'), forkSource: userSource },
+    { ...answer('complete-native-record '.repeat(1800)), forkSource }], 'long-turn');
+  assert.equal(await adapter.onStreamEnd('long-chat', 'completed', '', 'long-turn'), true);
+  assert.ok(messageIds.length > 2);
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'long-chat', messageIds[0]!)?.signature, userSource.signature);
+  for (const id of messageIds.slice(1, -1)) {
+    assert.equal(readCardForkCheckpoint(adapter.channelType, 'long-chat', id), null);
+  }
+  assert.equal(readCardForkCheckpoint(adapter.channelType, 'long-chat', messageIds.at(-1)!)?.signature, forkSource.signature);
+});
 
 it('creates separate cards for multiple users received together during card creation', async () => {
   const { adapter, messages, cards, historyText } = fixture();

@@ -23,6 +23,7 @@ import {
   handleHistoryCommand,
 } from './diagnostics.js';
 import { handleStopCommand } from './control.js';
+import { handleForkSessionCommand } from '../session/command-use-cases/fork-session.js';
 import { buildHelpCommandResponse } from './help.js';
 import {
   buildStartCommandResponse,
@@ -596,9 +597,7 @@ export async function handleBridgeCommand(
     case '/new': {
       if (!args.trim() && !msg.address.cloudDocument) {
         response = '创建群聊会话：请输入名称和工作目录。';
-        responseRichCard = buildNewSessionFormCard(commandBinding
-          ? getSessionWorkingDirectory(store.getSession(commandBinding.bridgeSessionId)) || ''
-          : getWorkspaceRoot());
+        responseRichCard = buildNewSessionFormCard(getWorkspaceRoot());
       } else {
         const result = await handleNewSessionCommand({
           adapter,
@@ -627,11 +626,16 @@ export async function handleBridgeCommand(
       break;
     }
 
+    case '/fork': {
+      const result = await handleForkSessionCommand({ adapter, msg, args, commandBinding, store });
+      response = result.response;
+      afterDelivery = result.afterDelivery;
+      break;
+    }
+
     case '/new-form':
       response = '创建群聊会话：如果没有看到表单，请直接发送 `/new <名称> <目录>`。';
-      responseRichCard = buildNewSessionFormCard(commandBinding
-        ? getSessionWorkingDirectory(store.getSession(commandBinding.bridgeSessionId)) || ''
-        : getWorkspaceRoot());
+      responseRichCard = buildNewSessionFormCard(getWorkspaceRoot());
       break;
 
     case EVERY_TASK_FORM_COMMAND:

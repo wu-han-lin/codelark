@@ -1426,7 +1426,7 @@ describe('bridge command e2e', () => {
     assert.equal(formCard?.form?.inputElementId, 'clk_input');
     assert.match(formCard?.form?.inputPlaceholder || '', /merge/);
     assert.equal(formCard?.form?.extraInputs?.[0]?.elementId, 'clk_path');
-    assert.equal(formCard?.form?.extraInputs?.[0]?.defaultValue, workDir);
+    assert.equal(formCard?.form?.extraInputs?.[0]?.defaultValue, os.homedir());
     const submitCallback = formCard?.form?.submitCallbackData;
     assert.ok(submitCallback);
 
@@ -1478,7 +1478,7 @@ describe('bridge command e2e', () => {
     assert.equal(formCard?.title, '创建群聊会话');
     assert.equal(formCard?.form?.inputElementId, 'clk_input');
     assert.equal(formCard?.form?.extraInputs?.[0]?.elementId, 'clk_path');
-    assert.equal(formCard?.form?.extraInputs?.[0]?.defaultValue, workDir);
+    assert.equal(formCard?.form?.extraInputs?.[0]?.defaultValue, os.homedir());
     const submitCallback = formCard?.form?.submitCallbackData;
     assert.ok(submitCallback);
 

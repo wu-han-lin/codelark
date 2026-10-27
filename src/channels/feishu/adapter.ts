@@ -81,6 +81,8 @@ import {
   type FeishuCardActionButton,
 } from './markdown.js';
 import { buildHistoryPage, type HistoryPageCursor } from './streaming-history-page.js';
+import { saveCardForkCheckpoint } from '../../storage/card-fork-checkpoints.js';
+import type { HistoryForkSource } from '../../domain/progress.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
 import {
   formatFooterClockTime,
@@ -164,6 +166,7 @@ interface FeishuCardState {
   renderedComponentCount: number;
   renderedPageNext?: HistoryPageCursor;
   renderedPageHasMore?: boolean;
+  renderedForkSource?: HistoryForkSource;
   desiredRevision: number;
   shadowRevision: number;
   shadowTrust: StreamingRemoteShadowTrust;
@@ -1344,6 +1347,12 @@ function buildStreamingCardRender(params: {
     result = render(undefined);
   }
   return { ...result, historyItemOffset, historyToolCallOffset, toolCallOffset };
+}
+
+function renderedForkSource(render: StreamingCardRenderResult): HistoryForkSource | undefined {
+  // A partial native record cannot be resumed without importing undisplayed content.
+  if (render.next?.historyTextOffset || render.next?.historyToolCallOffset) return undefined;
+  return render.historyItems?.findLast((item) => item.forkSource)?.forkSource;
 }
 
 function extractTerminalContextUsage(statusText: string | null | undefined): string {
@@ -3141,8 +3150,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const resolvedChatId = res?.data?.chat_id || chatId;
     const chatKind = normalizeFeishuChatKind(res?.data?.chat_mode);
     if (!chatKind) {
-      console.warn(`[feishu-adapter] Feishu chat ${chatId} returned no usable chat_mode; treating it as unavailable for startup reconciliation.`);
-      return null;
+      throw new Error(`Feishu chat ${chatId} returned no usable chat_mode; cannot determine whether the chat exists.`);
     }
     return {
       chatId: resolvedChatId,
@@ -3700,6 +3708,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         historyTextOffset: render.historyTextOffset,
         renderedPageNext: render.next,
         renderedPageHasMore: render.hasMore,
+        renderedForkSource: renderedForkSource(render),
         toolCallOffset: render.toolCallOffset,
         historyDriven: initialState?.historyDriven ?? false,
         thinking: initialState ? false : true,
@@ -4216,6 +4225,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         },
       }));
       assertFeishuApiOk(updateResult, 'card.update:rollover_static');
+      this.saveForkCheckpoint(state, state.renderedForkSource);
       this.markCardFlushSuccess(state);
     } catch (error) {
       this.markCardFlushFailure(state, error);
@@ -4434,6 +4444,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (renderedHistoryMatchesDesired(state, desiredHistory)) {
             state.renderedHistorySignature = historySignature;
             state.renderedHistoryItemCount = desiredRender.render.historyItems?.length || 0;
+            state.renderedForkSource = renderedForkSource(desiredRender.render);
           }
         },
       });
@@ -4563,6 +4574,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const plan = this.planStreamingSync(state, desiredRender);
     this.logStreamingSyncPlan(streamKey, state, plan);
     if (plan.kind === 'noop') {
+      state.renderedForkSource = renderedForkSource(desiredRender.render);
       state.perf.noopCount += 1;
       return;
     }
@@ -5137,6 +5149,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       state.perf.finalUpdateMs = Date.now() - updateStartedAt;
       assertFeishuApiOk(updateResult, 'card.update');
 
+      this.saveForkCheckpoint(state, renderedForkSource(finalRender));
+
       if (terminalReactionEmoji) {
         await this.addTerminalReaction(cardKey, state.messageId, terminalReactionEmoji);
       }
@@ -5599,6 +5613,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       state.historyTextOffset = render.historyTextOffset;
       state.renderedPageNext = render.next;
       state.renderedPageHasMore = render.hasMore;
+      state.renderedForkSource = renderedForkSource(render);
       if (render.hasMore) this.markCardFlushQueued(state);
       state.toolCallOffset = render.toolCallOffset;
       state.renderedToolSnapshots = state.historyDriven
@@ -5787,6 +5802,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
     state.consecutiveFlushFailures += 1;
     state.shadowTrust = 'unknown';
     state.nextFlushEarliestAt = now + this.getCongestedCardIntervalMs(state.consecutiveFlushFailures);
+  }
+
+  private saveForkCheckpoint(state: FeishuCardState, source: HistoryForkSource | undefined): void {
+    if (!source) return;
+    saveCardForkCheckpoint({ ...source, channelType: this.channelType, chatId: state.chatId, messageId: state.messageId });
   }
 
   private markCardFlushSuccess(state: FeishuCardState): void {
@@ -7228,6 +7248,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     const inbound: InboundMessage = {
       messageId: msg.message_id,
+      replyToMessageId: msg.parent_id,
       address,
       text: text.trim(),
       timestamp,

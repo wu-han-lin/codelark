@@ -261,7 +261,7 @@ describe('feishu-adapter structured streaming regions', () => {
     );
   });
 
-  it('treats a successful chat lookup without chat_mode as unavailable for startup archive cleanup', async () => {
+  it('rejects incomplete chat metadata instead of archiving its session', async () => {
     initBridgeTestContext();
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -281,9 +281,7 @@ describe('feishu-adapter structured streaming regions', () => {
       },
     };
 
-    const info = await adapter.getGroupChatInfo('oc_empty_mode');
-
-    assert.equal(info, null);
+    await assert.rejects(() => adapter.getGroupChatInfo('oc_empty_mode'), /no usable chat_mode/);
   });
 
   it('reuses the uploaded group avatar image key until the bot avatar URL changes', async () => {
@@ -2298,6 +2296,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const inbound = await adapter.consumeOne();
     assert.ok(inbound);
     assert.equal(inbound.text, '按这个窗口发');
+    assert.equal(inbound.replyToMessageId, 'card-parent-1');
     assert.equal(getCalls[0]?.path?.message_id, 'card-parent-1');
     assert.equal(getCalls[0]?.params?.card_msg_content_type, 'user_card_content');
     assert.match(inbound.contextText || '', /<quoted_message platform="feishu" message_id="card-parent-1" message_type="interactive">/);
