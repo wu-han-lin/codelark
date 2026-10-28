@@ -14,6 +14,8 @@ import { consumeMirrorRecords } from '../../../../bridge/mirror/turns.js';
 import type { InboundMessage, OutboundManualInput, OutboundMessage, RuntimeNoticeInfo, SendResult, StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../../../domain/index.js';
 import { JsonFileStore } from '../../../../storage/json-store.js';
 import { formatFooterClockTime } from '../../../../shared/progress/footer.js';
+import { buildFinalCardJson } from '../../../../channels/feishu/markdown.js';
+import type { BridgeMirrorRecord } from '../../../../runtime/contracts.js';
 
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -22,6 +24,92 @@ function createDeferred<T = void>() {
   });
   return { promise, resolve };
 }
+
+describe('concise mirror delivery', () => {
+  function setup() {
+    let enabled = true;
+    const adapter = new FakeMirrorFeishuAdapter();
+    const controller = createMirrorFeedbackController({
+      getAdapter: () => adapter, getThreadTitle: () => 'Concise', getConciseMode: () => enabled,
+      getRuntimeTags: () => ['codex', 'effort:high', 'model:gpt-6-astra'],
+      nowIso: () => new Date().toISOString(), eventBatchLimit: 10, deliverResponse: async () => ({ ok: true }),
+    });
+    const subscription = createMirrorSubscription({ bindingId: 'b', sessionId: 's', channelType: 'feishu-default',
+      chatId: 'c', threadId: 'native', filePath: 'unused', lastDeliveredAt: null });
+    let serial = 0;
+    const consume = (...events: Partial<BridgeMirrorRecord>[]) => consumeMirrorRecords(subscription, events.map(e => ({
+      signature: (++serial).toString(16).padStart(40, '0'), timestamp: new Date().toISOString(),
+      content: '', type: 'message' as const, ...e,
+    })), controller.hooks);
+    return { adapter, controller, subscription, consume, setEnabled: (value: boolean) => { enabled = value; } };
+  }
+
+  it('keeps one progress row, counts IDs once, hides all intermediate content, and retains the final fork boundary', async () => {
+    const { adapter, controller, subscription, consume } = setup();
+    consume({ type: 'task_started', turnId: 't1' }, { role: 'user', content: 'PRIVATE_PROMPT' },
+      { role: 'commentary', content: 'PRIVATE_PROGRESS' },
+      { type: 'reasoning', reasoningKind: 'summary', content: 'PRIVATE_THOUGHT' },
+      { type: 'tool_started', toolId: 'a', toolName: 'shell', toolInput: { command: 'PRIVATE_COMMAND' } },
+      { type: 'tool_finished', toolId: 'a', toolName: 'shell', content: 'PRIVATE_OUTPUT' },
+      { type: 'tool_started', toolId: 'b', toolName: 'read' },
+      { type: 'context_usage', contextUsage: { modelContextWindow: 240_000, lastTokenUsage: { inputTokens: 84_000, outputTokens: 1000 } } });
+    assert.ok(subscription.pendingTurn!.historyItems.length > 3);
+    assert.equal(adapter.tools.length, 0);
+    assert.equal(adapter.tasks.length, 0);
+    assert.equal(adapter.texts.length, 0);
+    assert.match(JSON.stringify(adapter.histories.at(-1)), /工具调用 · 2 \(concise模式, 不可展开, \/concise off切回\)/);
+    assert.doesNotMatch(JSON.stringify([adapter.histories, adapter.statuses]), /PRIVATE_/);
+    assert.match(adapter.statuses.at(-1)!, /Context 84k.*↑84k/);
+    assert.match(JSON.stringify(adapter.metadata.at(-1)), /codex.*effort:high.*model:gpt-6-astra/);
+    const turns = consume({ role: 'assistant', content: 'FINAL_ONLY' }, { type: 'task_complete', content: 'FINAL_ONLY' });
+    assert.equal(turns[0]!.forkSource!.signature, turns[0]!.signature);
+    assert.deepEqual(await controller.deliverMirrorTurns(subscription, turns), { deliveredCount: 1 });
+    assert.equal(adapter.streamEnds.at(-1)!.text, 'FINAL_ONLY');
+    assert.deepEqual(adapter.histories.at(-1), [{ type: 'markdown', role: 'assistant', content: 'FINAL_ONLY', forkSource: turns[0]!.forkSource }]);
+    const finalCard = buildFinalCardJson('FINAL_ONLY', [], [], { status: 'done', elapsed: '2s', context: 'Context 3k' },
+      'completed', [], 'c', adapter.metadata.at(-1)!.metadata, adapter.histories.at(-1));
+    assert.match(finalCard, /FINAL_ONLY/);
+    assert.match(finalCard, /工具调用 · 2/);
+    assert.match(finalCard, /Context 3k/);
+    assert.match(finalCard, /model:gpt-6-astra/);
+    assert.doesNotMatch(finalCard, /PRIVATE_|拼命工作|历史记录|collapsible_panel/);
+  });
+
+  it('keeps non-Feishu mirror delivery in full mode', () => {
+    const { subscription, consume } = setup();
+    subscription.channelType = 'telegram';
+    consume({ type: 'task_started' }, { role: 'commentary', content: 'VISIBLE_ELSEWHERE' });
+    assert.equal(subscription.pendingTurn?.concise, false);
+    const turns = consume({ type: 'task_complete', content: 'done' });
+    assert.equal(turns[0]?.concise, false);
+  });
+
+  it('pins mode for the current turn and restores full events on the next turn after off', async () => {
+    const { adapter, controller, subscription, consume, setEnabled } = setup();
+    consume({ type: 'task_started', turnId: 'one' }, { role: 'user', content: 'one' });
+    setEnabled(false);
+    consume({ role: 'commentary', content: 'HIDDEN' });
+    await controller.deliverMirrorTurns(subscription, consume({ type: 'task_complete', content: 'done' }));
+    assert.doesNotMatch(JSON.stringify(adapter.histories), /HIDDEN/);
+    consume({ type: 'task_started', turnId: 'two' }, { role: 'commentary', content: 'VISIBLE' },
+      { type: 'tool_started', toolId: 'c', toolName: 'read' });
+    assert.match(JSON.stringify(adapter.histories), /VISIBLE/);
+    assert.equal(adapter.tools.at(-1)![0]!.id, 'c');
+    assert.notEqual(adapter.metadata.at(-1)!.metadata.concise, true);
+  });
+
+  for (const status of ['error', 'interrupted', 'completed'] as const) it(`preserves ${status} without exposing commentary fallback`, async () => {
+    const { adapter, controller, subscription, consume } = setup();
+    consume({ type: 'task_started' }, { role: 'commentary', content: 'NOT_A_FINAL_ANSWER' },
+      { type: 'tool_started', toolId: 'a', toolName: 'read' });
+    const turns = consume({ type: status === 'interrupted' ? 'task_aborted' : 'task_complete',
+      ...(status === 'error' ? { isError: true, errorText: 'ACTUAL_FAILURE' } : {}) });
+    await controller.deliverMirrorTurns(subscription, turns);
+    const text = adapter.streamEnds.at(-1)!.text;
+    assert.doesNotMatch(text, /NOT_A_FINAL_ANSWER/);
+    assert.match(text, status === 'error' ? /ACTUAL_FAILURE/ : status === 'interrupted' ? /已停止/ : /未生成文字答复/);
+  });
+});
 
 class FakeMirrorFeishuAdapter extends BaseChannelAdapter {
   readonly channelType = 'feishu-default';

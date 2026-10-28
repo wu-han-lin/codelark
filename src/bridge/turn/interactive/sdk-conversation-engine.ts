@@ -116,6 +116,7 @@ export type OnRuntimeIdentity = (identity: {
 
 export interface ConversationResult {
   responseText: string;
+  finalResponseText?: string;
   outboundAttachments: OutboundAttachment[];
   outboundQuestions?: OutboundQuestion[];
   outboundPlatformMessages?: OutboundPlatformMessage[];
@@ -419,11 +420,13 @@ async function consumeStream(
     }
   };
 
+  let finalResponseText = '';
   try {
     await runtime.consumeSseEvents(stream, async (event: SSEEvent) => {
       if (options?.isCurrentTask?.() === false) return;
       switch (event.type) {
         case 'text':
+          finalResponseText += event.data;
           currentText += event.data;
           answerText += event.data;
           if (options?.onAnswerText) {
@@ -437,6 +440,7 @@ async function consumeStream(
           break;
 
         case 'text_snapshot':
+          finalResponseText = event.data;
           currentText = event.data;
           answerText = event.data;
           for (let index = contentBlocks.length - 1; index >= 0; index -= 1) {
@@ -453,6 +457,7 @@ async function consumeStream(
           break;
 
         case 'tool_use': {
+          finalResponseText = '';
           if (expandToolCalls && currentText.trim()) {
             contentBlocks.push({ type: 'text', text: currentText });
             currentText = '';
@@ -704,6 +709,7 @@ async function consumeStream(
         case 'result': {
           try {
             const resultData = JSON.parse(event.data);
+            if (typeof resultData.result === 'string') finalResponseText = resultData.result;
             if (['completed', 'failed', 'aborted'].includes(resultData.outcome)) outcome = resultData.outcome;
             if (resultData.usage) tokenUsage = resultData.usage;
             if (resultData.model && activeRuntime === 'codex') {
@@ -821,6 +827,7 @@ async function consumeStream(
 
     return {
       responseText,
+      finalResponseText: collectFinalResponseArtifacts(finalResponseText).text,
       outboundAttachments: dedupeOutboundAttachments(outboundAttachments),
       outboundQuestions,
       outboundPlatformMessages,

@@ -15,6 +15,8 @@ git 不要提交 `STATUS.md`
 - 除非用户明确要求，不要 push commit，不要 hot update 或 redeploy 本地 bridge。
 - 热更新测试默认使用独立 Bridge `dev-debug`，App ID `cli_aa361b62033adbe8`，CODELARK_HOME 为 `/home/tiger/.codelark-dev-debug`，CODEX_HOME 为 `/home/tiger/.codex-codelark-dev-debug`，工作台端口 4783；启动入口为 `/home/tiger/.codelark-dev-debug/run.sh`。部署前从目标实际进程和配置核对 App ID、CODELARK_HOME、工作台端口；找不到该实例或凭据时先询问位置，不得改用默认 Bridge 或 Air 实例。更新其他实例需要用户明确指定。
 - 新功能发布顺序：先在 dev-debug 对应的独立飞书应用部署并完成真实验证，通过后才热更新承载当前会话的 Bridge；不得直接在当前会话的应用上首测。用户已明确要求此发布流程。
+- 持久记忆（用户再次确认）：测试流程始终先 dev-debug，确认功能正常后再热更新当前 Bridge；任务已授权部署时，验证通过即可继续，无需重复确认。
+- 用户要求：真实飞书测试结束后主动解散本任务创建且已用完的测试群，保留本地验收证据；已有明确清理授权无需再次确认。逐个核对创建记录，不清理无关或仍在使用的群；解散权限不足时报告具体应用/身份/scope并给直接授权链接，不静默保留。
 - 工作完成后，代码变更仍应提交到本地 git；同一功能阶段的 follow-up 应 amend 到同一个 commit，并且询问用户是否要merge回主分支。
 
 ### 动作要落盘

@@ -5027,6 +5027,29 @@ describe('feishu-adapter structured streaming regions', () => {
     }]);
   });
 
+  it('recovers a concise card without restoring progress or the history panel', async () => {
+    const cards: any[] = [];
+    const adapter = new FeishuAdapter({ id: 'feishu', provider: 'feishu', enabled: true,
+      alias: '飞书', config: { appId: 'app-id', appSecret: 'app-secret', streamingEnabled: true } });
+    (adapter as any).restClient = { im: { message: { create: async (payload: any) => {
+      cards.push(JSON.parse(payload.data.content));
+      return { data: { message_id: 'concise-recovered' } };
+    } } } };
+    (adapter as any).pendingCardCreateStates.set('concise-recovery', {
+      metadata: { concise: true, title: 'Concise', tags: ['codex', 'effort:high', 'model:gpt-6-astra'], toolCallCount: 3 },
+      historyDriven: true,
+      historyItems: [{ type: 'markdown', role: 'assistant', content: 'FINAL_RECOVERED' }],
+      statusText: '已运行 10s',
+    });
+    assert.equal(await (adapter as any).recoverStructuredStream('concise-chat', 'concise-recovery', 'completed', 'FINAL_RECOVERED'), true);
+    assert.equal(cards.length, 1);
+    assert.match(JSON.stringify(cards), /FINAL_RECOVERED/);
+    assert.match(JSON.stringify(cards), /已运行 10s/);
+    assert.match(JSON.stringify(cards), /工具调用 · 3/);
+    assert.match(JSON.stringify(cards), /model:gpt-6-astra/);
+    assert.doesNotMatch(JSON.stringify(cards), /collapsible_panel|已完成|拼命工作中/);
+  });
+
   it('recovers invalid card id finalization with a structured card', async () => {
     const cardUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];

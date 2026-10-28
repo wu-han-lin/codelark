@@ -3032,6 +3032,7 @@ provider = "tmux"
         },
       });
 
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-kimi-auto-init-full-mode'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'first kimi tmux', 'incoming-kimi-tmux-auto-init-plain'));
 
       await waitForMirrorCondition(() => adapter.streamEvents.some((event) => (
@@ -3211,6 +3212,7 @@ provider = "tmux"
       assert.equal(getSessionKimiProviderToml(currentBinding.bridgeSessionId), 'tmux');
       assert.equal(getSessionWorkingDirectory(configuredSession), workDir);
 
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-kimi-runtime-full-mode'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'runtime command kimi prompt', 'incoming-kimi-runtime-message-plain'));
 
       await waitForMirrorCondition(() => adapter.streamEvents.some((event) => (
@@ -3352,6 +3354,7 @@ provider = "tmux"
       assert.equal(fs.realpathSync(session?.runtime?.kimi?.cwd || ''), fs.realpathSync(workDir));
       assert.match(adapter.sent.at(-1)?.text || '', /已切换到本地 Kimi Code 会话/);
 
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-kimi-bound-full-mode'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'continue bound kimi', 'incoming-kimi-bound-plain'));
 
       await waitForMirrorCondition(() => adapter.streamEvents.some((event) => (
@@ -3495,6 +3498,7 @@ provider = "tmux"
       assert.ok(binding);
       assert.equal(store.getSession(binding.bridgeSessionId)?.runtime?.activeRuntime, 'kimi');
 
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-kimi-question-full-mode'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'ask user from kimi', 'incoming-kimi-question-plain'));
 
       await waitForMirrorCondition(() => adapter.sent.some((message) => (

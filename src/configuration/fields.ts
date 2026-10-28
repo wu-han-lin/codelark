@@ -97,6 +97,14 @@ const sessionScopes = ['home', 'local', 'channel', 'session', 'env', 'cli'] as c
 
 export const configFields = [
   {
+    path: 'session.concise',
+    tomlPath: 'session.concise',
+    scopes: ['session'],
+    schema: z.boolean(),
+    commandAliases: ['/concise'],
+    defaultWriteScope: 'session',
+  },
+  {
     path: 'session.requireMention',
     tomlPath: 'session.require_mention',
     scopes: ['session'],

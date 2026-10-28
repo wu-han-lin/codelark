@@ -10,6 +10,7 @@ import type {
 } from '../../domain/index.js';
 import type { StructuredStreamingUiMetadata } from '../contracts.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
+import { conciseProgressText } from '../../shared/progress/concise.js';
 import { formatStreamTagLabel } from '../../shared/streaming-metadata.js';
 import {
   buildToolProgressBlocks,
@@ -1431,6 +1432,10 @@ function buildHistoryItemElement(
   elementId: string,
 ): Record<string, unknown> | null {
   const formatted = formatHistoryMarkdownContent(item);
+  if (item.variant === 'concise_progress') {
+    return { tag: 'markdown', content: `<font color='grey'>${formatted}</font>`,
+      text_size: DEFAULT_FEISHU_TOOL_CALL_CARD_STYLE.outerPanel.titleTextSize, element_id: elementId };
+  }
   if (item.collapseTitle) {
     return {
       tag: 'collapsible_panel', expanded: false,
@@ -1719,6 +1724,11 @@ export function buildFinalCardJson(
   metadata: StructuredStreamingUiMetadata = {},
   historyItems?: StreamingHistoryItem[],
 ): string {
+  if (metadata.concise) {
+    tasks = [];
+    tools = [];
+    footer ??= { status: '', elapsed: '' };
+  }
   const elements: Array<Record<string, unknown>> = [];
   const finalContextLine = historyItems
     ? text.trim().split(/\n+/).reverse().find((line) => /^Context:\s+/.test(line.trim()))?.trim() || ''
@@ -1750,6 +1760,11 @@ export function buildFinalCardJson(
 
   elements.push(...buildMetadataTagElements(metadata));
 
+  if (metadata.concise && metadata.toolCallCount !== undefined) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${conciseProgressText(metadata.toolCallCount)}</font>`,
+      text_size: DEFAULT_FEISHU_TOOL_CALL_CARD_STYLE.outerPanel.titleTextSize });
+  }
+
   // Main text content
   const renderOptions = { terminalStatus };
   const contentElements = (text.trim() || tools.length > 0 || Boolean(renderedHistoryItems?.length))
@@ -1760,7 +1775,10 @@ export function buildFinalCardJson(
   const taskMd = buildTaskProgressMarkdown(tasks, renderOptions);
 
   if (contentElements.length > 0) {
-    elements.push(...contentElements);
+    elements.push(...(metadata.concise
+      ? contentElements.flatMap((element) => element.element_id === 'stream_history'
+        ? element.elements as Array<Record<string, unknown>> : [element])
+      : contentElements));
   }
 
   // A history-driven provider may also append its terminal Context line to

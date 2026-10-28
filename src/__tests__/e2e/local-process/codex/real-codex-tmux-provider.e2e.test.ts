@@ -650,6 +650,7 @@ describe('real codex tmux provider e2e', () => {
 
     try {
       await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear real-codex-artifact ${workDir}`, 'incoming-artifact-new'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-artifact-full-mode'));
       await startTmuxProvider(adapter, store, address, 'incoming-artifact-provider');
       const turnPromise = _testOnly.handleMessage(
         adapter,

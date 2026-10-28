@@ -15,6 +15,7 @@
  */
 
 import crypto from 'crypto';
+import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
 import { canControlCustomerService, isCustomerServiceChat, parseTopicConversationId, resolveTopicAddress, topicConversationId, type TopicMessage } from './customer-service.js';
 import { isBridgeCommandText } from '../../bridge/command/aliases.js';
 import { editCustomerServiceMode, editCustomerServiceWhitelist, isCustomerServiceManagementCommand } from './customer-service-admin.js';
@@ -1269,12 +1270,20 @@ function buildStreamingCardBody(
   }
 
   const header = buildCardTitleHeader(normalizedMetadata, { tagElementPrefix: 'streaming_tag' });
+  if (normalizedMetadata.concise) {
+    // Keep the history container ID so incremental updates target the same column.
+    const index = elements.findIndex((element) => element.element_id === 'stream_history');
+    if (index >= 0) elements[index] = {
+      tag: 'column_set', columns: [{ tag: 'column', width: 'weighted', weight: 1,
+        element_id: 'stream_history', elements: elements[index]!.elements }],
+    };
+  }
   return {
     schema: '2.0',
     config: {
       streaming_mode: true,
       wide_screen_mode: true,
-      summary: { content: '思考中...' },
+      summary: { content: normalizedMetadata.concise ? conciseProgressText(normalizedMetadata.toolCallCount ?? 0) : '思考中...' },
     },
     ...(header ? { header } : {}),
     body: {
@@ -1814,6 +1823,8 @@ function cardActionRowsSignature(actionRows: FeishuCardActionButton[][]): string
 
 function normalizeStreamMetadata(metadata: StructuredStreamingUiMetadata = {}): StructuredStreamingUiMetadata {
   return {
+    ...(metadata.concise !== undefined ? { concise: metadata.concise } : {}),
+    ...(metadata.toolCallCount !== undefined ? { toolCallCount: metadata.toolCallCount } : {}),
     title: metadata.title?.trim() || undefined,
     tags: (metadata.tags || []).map((tag) => tag.trim()).filter(Boolean).slice(0, 6),
     template: metadata.template || 'blue',
@@ -3663,15 +3674,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
           ...actionSummary,
         });
       }
-      const initialRenderedHistoryItems = createInitialCardHistoryItems();
-      const initialContent = initialState?.content ?? '💭 Thinking...';
+      const initialMetadata = initialState?.metadata ?? this.pendingStreamMetadata.get(cardKey);
+      const concisePending = initialMetadata?.concise ? this.pendingCardCreateStates.get(cardKey) : undefined;
+      const initialRenderedHistoryItems = initialMetadata?.concise
+        ? concisePending?.historyItems ?? conciseProgressHistory(0)
+        : createInitialCardHistoryItems();
+      const initialContent = initialState?.content ?? (initialMetadata?.concise
+        ? concisePending?.text || conciseProgressText(0) : '💭 Thinking...');
       const initialTasksText = initialState?.tasksText ?? EMPTY_STREAMING_TASKS;
-      const initialStatusText = initialState?.statusText ?? INITIAL_STREAMING_STATUS;
+      const initialStatusText = initialState?.statusText ?? (initialMetadata?.concise
+        ? concisePending?.statusText || '已运行 0s' : INITIAL_STREAMING_STATUS);
       const initialTools = initialState?.toolCalls ?? [];
       const initialHistoryItems = initialState
         ? initialState.historyDriven ? initialState.historyItems : undefined
         : initialRenderedHistoryItems;
-      const initialMetadata = initialState?.metadata ?? this.pendingStreamMetadata.get(cardKey);
       const initialActionRows = initialState?.actionRows ?? actionRows;
       const render = buildStreamingCardRender({
         content: initialContent,
@@ -5948,6 +5964,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (!selected) return false;
 
     const { streamKey, state } = selected;
+    if (state.metadata?.concise) return true;
     state.injectedHistoryItems ||= [];
     const canonicalItems = state.historyItems.filter((item) => item.type !== 'agent_message_sent');
     const item: Extract<StreamingHistoryItem, { type: 'agent_message_sent' }> = {
@@ -6018,6 +6035,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
   onStreamMetadata(chatId: string, metadata: StructuredStreamingUiMetadata, streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
     this.updateCardMetadata(chatId, metadata, streamKey);
+    const key = this.resolveStreamKey(chatId, streamKey);
+    if (metadata.concise && !this.activeCards.has(key)) {
+      const pending = this.pendingCardCreateState(key);
+      pending.historyItems ??= conciseProgressHistory(0);
+      pending.historyDriven = true;
+    }
   }
 
   onStreamActions(chatId: string, actionRows: FeishuCardActionButton[][], streamKey?: string): void {
@@ -6092,7 +6115,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
           historyItems: recovery.history, ...recovery.cursor,
         });
         render.body.config = { wide_screen_mode: true };
-        const result = await this.sendStructuredMessage(chatId, 'interactive', JSON.stringify(render.body), undefined,
+        const cardJson = recovery.pending.metadata?.concise
+          ? buildFinalCardJson('', [], [], { status: '', elapsed: recovery.pending.statusText || '' },
+            status, [], chatId, recovery.pending.metadata, render.historyItems)
+          : JSON.stringify(render.body);
+        const result = await this.sendStructuredMessage(chatId, 'interactive', cardJson, undefined,
           crypto.createHash('sha256').update(`stream-recovery:${cardKey}:${recovery.page}`).digest('hex').slice(0, 32));
         if (!result.ok) throw new Error(result.error || 'Structured stream recovery failed');
         recovery.page += 1;

@@ -155,6 +155,7 @@ import {
   sessionCodexRuntimeOverridePatch,
 } from '../session/support.js';
 import { createConfigService } from '../../configuration/service.js';
+import { sessionUsesConcise } from '../session/concise.js';
 import {
   getGlobalDefaultChannelConfig,
   getGlobalRuntimeAgent,
@@ -2580,6 +2581,7 @@ function getMirrorAssistantLabel(_threadId: string, sessionId?: string): string 
 }
 
 const MIRROR_FEEDBACK = createMirrorFeedbackController({
+  getConciseMode: sessionUsesConcise,
   getAdapter: (channelType) => getState().adapters.get(channelType) || null,
   getThreadTitle: getMirrorThreadTitle,
   getRuntimeTags: getMirrorRuntimeTags,

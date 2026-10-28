@@ -1935,6 +1935,10 @@ model = "test-model"
       permissions: noopPermissions,
       lifecycle: noopLifecycle,
     });
+    const config = createConfigService({ migrate: false, env: {} });
+    for (const sessionId of ['session-1', 'session-kimi', 'session-claude', 'session-codex', 'session-kimi-stream-artifact']) {
+      config.set({ kind: 'session', sessionId }, { session: { concise: false } });
+    }
   });
 
   it('resolves the displayed model from the most specific available source', () => {
@@ -2215,6 +2219,7 @@ agent = "claude"
 
     assert.deepEqual(finalized, []);
     assert.deepEqual(subscription.pendingTurn, {
+      concise: false,
       startedAtMs: Date.parse('2026-03-25T08:00:00.000Z'),
       lastActivityAtMs: Date.parse('2026-03-25T08:00:00.000Z'),
       lastContentResponseAtMs: null,
@@ -2292,6 +2297,7 @@ agent = "claude"
       {
         streamKey: 'mirror:session-1:turn-1',
         userText: 'codex prompt',
+        concise: false,
         text: 'final answer',
         signature: 'complete',
         timestamp: '2026-03-25T08:00:03.000Z',
@@ -2372,6 +2378,7 @@ agent = "claude"
       assert.deepEqual(finalized, [
         {
           streamKey: 'mirror:session-kimi:turn-kimi',
+          concise: false,
           userText: 'kimi prompt',
           text: 'kimi final answer',
           signature: 'complete',
@@ -2856,6 +2863,7 @@ agent = "claude"
     assert.deepEqual(finalized, [
       {
         streamKey: 'mirror:session-1:2026-03-25T08:00:00.000Z',
+        concise: false,
         userText: 'codex prompt',
         text: 'final answer',
         signature: 'complete',
@@ -2957,6 +2965,7 @@ agent = "claude"
         streamKey: 'mirror:session-1:turn-1',
         userText: null,
         text: '',
+        concise: false,
         signature: 'complete',
         timestamp: '2026-03-25T08:00:03.000Z',
         startedAt: '2026-03-25T08:00:00.000Z',
@@ -2990,6 +2999,7 @@ agent = "claude"
     assert.deepEqual(finalized, []);
     assert.deepEqual(subscription.bufferedRecords, []);
     assert.deepEqual(subscription.pendingTurn, {
+      concise: false,
       startedAtMs: Date.parse('2026-03-25T08:00:00.000Z'),
       lastActivityAtMs: Date.parse('2026-03-25T08:00:00.000Z'),
       lastContentResponseAtMs: null,

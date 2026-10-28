@@ -95,6 +95,7 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/network',
   '/ui',
   '/require-at',
+  '/concise',
   '/whitelist',
   '/customer',
   '/model',

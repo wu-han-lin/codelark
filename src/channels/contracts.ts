@@ -40,6 +40,8 @@ export interface StructuredStreamingUiActionButton {
 }
 
 export interface StructuredStreamingUiMetadata {
+  concise?: boolean;
+  toolCallCount?: number;
   title?: string;
   tags?: string[];
   template?: 'blue' | 'wathet' | 'turquoise' | 'green' | 'yellow' | 'orange' | 'red' | 'carmine' | 'violet' | 'purple' | 'indigo' | 'grey';

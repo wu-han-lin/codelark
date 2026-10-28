@@ -18,6 +18,7 @@ import type {
   MirrorTurnHooks,
 } from './turns.js';
 import type { BridgeMirrorSubscription } from './subscription-state.js';
+import { conciseHistory, conciseProgressHistory, conciseTerminalText } from '../turn/concise.js';
 import { appendContextUsageCompactText } from '../../shared/progress/context-usage.js';
 import {
   stripOutboundArtifactBlocksForStreaming,
@@ -60,6 +61,7 @@ export interface MirrorStructuredStreamStatusConfig {
 }
 
 export interface MirrorFeedbackControllerDeps {
+  getConciseMode?(sessionId: string): boolean;
   getAdapter(channelType: string): BaseChannelAdapter | null | undefined;
   getThreadTitle(threadId: string, sessionId?: string, bindingId?: string): string | null | undefined;
   getRuntimeTags?(threadId: string, sessionId?: string, bindingId?: string): string[];
@@ -164,6 +166,19 @@ export function createMirrorFeedbackController(
 ): MirrorFeedbackController {
   const streamOwnerAdapters = new WeakMap<BridgeMirrorTurnState, BaseChannelAdapter>();
   const streamingArtifacts = new Map<string, StreamingArtifactDeliveryController>();
+
+  function usesConcise(subscription: BridgeMirrorSubscription, turn: BridgeMirrorTurnState | FinalizedBridgeMirrorTurn): boolean {
+    return turn.concise ??= getChannelProviderKey(subscription.channelType) === 'feishu'
+      && (deps.getConciseMode?.(subscription.sessionId) ?? false);
+  }
+
+  function pushConciseProgress(subscription: BridgeMirrorSubscription, turn: BridgeMirrorTurnState): void {
+    const adapter = getMirrorStreamingAdapter(subscription);
+    if (!adapter) return;
+    const target = createStreamTarget(subscription, turn, adapter);
+    pushStreamFeedbackHistory(target, conciseProgressHistory(turn.toolCalls.size));
+    pushMirrorStreamingStatus(subscription, turn);
+  }
 
   function getStreamingArtifactController(
     subscription: BridgeMirrorSubscription,
@@ -283,7 +298,9 @@ export function createMirrorFeedbackController(
     if (turnState.streamStarted && streamOwnerAdapters.get(turnState) === adapter) return;
 
     try {
-      adapter.onStreamMetadata?.(subscription.chatId, getMirrorStreamMetadata(subscription), turnState.streamKey);
+      const metadata = getMirrorStreamMetadata(subscription);
+      adapter.onStreamMetadata?.(subscription.chatId, usesConcise(subscription, turnState)
+        ? { ...metadata, concise: true } : metadata, turnState.streamKey);
       adapter.onMirrorStreamStart?.(subscription.chatId, turnState.streamKey);
       deps.onMirrorStreamStart?.(subscription, turnState);
       if (!adapter.onMirrorStreamStart) {
@@ -340,9 +357,9 @@ export function createMirrorFeedbackController(
     const statusText = formatStreamRuntimeStatus(
       Math.max(0, nowMs - startedAtMs),
       effectiveLastResponseAgeMs,
-      turnState.statusNote,
+      usesConcise(subscription, turnState) ? null : turnState.statusNote,
       turnState.contextUsage,
-      turnState.thinkingNote,
+      usesConcise(subscription, turnState) ? null : turnState.thinkingNote,
       nowMs,
     );
     if (turnState.lastStatusText === statusText) return;
@@ -385,6 +402,7 @@ export function createMirrorFeedbackController(
     subscription: BridgeMirrorSubscription,
     turnState: BridgeMirrorTurnState,
   ): void {
+    if (usesConcise(subscription, turnState)) { pushConciseProgress(subscription, turnState); return; }
     const adapter = getMirrorStreamingAdapter(subscription);
     if (!adapter) return;
     pushStreamFeedbackText(
@@ -406,6 +424,7 @@ export function createMirrorFeedbackController(
     subscription: BridgeMirrorSubscription,
     turnState: BridgeMirrorTurnState,
   ): void {
+    if (usesConcise(subscription, turnState)) { pushConciseProgress(subscription, turnState); return; }
     const adapter = getMirrorStreamingAdapter(subscription);
     if (!adapter) return;
     pushStreamFeedbackTools(
@@ -423,6 +442,7 @@ export function createMirrorFeedbackController(
     subscription: BridgeMirrorSubscription,
     turnState: BridgeMirrorTurnState,
   ): void {
+    if (usesConcise(subscription, turnState)) { pushConciseProgress(subscription, turnState); return; }
     const adapter = getMirrorStreamingAdapter(subscription);
     if (!adapter) return;
     pushStreamFeedbackTasks(
@@ -448,6 +468,11 @@ export function createMirrorFeedbackController(
     const adapter = getMirrorStreamingAdapter(subscription);
     const pendingTurn = subscription.pendingTurn;
     if (!adapter || !pendingTurn?.streamStarted) return;
+    if (usesConcise(subscription, pendingTurn)) {
+      adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+        toolCallCount: pendingTurn.toolCalls.size }, pendingTurn.streamKey);
+      adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseTerminalText('', status)), pendingTurn.streamKey);
+    }
     const streamedArtifactDelivery = streamingArtifacts.get(pendingTurn.streamKey);
     if (streamedArtifactDelivery) {
       streamingArtifacts.delete(pendingTurn.streamKey);
@@ -456,7 +481,7 @@ export function createMirrorFeedbackController(
     void finalizeStreamFeedback(
       createStreamTarget(subscription, pendingTurn, adapter),
       status,
-      getMirrorStreamingText(subscription, pendingTurn),
+      usesConcise(subscription, pendingTurn) ? conciseTerminalText('', status) : getMirrorStreamingText(subscription, pendingTurn),
     );
   }
 
@@ -474,8 +499,10 @@ export function createMirrorFeedbackController(
       streamingArtifacts.delete(turn.streamKey);
       return;
     }
+    const concise = usesConcise(subscription, turn);
     const fallbackRuntimeNotices: RuntimeNoticeInfo[] = [];
     for (const notice of turn.runtimeNotices || []) {
+      if (concise) { fallbackRuntimeNotices.push(notice); continue; }
       const delivered = pushStreamFeedbackNotice(
         {
           adapter,
@@ -509,7 +536,7 @@ export function createMirrorFeedbackController(
     const plainTextTitle = getMirrorPlainTextTitle(subscription, baseTitle);
     const responseParseMode = getFeedbackParseMode(subscription.channelType);
     const markdown = responseParseMode === 'Markdown';
-    const rawFinalResponse = assembleCodexFinalResponse({ text: turn.text });
+    const rawFinalResponse = assembleCodexFinalResponse({ text: concise ? turn.finalText ?? turn.text : turn.text });
     const attachments = streamedArtifactDelivery
       ? streamedArtifactDelivery.withoutDelivered(rawFinalResponse.attachments)
       : rawFinalResponse.attachments;
@@ -533,7 +560,7 @@ export function createMirrorFeedbackController(
         inputQuestionCount: questions.filter((question) => Boolean(question.input)).length,
       });
     }
-    const finalTurnText = terminalStatus === 'completed'
+    const finalTurnText = concise ? conciseTerminalText(cleanTurnText, terminalStatus) : terminalStatus === 'completed'
       ? appendContextUsageCompactText(cleanTurnText, turn.contextUsage)
       : cleanTurnText;
     const renderedStreamTextBase = formatMirrorMessage(
@@ -562,8 +589,9 @@ export function createMirrorFeedbackController(
     const renderedStreamText = turn.timedOut
       ? appendMirrorTimeoutNotice(renderedStreamTextBase || buildMirrorTitle(baseTitle, markdown), markdown)
       : renderedStreamTextBase;
-    const text = renderedText ? renderFeedbackText(renderedText, responseParseMode) : '';
-    const streamText = renderedStreamText || buildMirrorTitle(baseTitle, markdown);
+    const conciseText = turn.timedOut ? appendMirrorTimeoutNotice(finalTurnText, markdown) : finalTurnText;
+    const text = concise ? renderFeedbackText(conciseText, responseParseMode) : renderedText ? renderFeedbackText(renderedText, responseParseMode) : '';
+    const streamText = concise ? conciseText : renderedStreamText || buildMirrorTitle(baseTitle, markdown);
     const address = {
       channelType: subscription.channelType,
       chatId: subscription.chatId,
@@ -571,12 +599,19 @@ export function createMirrorFeedbackController(
 
     if (getChannelProviderKey(subscription.channelType) === 'feishu' && typeof adapter.onStreamEnd === 'function') {
       try {
+        if (concise) {
+          adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+            toolCallCount: turn.toolCallCount ?? 0 }, turn.streamKey);
+          // Replace the progress row, retaining the native boundary for reply-to-card forks.
+          adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseText, turn.forkSource), turn.streamKey);
+          adapter.onStreamText?.(subscription.chatId, conciseText, turn.streamKey);
+        }
         const streamMessageId = await resolveStructuredStreamingUiMessageId({
           adapter,
           chatId: subscription.chatId,
           streamKey: turn.streamKey,
         }) || undefined;
-        const streamFinalizeText = streamMessageId && !turn.timedOut ? '' : streamText;
+        const streamFinalizeText = !concise && streamMessageId && !turn.timedOut ? '' : streamText;
         const finalized = await finalizeStreamFeedback(
           {
             adapter,
@@ -703,9 +738,14 @@ export function createMirrorFeedbackController(
 
   return {
     hooks: {
-      onTurnStarted: deps.onMirrorTurnStarted,
+      onTurnStarted: (subscription, turnState) => {
+        usesConcise(subscription, turnState);
+        deps.onMirrorTurnStarted?.(subscription, turnState);
+        if (turnState.concise) pushConciseProgress(subscription, turnState);
+      },
       onStreamText: updateMirrorStreaming,
       onHistoryCheckpoint: (subscription, turnState) => {
+        if (usesConcise(subscription, turnState)) return;
         const adapter = getMirrorStreamingAdapter(subscription);
         if (!adapter) return;
         pushStreamFeedbackHistory(

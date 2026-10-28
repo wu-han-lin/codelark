@@ -17,6 +17,7 @@ import {
 } from '../../../channels/delivery/stream-feedback.js';
 import type { StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../../domain/index.js';
 import { appendContextUsageCompactText } from '../../../shared/progress/context-usage.js';
+import { conciseHistory, conciseProgressHistory, conciseTerminalText } from '../concise.js';
 import {
   buildStreamRuntimeStatus,
   formatStreamRuntimeStatus,
@@ -53,6 +54,7 @@ export interface InteractiveStreamFeedback {
 }
 
 export interface CreateInteractiveStreamUiControllerParams {
+  concise?: boolean;
   adapter: BaseChannelAdapter;
   channelType: string;
   chatId: string;
@@ -145,24 +147,47 @@ export function createInteractiveStreamUiController(
     ensureStarted: params.ensureStarted,
   };
   const baseFeedback = createInteractiveStreamFeedback(target);
+  const concise = params.concise === true;
+  let streamMetadata: StructuredStreamingUiMetadata = {};
+  const pushConciseProgress = () => {
+    baseFeedback.pushHistory(conciseProgressHistory(params.streamState.toolCalls.size));
+  };
   let hasStructuredContent = false;
   const feedback: InteractiveStreamFeedback = {
     ...baseFeedback,
     pushText(text) {
+      if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || Boolean(text.trim());
       baseFeedback.pushText(text);
     },
     pushHistory(items) {
+      if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || items.length > 0;
       baseFeedback.pushHistory(items);
     },
     pushTools(tools) {
+      if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || tools.length > 0;
       baseFeedback.pushTools(tools);
     },
     pushTasks(tasks) {
+      if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || tasks.length > 0;
       baseFeedback.pushTasks(tasks);
+    },
+    pushMetadata(metadata) {
+      streamMetadata = metadata;
+      return baseFeedback.pushMetadata(concise ? { ...metadata, concise: true } : metadata);
+    },
+    pushStatus(text) {
+      if (!concise) return baseFeedback.pushStatus(text);
+      pushConciseProgress();
+      const nowMs = params.nowMs();
+      return baseFeedback.pushStatus(formatStreamRuntimeStatus(
+        Math.max(0, nowMs - params.streamState.startedAtMs),
+        getVisibleStreamLastActivityAgeMs(params.streamState, nowMs, params.statusTiming),
+        null, params.streamState.contextUsage, null, nowMs,
+      ));
     },
   };
   const hasStreamingCards = typeof params.adapter.onStreamText === 'function';
@@ -276,9 +301,14 @@ export function createInteractiveStreamUiController(
       }
       if (hasStreamingCards && !streamUiFinalizeAttempted) {
         streamUiFinalizeAttempted = true;
-        const finalText = status === 'completed' || status === 'error'
+        const finalText = concise ? conciseTerminalText(params.normalizeFinalText(responseText), status) : status === 'completed' || status === 'error'
           ? appendContextUsageCompactText(responseText, params.streamState.contextUsage)
           : responseText;
+        if (concise) {
+          baseFeedback.pushMetadata({ ...streamMetadata, concise: true, toolCallCount: params.streamState.toolCalls.size });
+          baseFeedback.pushHistory(conciseHistory(finalText));
+          baseFeedback.pushText(finalText);
+        }
         params.taskState.streamFinalized = await feedback.finalize(
           status,
           params.normalizeFinalText(finalText),
@@ -287,6 +317,7 @@ export function createInteractiveStreamUiController(
       return params.taskState.streamFinalized;
     },
     shouldSkipTextDelivery() {
+      if (concise) return false;
       if (!hasStreamingCards) return false;
       if (!hasStructuredContent) return false;
       if (params.taskState.structuredStreamUiActive) return true;

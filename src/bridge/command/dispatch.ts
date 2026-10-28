@@ -47,6 +47,7 @@ import {
   handleUiCommand,
 } from './runtime-settings.js';
 import { handleRequireAtCommand } from './require-at.js';
+import { handleConciseCommand } from './concise.js';
 import {
   buildSettingsFields,
   buildSetCommandRichCard,
@@ -924,6 +925,11 @@ export async function handleBridgeCommand(
         args,
         markdown: responseParseMode === 'Markdown',
       });
+      break;
+    }
+
+    case '/concise': {
+      response = handleConciseCommand(msg, args);
       break;
     }
 

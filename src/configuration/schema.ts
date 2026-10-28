@@ -26,6 +26,7 @@ const positiveIntegerSchema = z.number().int().positive();
 const nonNegativeIntegerSchema = z.number().int().nonnegative();
 
 export const sessionConfigSchema = z.object({
+  concise: z.boolean().optional(),
   workspace: z.string(),
   requireMention: z.boolean().optional(),
   tmuxCaptureLines: positiveIntegerSchema,
@@ -172,6 +173,7 @@ export function tomlToConfigPatch(raw: unknown): ConfigPatch {
   if (root.schema_version !== undefined) patch.schemaVersion = root.schema_version as 2;
 
   const sessionPatch = copyDefined<NonNullable<ConfigPatch['session']>>(session, [
+    ['concise', 'concise'],
     ['workspace', 'workspace'],
     ['requireMention', 'require_mention'],
     ['tmuxCaptureLines', 'tmux_capture_lines'],
@@ -267,6 +269,7 @@ export function configToTomlShape(config: ConfigPatch): Record<string, unknown> 
   if (config.schemaVersion !== undefined) out.schema_version = config.schemaVersion;
   if (config.session) {
     out.session = {
+      ...(config.session.concise !== undefined ? { concise: config.session.concise } : {}),
       ...(config.session.workspace !== undefined ? { workspace: config.session.workspace } : {}),
       ...(config.session.requireMention !== undefined ? { require_mention: config.session.requireMention } : {}),
       ...(config.session.tmuxCaptureLines !== undefined ? { tmux_capture_lines: config.session.tmuxCaptureLines } : {}),

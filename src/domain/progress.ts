@@ -161,7 +161,7 @@ export type StreamingHistoryItem = (
       type: 'markdown';
       role: StreamingHistoryTextRole;
       content: string;
-      variant?: 'thinking_summary';
+      variant?: 'thinking_summary' | 'concise_progress';
       /** 展示超长工具详情或消息分段时使用的折叠标题。 */
       collapseTitle?: string;
       elementId?: string;

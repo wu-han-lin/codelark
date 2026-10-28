@@ -672,3 +672,25 @@ it('preserves a runtime-confirmed interrupted outcome without treating it as an 
   assert.equal(result.hasError, false);
   assert.equal(result.errorMessage, '');
 });
+
+for (const explicitResult of [false, true]) it(`separates the final SDK answer from pre-tool narration (explicit result=${explicitResult})`, async () => {
+  resetBridgeTestState();
+  const store = initBridgeTestContext();
+  const session = store.createSession('concise', 'test-model');
+  const binding = store.upsertChannelChat({ channelType: 'feishu', chatId: 'concise-sdk', bridgeSessionId: session.id });
+  const llm: LLMProvider = { streamChat() {
+    return new ReadableStream({ start(controller) {
+      controller.enqueue(sseEvent('text', 'BEFORE_TOOL'));
+      controller.enqueue(sseEvent('tool_use', { id: 'a', name: 'Bash', input: { command: 'pwd' } }));
+      controller.enqueue(sseEvent('tool_result', { tool_use_id: 'a', content: 'TOOL_OUTPUT' }));
+      controller.enqueue(sseEvent('text', 'FINAL_'));
+      controller.enqueue(sseEvent('text', 'ANSWER'));
+      controller.enqueue(sseEvent('result', explicitResult ? { result: 'AUTHORITATIVE_FINAL' } : {}));
+      controller.close();
+    } });
+  } };
+  const result = await processMessage(binding, 'work', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, createTestSdkConversationRuntime(store, llm));
+  assert.equal(result.finalResponseText, explicitResult ? 'AUTHORITATIVE_FINAL' : 'FINAL_ANSWER');
+  assert.match(result.responseText, /BEFORE_TOOL/);
+  assert.match(JSON.stringify(store.getMessages(session.id)), /BEFORE_TOOL/);
+});

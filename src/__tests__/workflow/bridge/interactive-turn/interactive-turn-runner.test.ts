@@ -42,11 +42,18 @@ function resolveTestInteractiveTurnEnvironment(
   address: InboundMessage['address'],
   messageId: string,
 ) {
-  return resolveInteractiveTurnEnvironment(address, messageId, {
+  const resolved = resolveInteractiveTurnEnvironment(address, messageId, {
     resolveBinding: (targetAddress) => router.resolve(targetAddress),
     getBridgeSession: (sessionId) => getBridgeContext().store.getSession(sessionId),
     codexThreadExists: (threadId) => Boolean(getCodexSessionByThreadIdSafe(threadId, 'interactive turn test classify')),
   });
+  // Existing fixtures exercise the full transcript mode; concise cases opt in explicitly.
+  const config = createConfigService({ migrate: false });
+  const sessionId = router.resolve(address).bridgeSessionId;
+  if (config.resolve('session.concise', { kind: 'session', sessionId }).source === 'defaults') {
+    config.set({ kind: 'session', sessionId }, { session: { concise: false } });
+  }
+  return resolved;
 }
 
 function resolveTestInteractiveTurnRuntimeSettings(channelType?: string) {
@@ -489,6 +496,33 @@ describe('interactive-turn runner', () => {
       },
       lifecycle: {},
     });
+  });
+
+  it('concise SDK turns hide progress text, count tools, retain permissions and replace progress with the answer', async () => {
+    const simulator = new ScriptedSessionSimulator('concise-sdk');
+    setSessionConfigToml(simulator.sessionId(), { session: { concise: true } });
+    simulator.adapter.streamEndResult = true;
+    await simulator.send({
+      messageId: 'concise-sdk-1', text: 'PRIVATE_USER', finalText: 'FINAL_SDK',
+      steps: [
+        ({ onPartialText, onThinkingNote, onToolEvent }) => {
+          onPartialText?.('PRIVATE_COMMENTARY'); onThinkingNote?.('PRIVATE_THOUGHT');
+          onToolEvent?.('one', 'Bash', 'running', { input: { command: 'PRIVATE_TOOL' } });
+          onToolEvent?.('one', 'Bash', 'complete', { output: 'PRIVATE_OUTPUT' });
+          assert.match(JSON.stringify(simulator.adapter.streamedHistories.at(-1)), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+          assert.doesNotMatch(JSON.stringify([simulator.adapter.streamedHistories, simulator.adapter.streamedTexts,
+            simulator.adapter.streamedTools, simulator.adapter.streamedStatuses]), /PRIVATE_/);
+        },
+        async ({ onPermissionRequest }) => { await onPermissionRequest?.({ permissionRequestId: 'concise-permission', toolName: 'Bash', toolInput: {} }); },
+      ],
+    });
+    assert.equal(simulator.forwardedPermissions.length, 1);
+    assert.equal(simulator.adapter.streamEnds.at(-1)!.text, 'FINAL_SDK');
+    assert.deepEqual(simulator.adapter.streamedHistories.at(-1), [{ type: 'markdown', role: 'assistant', content: 'FINAL_SDK' }]);
+    assert.equal(simulator.adapter.streamMetadata.at(-1)!.concise, true);
+    assert.equal(simulator.adapter.streamMetadata.at(-1)!.toolCallCount, 1);
+    assert.match((simulator.adapter.streamMetadata.at(-1)!.tags || []).join(' '), /codex/);
+    assert.equal(simulator.deliveredTexts.length, 0);
   });
 
   it('reads stream status timing from v2 config instead of legacy settings', () => {

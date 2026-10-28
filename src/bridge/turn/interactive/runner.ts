@@ -63,6 +63,7 @@ import {
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
+import { sessionUsesConcise } from '../../session/concise.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -290,6 +291,7 @@ export async function runInteractiveMessage(
     return buildFallbackInteractiveTurnDisplayInfo(targetBinding);
   });
   const runtimeSettings = deps.resolveInteractiveTurnRuntimeSettings(adapter.provider);
+  const concise = adapter.provider === 'feishu' && !msg.address.cloudDocument && sessionUsesConcise(binding.bridgeSessionId);
   const activeRuntime = getSessionActiveRuntime(initialSession) || 'codex';
   const isClaudeMirrorTurn = activeRuntime === 'claude' && resolveEffectiveClaudeProvider(initialSession, binding) !== 'sdk';
   const isProtocolTurn = activeRuntime === 'codex' && Boolean(initialSession?.runtime?.codex?.appServerEndpoint);
@@ -407,6 +409,7 @@ export async function runInteractiveMessage(
 
   const streamCfg = previewState ? runtimeSettings.stream : null;
   const previewOnPartialText = (previewState && streamCfg) ? (fullText: string) => {
+    if (concise) return;
     const ps = previewState!;
     const cfg = streamCfg!;
     if (ps.degraded) return;
@@ -466,6 +469,7 @@ export async function runInteractiveMessage(
   };
 
   const streamUi = createInteractiveStreamUiController({
+    concise,
     adapter,
     channelType: adapter.channelType,
     chatId: msg.address.chatId,
@@ -489,6 +493,7 @@ export async function runInteractiveMessage(
     recordSnapshot: deps.recordInteractiveStreamUiSnapshot,
   });
   const streamingArtifacts = !isRuntimeMirrorTurn
+    && !concise
     && !msg.address.cloudDocument
     && supportsOutboundArtifacts(adapter.provider)
     ? createStreamingArtifactDeliveryController({
@@ -795,7 +800,7 @@ export async function runInteractiveMessage(
       resolveDisplayInfo,
     });
     const finalResponsePlan = buildProcessFinalResponsePlan({
-      result,
+      result: concise ? { ...result, responseText: result.finalResponseText ?? result.responseText } : result,
       terminal: terminalAfterProcess,
       staleTaskNotice,
       aborted: taskAbort.signal.aborted,

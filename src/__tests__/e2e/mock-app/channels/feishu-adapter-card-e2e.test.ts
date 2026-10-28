@@ -583,6 +583,59 @@ describe('feishu adapter card e2e', () => {
     });
   });
 
+  it('defaults to one concise card and replaces progress with only the final answer', async () => {
+    resetBridgeTestState({ cleanCodexHome: true });
+    _testOnly.resetStateForTests();
+    createConfigService({ migrate: false, env: {} }).set(
+      { kind: 'home' }, { runtime: { codex: { provider: 'sdk', yoloMode: 'on' } } },
+    );
+    const calls: RecordedFeishuMessageCall[] = [];
+    const model = new ScriptedToolModelProvider({ steps: [
+      { type: 'text', text: 'PRIVATE_PREFACE' },
+      { type: 'reasoning', text: 'PRIVATE_THINKING' },
+      ...scriptedToolCall('read-1', 'Read', { path: 'PRIVATE_PATH' }, 'PRIVATE_OUTPUT'),
+      { type: 'delay', ms: 30 },
+      { type: 'text', text: 'FINAL_ANSWER' },
+      { type: 'result', data: {} },
+    ] });
+    initBridgeTestContext({ settings: makeBridgeSettings({ bridge_default_provider: 'sdk' }), llm: model });
+    const adapter = createRecordingFeishuAdapter(calls, { streamingEnabled: true });
+    registerAdapter(adapter);
+    (globalThis as unknown as Record<string, any>).__bridge_manager__.running = true;
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-concise-card-'));
+    const address = { channelType: 'feishu', chatId: 'chat-concise-card' } as const;
+    try {
+      await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear concise-card ${workDir}`, 'concise-clear'));
+      calls.length = 0;
+      await _testOnly.handleMessage(adapter, inboundMessage(address, 'PRIVATE_PROMPT', 'concise-prompt'));
+      assert.equal(model.lastError, null);
+      assert.equal(calls.filter(call => call.kind === 'card-create').length, 1);
+      assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_/);
+      assert.doesNotMatch(JSON.stringify(calls.filter(call => call.kind === 'card-create')), /Thinking|思考中|处理中/);
+      assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+      assert.doesNotMatch(JSON.stringify(calls), /拼命工作中|已经调用/);
+      const initial = JSON.parse(calls.find(call => call.kind === 'card-create')!.payload.data.data);
+      const initialSummary = findCardElementsByTag(initial, 'markdown').find(item => item.content.includes('工具调用 ·'));
+      assert.equal(initialSummary?.text_size, 'notation');
+      assert.match(initialSummary?.content || '', /^<font color='grey'>/);
+      const last = calls.filter(call => call.kind === 'card-update').at(-1);
+      assert.ok(last);
+      const card = JSON.parse(last.payload.data.card.data);
+      assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.content === 'FINAL_ANSWER'));
+      assert.equal(findCardElementsByTag(card, 'collapsible_panel').length, 0);
+      assert.match(JSON.stringify(card), /已运行/);
+      assert.match(JSON.stringify(card), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+      const summary = findCardElementsByTag(card, 'markdown').find(item => item.content.includes('工具调用 · 1'));
+      assert.equal(summary?.text_size, 'notation');
+      assert.match(summary?.content || '', /^<font color='grey'>/);
+      assert.match(JSON.stringify(card), /codex/);
+      assert.doesNotMatch(JSON.stringify(card), /拼命工作中|PRIVATE_/);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      _testOnly.resetStateForTests();
+    }
+  });
+
   it('drives shared tool details through the bridge and Feishu card with a scripted model', async () => {
     resetBridgeTestState({ cleanCodexHome: true });
     _testOnly.resetStateForTests();
@@ -621,6 +674,7 @@ describe('feishu adapter card e2e', () => {
 
     try {
       await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear scripted-tools ${workDir}`, 'incoming-scripted-clear'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise off', 'incoming-scripted-full-mode'));
       await _testOnly.handleMessage(adapter, inboundMessage(address, '检查并修改代码', 'incoming-scripted-prompt'));
 
       assert.equal(scriptedModel.emittedSteps.length, 10);
@@ -750,6 +804,9 @@ describe('feishu adapter card e2e', () => {
 
     try {
       const session = store.createSession('GPT-5.6 Tool Card', 'gpt-5.6', undefined, workDir);
+      createConfigService({ migrate: false, env: {} }).set(
+        { kind: 'session', sessionId: session.id }, { session: { concise: false } },
+      );
       store.updateSessionCodexThreadId(session.id, threadId);
       store.upsertChannelChat({
         channelType: 'feishu',

@@ -1,5 +1,11 @@
 # 开发进度
 
+## 测试群清理（2026-10-28 20:01，已完成）
+
+- 用户已开通dev-debug应用im:chat:delete，应用scope阻塞解除，但机器人解散仍返回232017群角色拒绝，管理员身份也不足。入口群临时增加的bot管理员已撤回，未留权限变更。
+- 用户确认授权后完成im:chat:delete增量登录，以群主用户身份成功解散13个已用完测试群，逐个GET回读chat_status=dissolved。清单另1群此前已解散，合计14群全部关闭，pending=[]，cleanup.exit=0。
+- 创建证据、身份/租户/群主及live session idle检查、删除结果和回读均保存在work/test-group-cleanup。当前工作群未改动，Bridge未重启。
+
 ## 上游 PR 准备（2026-10-28）
 
 - 已在隔离副本基于上游 main77387fc 整理消息分卡及 /fork，23 文件；排除本机记录和独立修改。候选补丁 work/upstream-pr-review.patch，说明 work/upstream-pr-description.md。
@@ -73,3 +79,21 @@
 - 用户明确授权更新承载当前聊天的默认实例，已部署与 dev-debug 验收一致的 fork 修复、默认最新完成边界和逐条转发功能。保留 App ID `cli_aa1034b07878dcdd`、当前 session/thread 与群绑定。
 - 执行 `bash scripts/hot-update-bridge.sh`，未 pull、未跳过完整测试：2114 通过、6 项既有跳过、0 失败，构建成功。默认 Bridge PID1563784，工作台 PID1568021 / 4781 HTTP200，当前群卡片更新成功；dev-debug 和 Air 未重启。
 - 更新日志 `/home/tiger/.codelark/logs/hot-update-20261028-151806.log`，运行日志 `/home/tiger/.codelark/logs/bridge.log`。权限自动检测仍只是已讨论的改进方案，未包含在本次部署。
+# 默认 Concise 展示
+
+- 默认开启 `/concise`，执行中同一卡片以灰色小字更新“工具调用 · N (concise模式, 不可展开, /concise off切回)”，结束后保留该汇总及最终答复。
+- 运行中与终态共用汇总文案，首次建卡占位也保持一致；正常最终答复不受灰色字号影响。此次修正 typecheck/build 和完整回归通过，2133 pass/6 skip/0 fail。
+- dev-debug 真实模型运行中1/2次工具计数及最终答复均用户身份读回通过，同卡更新、旧文案消失、模型标签和状态栏保留。证据 work/concise-bridge-live-v2/release-running-display.json；复用已有测试群，未新增群。
+- 19:31 新文案已更新当前 Bridge2092046；验收也捕获到运行中0次计数。原生进程、会话与群绑定不变，UI HTTP200。执行 bash scripts/hot-update-bridge.sh --skip-tests，无pull，同批完整回归已通过；日志 /home/tiger/.codelark/logs/hot-update-20261028-193052.log，运行日志 /home/tiger/.codelark/logs/bridge.log。13个已用完测试群仍等待dev-debug应用开通im:chat:delete，未宣称已删除。
+- `/concise off` 恢复完整展示；配置按会话持久化，下一轮生效。
+- 用户补充：精简仅针对中间正文，保留 runtime/effort/model 标签和完整状态栏；终态显示“工具调用 · N (concise模式, 不可展开, /concise off切回)”，不包含可展开详情。测试结束解散本次 concise 创建的验收群。
+- 已实现命令、镜像/SDK 展示过滤、工具计数和最终卡片；保留原生日志、分叉历史、提问、授权、附件及错误。
+- 类型检查、构建及完整回归通过（2133 通过、6 跳过）；覆盖默认单卡计数、最终答复、完整模式、错误/中断、模式切换、失败恢复及非飞书通道隔离。
+- 用户已确认其他开发停止，并授权复用 dev-debug；入口与配置已备份，继续 concise 整桥模型验收。
+- 独立真实卡片验收已通过：dev-debug 应用、用户身份回读确认同一消息 0/1/2 工具计数、最终替换、错误、中断、完整模式及恢复精简后的心跳；修复初始 Thinking/处理中占位闪现。验收群：https://applink.feishu.cn/client/chat/open?openChatId=oc_99755c8d5bb6110b8d5c7d7747c9d5b7。
+- 整桥真实模型验收通过：同卡 0/1/2 计数和心跳、最终答复、off/on、重启保持、原生 fork 隐藏历史及记忆回忆、源会话隔离、/stop、附件与提问；公开 relay 输入，用户身份回读。证据 work/concise-bridge-live-v2。
+- 最终文案和灰色小字号已在 dev-debug 再次真实读回，保留 runtime/effort/model、完整 Context/token 状态栏；无展开控件及工具详情。完整回归 2133 通过、6 跳过，最终文案和样式另有定向回归通过，构建通过。
+- 已按 dev-debug 先验收、再更新当前 Bridge 的顺序部署。执行 `bash scripts/hot-update-bridge.sh --skip-tests`，未 pull；完整回归已通过，最后文案/灰色样式另跑 8 项相关测试通过。默认 Bridge PID2063898、4781 HTTP200，当前 session/thread/原生进程均保持不变，dev-debug 与 Air 未被本次默认部署重启。
+- 更新日志 `/home/tiger/.codelark/logs/hot-update-20261028-191348.log`；运行日志 `/home/tiger/.codelark/logs/bridge.log`；部署核验 `work/concise-default-update/verification.json`。当前会话 concise 解析值为 true，当前卡片继续更新成功。
+- 用户授权清理本次和此前已用完的测试群，已将后续自动清理偏好写入 AGENTS.md。当前 dev-debug 用户身份缺少 im:chat:delete 授权，bot 身份返回应用未申请该 scope（99991672）；已给直接开通链接，未将 API 失败表述为用户无权限。
+- 创建证据和真实群信息共确认 14 群，其中原 fork 源群已被解散，剩余 13 群待权限后清理；未把已有解散状态冒充本轮删除。清单与可恢复清理脚本位于 work/test-group-cleanup/manifest.json 和 work/cleanup-owned-feishu-tests.mjs，已核对 owner、tenant、群名及空闲状态。

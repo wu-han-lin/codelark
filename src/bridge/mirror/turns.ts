@@ -1,5 +1,5 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
-import type { RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
+import type { HistoryForkSource, RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
@@ -31,6 +31,8 @@ const CONTEXT_COMPACTED_NOTICE_MARKER = '上下文已压缩';
 const EMPTY_GOAL_LOOP_WARNING_THRESHOLD = 3;
 
 export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
+  concise?: boolean;
+  finalAssistantText?: string;
   turnId: string | null;
   streamKey: string;
   startedAt: string;
@@ -52,6 +54,10 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 }
 
 export interface FinalizedBridgeMirrorTurn {
+  concise?: boolean;
+  toolCallCount?: number;
+  finalText?: string;
+  forkSource?: HistoryForkSource;
   streamKey: string;
   userText: string | null;
   text: string;
@@ -369,6 +375,12 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
 
   return {
     streamKey: pendingTurn.streamKey,
+    ...(pendingTurn.concise !== undefined ? { concise: pendingTurn.concise } : {}),
+    ...(pendingTurn.concise ? {
+      toolCallCount: pendingTurn.toolCalls.size,
+      finalText: preferredText?.trim() || pendingTurn.finalAssistantText || '',
+      forkSource: pendingTurn.historyItems.findLast((item) => item.forkSource)?.forkSource,
+    } : {}),
     userText,
     text,
     ...(pendingTurn.contextUsage ? { contextUsage: pendingTurn.contextUsage } : {}),
@@ -505,6 +517,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
             continue;
           }
           pendingTurn.lastAssistantText = text;
+          pendingTurn.finalAssistantText = text;
           pendingTurn.lastAssistantTextAt = record.timestamp || nowIso();
           if (record.replacementKey) {
             if (
@@ -602,6 +615,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
 
     if (record.type === 'tool_started') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
+      pendingTurn.finalAssistantText = '';
       const event = toolCallEventFromMirrorRecord(record);
       if (event) {
         applyUnifiedTurnToolEvent(pendingTurn, event, {

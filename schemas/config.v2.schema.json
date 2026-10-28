@@ -29,6 +29,10 @@
     "session": {
       "type": "object",
       "properties": {
+        "concise": {
+          "type": "boolean",
+          "description": "飞书仅展示工具调用计数和最终答复；默认 true，仅 session 可写。"
+        },
         "require_mention": {
           "type": "boolean",
           "description": "当前会话群聊是否要求 @bot；仅 session 可写，默认 false。旧 channel 值在升级时迁移。"
