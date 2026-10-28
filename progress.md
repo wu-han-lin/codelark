@@ -1,5 +1,12 @@
 # 开发进度
 
+## 完成后自动 @（2026-10-28）
+
+- Mirror与SDK正常交付完成后，回复结果卡片发送一条原生“@用户 已完成”；读取群绑定最新用户，支持执行期间补充输入，保留原有卡片样式。
+- 按会话/轮次持久去重并携带飞书uuid。停止/失败/active goal/单聊/云文档/无有效用户不提醒；mirror接管结果的情况下由mirror独占完成通知，避免SDK重复。
+- 最终typecheck/build及完整回归通过：2136 pass/6 skip/0 fail。dev-debug真实模型concise/full、用户身份读取原始mentions和parent_id、重启去重验收通过，两轮测试群均已解散。输入通过公开relay注入，非真人WS消息；手机通知弹窗不在本次可观察范围内。
+- 已于20:52按授权热更新当前Bridge（PID2169257），当前session/thread/native进程不变，其他Bridge不变，工作台HTTP200。实际命令`bash scripts/hot-update-bridge.sh --skip-tests`，未pull，同批完整测试已通过；更新日志`/home/tiger/.codelark/logs/hot-update-20261028-205205.log`，Bridge日志`/home/tiger/.codelark/logs/bridge.log`。本地提交，未push或merge。
+
 ## 测试群清理（2026-10-28 20:01，已完成）
 
 - 用户已开通dev-debug应用im:chat:delete，应用scope阻塞解除，但机器人解散仍返回232017群角色拒绝，管理员身份也不足。入口群临时增加的bot管理员已撤回，未留权限变更。

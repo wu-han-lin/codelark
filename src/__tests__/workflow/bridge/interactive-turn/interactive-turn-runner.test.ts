@@ -258,6 +258,7 @@ type ScriptedTurnCallbacks = {
 type ScriptedTurnStep = (callbacks: ScriptedTurnCallbacks) => void | Promise<void>;
 
 class ScriptedSessionSimulator {
+  readonly completedTurns: string[] = [];
   readonly adapter = new FakeFeishuStreamingAdapter();
   readonly taskStateMap = new Map<string, InteractiveTaskState>();
   readonly deliveredTexts: string[] = [];
@@ -354,6 +355,9 @@ class ScriptedSessionSimulator {
       turn.modelText || turn.text,
       undefined,
       {
+        onTurnCompleted: async (_binding, streamKey) => {
+          this.completedTurns.push(streamKey);
+        },
         registerInteractiveTask: (task) => {
           this.taskStateMap.set(task.sessionId, task);
         },
@@ -516,6 +520,7 @@ describe('interactive-turn runner', () => {
         async ({ onPermissionRequest }) => { await onPermissionRequest?.({ permissionRequestId: 'concise-permission', toolName: 'Bash', toolInput: {} }); },
       ],
     });
+    await _testOnlyWaitForDeliveryQueuesForTests(simulator.adapter);
     assert.equal(simulator.forwardedPermissions.length, 1);
     assert.equal(simulator.adapter.streamEnds.at(-1)!.text, 'FINAL_SDK');
     assert.deepEqual(simulator.adapter.streamedHistories.at(-1), [{ type: 'markdown', role: 'assistant', content: 'FINAL_SDK' }]);
@@ -523,6 +528,7 @@ describe('interactive-turn runner', () => {
     assert.equal(simulator.adapter.streamMetadata.at(-1)!.toolCallCount, 1);
     assert.match((simulator.adapter.streamMetadata.at(-1)!.tags || []).join(' '), /codex/);
     assert.equal(simulator.deliveredTexts.length, 0);
+    assert.equal(simulator.completedTurns.length, 1);
   });
 
   it('reads stream status timing from v2 config instead of legacy settings', () => {
@@ -1757,6 +1763,7 @@ stream_status_check_interval_seconds = 3
   });
 
   it('does not put mirror terminal final text into the direct status card', async () => {
+    let completions = 0;
     const adapter = new FakeFeishuStreamingAdapter();
     adapter.streamEndResult = true;
     const address = {
@@ -1798,6 +1805,7 @@ stream_status_check_interval_seconds = 3
       'hello mirror',
       undefined,
       {
+        onTurnCompleted: async () => { completions += 1; },
         registerInteractiveTask(task) {
           taskStateMap.set(task.sessionId, task);
         },
@@ -1860,6 +1868,7 @@ stream_status_check_interval_seconds = 3
     assert.equal(finalized, true);
     assert.equal(adapter.streamEnds.at(-1)?.status, 'completed');
     assert.doesNotMatch(adapter.streamEnds.at(-1)?.text || '', /Codex tmux mirror 最终回复/);
+    assert.equal(completions, 0, 'The mirror owns completion notification for this turn');
     assert.deepEqual(deliveredTexts, []);
     assert.equal(taskStateMap.size, 0);
   });

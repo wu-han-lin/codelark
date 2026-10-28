@@ -297,6 +297,7 @@ import type {
 } from '../control/contracts.js';
 import { deliverManualInput } from '../control/service-discovery.js';
 import { claimAgentInputReceipt } from '../control/agent-input-receipts.js';
+import { notifyTurnCompleted } from '../turn/completion-notice.js';
 import {
   formatAgentSourceXml,
   listDiscoveredBridgeSessions,
@@ -2581,6 +2582,13 @@ function getMirrorAssistantLabel(_threadId: string, sessionId?: string): string 
 }
 
 const MIRROR_FEEDBACK = createMirrorFeedbackController({
+  onTurnCompleted: async (subscription, turn, messageId) => {
+    const adapter = getState().adapters.get(subscription.channelType);
+    if (adapter) await notifyTurnCompleted(adapter, {
+      id: subscription.bindingId, bridgeSessionId: subscription.sessionId,
+      channelType: subscription.channelType, chatId: subscription.chatId,
+    }, turn.streamKey, messageId);
+  },
   getConciseMode: sessionUsesConcise,
   getAdapter: (channelType) => getState().adapters.get(channelType) || null,
   getThreadTitle: getMirrorThreadTitle,
@@ -5702,6 +5710,7 @@ async function handleMessage(
   try {
     const displayService = new ThreadDisplayService(store);
     await runInteractiveMessage(adapter, msg, text, hasAttachments ? msg.attachments : undefined, {
+      onTurnCompleted: (binding, streamKey, messageId) => notifyTurnCompleted(adapter, binding, streamKey, messageId),
       registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
       registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
       resetMirrorSessionForInteractiveRun,

@@ -61,6 +61,7 @@ export interface MirrorStructuredStreamStatusConfig {
 }
 
 export interface MirrorFeedbackControllerDeps {
+  onTurnCompleted?(subscription: BridgeMirrorSubscription, turn: FinalizedBridgeMirrorTurn, messageId?: string): Promise<void>;
   getConciseMode?(sessionId: string): boolean;
   getAdapter(channelType: string): BaseChannelAdapter | null | undefined;
   getThreadTitle(threadId: string, sessionId?: string, bindingId?: string): string | null | undefined;
@@ -670,6 +671,9 @@ export function createMirrorFeedbackController(
               messageId: artifactResult.messageId,
             });
           }
+          if (terminalStatus === 'completed' && turn.goalStatus?.status !== 'active') {
+            await deps.onTurnCompleted?.(subscription, turn, streamMessageId);
+          }
           subscription.lastDeliveredAt = turn.timestamp || deps.nowIso();
           streamingArtifacts.delete(turn.streamKey);
           return;
@@ -715,6 +719,9 @@ export function createMirrorFeedbackController(
       throw new Error(response.error || 'mirror delivery failed');
     }
 
+    if (terminalStatus === 'completed' && turn.goalStatus?.status !== 'active') {
+      await deps.onTurnCompleted?.(subscription, turn, response.messageId);
+    }
     subscription.lastDeliveredAt = turn.timestamp || deps.nowIso();
     streamingArtifacts.delete(turn.streamKey);
   }

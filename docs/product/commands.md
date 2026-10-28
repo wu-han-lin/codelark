@@ -49,6 +49,8 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 
 `/concise` 或 `/concise on` 开启精简展示，`/concise off` 恢复完整执行过程，`/concise status` 查询。默认开启，按会话保存，从下一轮生效；`/new`、`/clear` 和 `/fork` 继承设置。执行中同一卡片实时更新工具计数，调用开始与结束按 ID 去重；完成后正文只保留最终答复，不重复用户输入、思考或工具详情。运行中和结束后均以灰色小字显示“工具调用 · N (concise模式, 不可展开, /concise off切回)”，不携带可展开详情；保留 runtime、effort、model 标签以及时间、耗时、上次响应、Context、token 统计状态栏。提问、权限确认、错误、中断和最终附件仍可正常送达；原生日志与分叉历史不裁剪。此为飞书展示设置，不修改 Claude/Codex 的模型提示词或思考深度。
 
+飞书群聊中，Agent 正常完成并交付结果后，会另发一条“@最近发消息的用户 已完成”，回复到结果卡片。精简和完整模式均适用，同一轮只通知一次，重启或重试不会重复发送。停止、失败和仍在自动推进的 active goal 不发送完成提醒；单聊、云文档及没有有效用户身份的会话也不发送。若执行期间有人补充输入，提醒对象使用完成时该群绑定记录中的最新用户。
+
 IM 内 `/h` 的文案由 [src/bridge/command/help.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/command/help.ts) 生成。Web 工作台“命令说明”页面在 [src/operator-ui/shell.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/operator-ui/shell.ts) 中渲染。新增命令时需要同步这两处用户入口。
 
 模块边界：生产代码中只有 `bridge/host` 直接调用 `bridge/command`；通道、turn、runtime 等横向 owner 不直接 import command，command 也不反向 import `bridge/host/*`。跨 turn 和 command 共用的 agent question 回调协议位于 [src/bridge/callbacks/agent-question.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/callbacks/agent-question.ts)。命令需要的聊天绑定和 startup target 共享入口分别是 [src/bridge/session/channel-router.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/session/channel-router.ts) 和 [src/bridge/startup-notice-target.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/startup-notice-target.ts)。

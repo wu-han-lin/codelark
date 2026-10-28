@@ -1,4 +1,5 @@
 import type {
+  ChannelChat,
   InboundMessage,
   OutboundAttachment,
   OutboundManualInput,
@@ -189,6 +190,7 @@ export type ForwardPermissionRequest = (
 export type BuildStopCallbackData = (sessionId: string) => string;
 
 export interface RunInteractiveMessageDeps {
+  onTurnCompleted?(binding: ChannelChat, streamKey: string, messageId?: string): Promise<void>;
   registerInteractiveTask(task: InteractiveTaskState): void;
   registerBridgeTurn?(turn: ActiveBridgeTurn): void;
   resetMirrorSessionForInteractiveRun(sessionId: string): void;
@@ -567,9 +569,12 @@ export async function runInteractiveMessage(
   ): Promise<boolean> => {
     if (finalDeliveryCompletion) return finalDeliveryCompletion;
     const queued = enqueueDelivery(adapter, msg.address, async () => {
+      const ownsCompletion = status === 'completed' && !(isRuntimeMirrorTurn && runtimeMirrorActivated);
+      const completionMessageId = ownsCompletion && deps.onTurnCompleted
+        ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey }) || undefined
+        : undefined;
       const cardFinalized = await streamUi.finalizeOnce(status, responseText);
-      if (!deliveryResponse) return { ok: true };
-      return deliverFinalResponse({
+      const result = !deliveryResponse ? { ok: true } : await deliverFinalResponse({
         adapter,
         address: msg.address,
         sessionId: binding.bridgeSessionId,
@@ -584,6 +589,10 @@ export async function runInteractiveMessage(
           Boolean(deliveryOptions?.skipTextWhenCardFinalized) && cardFinalized
         ),
       });
+      if (result.ok && ownsCompletion) {
+        await deps.onTurnCompleted?.(binding, streamKey, completionMessageId || ('messageId' in result ? result.messageId : undefined));
+      }
+      return result;
     }, { queueClass: 'interactive' });
     finalDeliveryCompletion = queued.completion.then((result) => {
       endMessageUiOnce();

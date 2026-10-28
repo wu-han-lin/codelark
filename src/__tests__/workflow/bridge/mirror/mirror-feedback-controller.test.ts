@@ -29,7 +29,12 @@ describe('concise mirror delivery', () => {
   function setup() {
     let enabled = true;
     const adapter = new FakeMirrorFeishuAdapter();
+    const completed: string[] = [];
     const controller = createMirrorFeedbackController({
+      onTurnCompleted: async (_subscription, turn) => {
+        assert.equal(adapter.streamEnds.at(-1)?.status, 'completed');
+        completed.push(turn.streamKey);
+      },
       getAdapter: () => adapter, getThreadTitle: () => 'Concise', getConciseMode: () => enabled,
       getRuntimeTags: () => ['codex', 'effort:high', 'model:gpt-6-astra'],
       nowIso: () => new Date().toISOString(), eventBatchLimit: 10, deliverResponse: async () => ({ ok: true }),
@@ -41,8 +46,22 @@ describe('concise mirror delivery', () => {
       signature: (++serial).toString(16).padStart(40, '0'), timestamp: new Date().toISOString(),
       content: '', type: 'message' as const, ...e,
     })), controller.hooks);
-    return { adapter, controller, subscription, consume, setEnabled: (value: boolean) => { enabled = value; } };
+    return { adapter, controller, subscription, consume, completed, setEnabled: (value: boolean) => { enabled = value; } };
   }
+
+  it('notifies only after successful completion, not stopped, failed or active-goal turns', async () => {
+    const { controller, subscription, consume, completed } = setup();
+    for (const status of ['interrupted', 'error', 'completed'] as const) {
+      consume({ type: 'task_started' }, { role: 'user', content: status });
+      const turns = consume({ type: 'task_complete', content: 'answer' });
+      turns[0]!.status = status;
+      await controller.deliverMirrorTurns(subscription, turns);
+      assert.equal(completed.length, status === 'completed' ? 1 : 0);
+    }
+    consume({ type: 'task_started' }, { role: 'user', content: 'goal' }, { type: 'goal_status', goalStatus: 'active' });
+    await controller.deliverMirrorTurns(subscription, consume({ type: 'task_complete', content: 'still working' }));
+    assert.equal(completed.length, 1);
+  });
 
   it('keeps one progress row, counts IDs once, hides all intermediate content, and retains the final fork boundary', async () => {
     const { adapter, controller, subscription, consume } = setup();
