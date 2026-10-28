@@ -8,6 +8,8 @@ export interface CardForkCheckpoint extends HistoryForkSource {
   channelType: string;
   chatId: string;
   messageId: string;
+  status?: 'completed' | 'interrupted' | 'error' | 'continued';
+  sealedAt?: number;
 }
 
 function checkpointPath(channelType: string, chatId: string, messageId: string): string {
@@ -37,4 +39,24 @@ export function readCardForkCheckpoint(channelType: string, chatId: string, mess
     throw new Error('卡片分叉记录损坏，无法确定历史边界。');
   }
   return checkpoint;
+}
+
+export function readLatestCompletedCardForkCheckpoint(channelType: string, chatId: string, sessionId: string, threadId: string): CardForkCheckpoint | null {
+  const directory = path.join(CODELARK_HOME, 'data', 'card-fork-checkpoints');
+  let names: string[];
+  try { names = fs.readdirSync(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let latest: CardForkCheckpoint | null = null;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const candidate = JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')) as CardForkCheckpoint;
+    if (candidate.channelType !== channelType || candidate.chatId !== chatId || candidate.sessionId !== sessionId
+      || candidate.threadId !== threadId || candidate.status !== 'completed' || !Number.isFinite(candidate.sealedAt)) continue;
+    const checkpoint = readCardForkCheckpoint(channelType, chatId, candidate.messageId)!;
+    if (!latest || checkpoint.sealedAt! > latest.sealedAt!) latest = checkpoint;
+  }
+  return latest;
 }

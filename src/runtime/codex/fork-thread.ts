@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { CODELARK_HOME } from '../../configuration/paths.js';
 import { getCodexSessionByThreadId } from './session-index.js';
 import { resolveCodexCliExecutable } from './cli-executable.js';
@@ -49,6 +50,31 @@ export function createCodexForkSnapshot(prefix: string, sourceThreadId: string):
   return { threadId, content: `${JSON.stringify(meta)}${prefix.slice(boundary)}` };
 }
 
+/** Codex rewrites timestamps/ordinals when forking, while retaining native record payloads. */
+export function remapCodexForkSignatures(sourceThreadId: string, forkThreadId: string, signatures: string[]): Map<string, string> {
+  const source = getCodexSessionByThreadId(sourceThreadId);
+  const fork = getCodexSessionByThreadId(forkThreadId);
+  if (!source || !fork) throw new Error('找不到分叉卡片的原生历史');
+  const records = (file: string) => {
+    const raw = fs.readFileSync(file, 'utf8');
+    return raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n').filter(line => line.trim()).map(line => ({
+      signature: crypto.createHash('sha1').update(line.trim()).digest('hex'), record: JSON.parse(line),
+    }));
+  };
+  const sourceRecords = records(source.filePath);
+  const forkRecords = records(fork.filePath);
+  const mapped = new Map<string, string>();
+  for (const signature of new Set(signatures)) {
+    const original = sourceRecords.find(row => row.signature === signature);
+    if (!original) throw new Error(`原生历史缺少卡片边界 ${signature}`);
+    const matches = forkRecords.filter(row => row.record.type === original.record.type
+      && isDeepStrictEqual(row.record.payload, original.record.payload));
+    if (matches.length !== 1) throw new Error(`分支历史无法唯一对应卡片边界 ${signature}`);
+    mapped.set(signature, matches[0]!.signature);
+  }
+  return mapped;
+}
+
 export async function forkCodexThreadAtCheckpoint(options: {
   threadId: string;
   signature: string;
@@ -83,7 +109,14 @@ export async function forkCodexThreadAtCheckpoint(options: {
       if (!threadId || threadId === options.threadId || threadId === snapshotHistory.threadId) {
         throw new Error('Codex 未返回独立的分支 thread。');
       }
-      await client.request('thread/unsubscribe', { threadId });
+      // Unsubscribe retains a writer until Codex's idle timeout. This unpublished,
+      // idle fork must be released before a separate TUI can resume it immediately.
+      await client.request('thread/archive', { threadId });
+      try {
+        await client.request('thread/unarchive', { threadId });
+      } catch (error) {
+        throw new Error(`Codex 分支 ${threadId} 已归档但恢复失败，请恢复该分支后继续。`, { cause: error });
+      }
       return { threadId };
     } finally { client.close(); }
   } finally {

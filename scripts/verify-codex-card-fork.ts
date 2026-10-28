@@ -70,6 +70,9 @@ try {
     signature: crypto.createHash('sha1').update(checkpoint.trim()).digest('hex'), workingDirectory: process.cwd() });
   assert.notEqual(fork.threadId, sourceId);
   assert.equal(fs.readFileSync(source.filePath, 'utf8'), before);
+  const loaded = await client.request<{ data: string[] }>('thread/loaded/list');
+  assert.ok(!loaded.data.includes(fork.threadId), 'Fork must release its writer before a separate TUI resumes');
+  assert.ok(loaded.data.includes(sourceId), 'Releasing the fork must not unload the source');
   await client.request('thread/resume', { threadId: fork.threadId });
   const forkFile = getCodexSessionByThreadId(fork.threadId);
   assert.ok(forkFile);

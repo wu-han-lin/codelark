@@ -4,7 +4,7 @@ import { it } from 'node:test';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createCodexForkSnapshot, readCodexForkPrefix } from '../../../../runtime/codex/fork-thread.js';
+import { createCodexForkSnapshot, readCodexForkPrefix, remapCodexForkSignatures } from '../../../../runtime/codex/fork-thread.js';
 
 it('gives a paginated snapshot its own storage identity without rewriting conversation records', () => {
   const meta = { type: 'session_meta', timestamp: '2026-10-27', ordinal: 0,
@@ -29,6 +29,27 @@ it('also isolates legacy rollouts without adding paginated fields', () => {
   const prefix = JSON.stringify({ type: 'session_meta', payload: { id: 'legacy' } }) + '\n';
   const snapshot = createCodexForkSnapshot(prefix, 'legacy');
   assert.deepEqual(JSON.parse(snapshot.content).payload, { id: snapshot.threadId });
+});
+
+it('remaps inherited card boundaries after native timestamps change and rejects ambiguous or missing records', () => {
+  const directory = path.join(process.env.CODEX_HOME!, 'sessions', '2026', '10', '27');
+  fs.mkdirSync(directory, { recursive: true });
+  const sourceId = crypto.randomUUID(), forkId = crypto.randomUUID();
+  const sourceFile = path.join(directory, `rollout-2026-10-27T18-00-00-${sourceId}.jsonl`);
+  const forkFile = path.join(directory, `rollout-2026-10-27T19-00-00-${forkId}.jsonl`);
+  const meta = (id: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: '/test', timestamp: '2026-10-27T18:00:00Z' } });
+  const record = { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-A', last_agent_message: 'A' } };
+  const source = JSON.stringify({ timestamp: '2026-10-27T18:00:00Z', ordinal: 7, ...record });
+  const fork = JSON.stringify({ timestamp: '2026-10-27T19:00:00Z', ...record });
+  const hash = (line: string) => crypto.createHash('sha1').update(line).digest('hex');
+  fs.writeFileSync(sourceFile, meta(sourceId) + '\n' + source + '\n{"partial":');
+  fs.writeFileSync(forkFile, meta(forkId) + '\n' + fork + '\n');
+  const mapped = remapCodexForkSignatures(sourceId, forkId, [hash(source)]);
+  assert.equal(mapped.get(hash(source)), hash(fork));
+  assert.ok(readCodexForkPrefix(forkFile, forkId, mapped.get(hash(source))!).includes('turn-A'));
+  assert.throws(() => remapCodexForkSignatures(sourceId, forkId, ['missing']), /缺少卡片边界/);
+  fs.appendFileSync(forkFile, fork + '\n');
+  assert.throws(() => remapCodexForkSignatures(sourceId, forkId, [hash(source)]), /无法唯一对应/);
 });
 
 it('fork prefix retains native compaction and tools but excludes later user input, including in the same turn', () => {

@@ -14,6 +14,7 @@ git 不要提交 `STATUS.md`
 - 手工实验或测试清理 tmux 时，不能只设置 `TMUX_TMPDIR`：当前进程若继承了 `TMUX`，tmux client 会继续连接该变量指向的现有 server。必须先只读核对目标 socket，并使用 `env -u TMUX -u TMUX_PANE tmux -S <已验证的隔离 socket> ...`；优先按确切名称执行 `kill-session`。除非该 socket 确认由本次隔离任务独占，不得执行 `kill-server`，更不能对当前会话所在 socket 做清理。
 - 除非用户明确要求，不要 push commit，不要 hot update 或 redeploy 本地 bridge。
 - 热更新测试默认使用独立 Bridge `dev-debug`，App ID `cli_aa361b62033adbe8`，CODELARK_HOME 为 `/home/tiger/.codelark-dev-debug`，CODEX_HOME 为 `/home/tiger/.codex-codelark-dev-debug`，工作台端口 4783；启动入口为 `/home/tiger/.codelark-dev-debug/run.sh`。部署前从目标实际进程和配置核对 App ID、CODELARK_HOME、工作台端口；找不到该实例或凭据时先询问位置，不得改用默认 Bridge 或 Air 实例。更新其他实例需要用户明确指定。
+- 新功能发布顺序：先在 dev-debug 对应的独立飞书应用部署并完成真实验证，通过后才热更新承载当前会话的 Bridge；不得直接在当前会话的应用上首测。用户已明确要求此发布流程。
 - 工作完成后，代码变更仍应提交到本地 git；同一功能阶段的 follow-up 应 amend 到同一个 commit，并且询问用户是否要merge回主分支。
 
 ### 动作要落盘

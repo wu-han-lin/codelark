@@ -102,7 +102,7 @@ async function once<T>(key: string, action: () => Promise<T>, idempotent = false
 }
 interface Message { message_id: string; msg_type: string; content: unknown; sender?: { id?: string; sender_type?: string } }
 async function messages(chatId: string): Promise<Message[]> {
-  const data = await user<{ messages: Message[]; has_more?: boolean }>(['im', '+chat-messages-list', '--chat-id', chatId, '--order', 'asc', '--page-all', '--no-reactions']);
+  const data = await user<{ messages: Message[]; has_more?: boolean }>(['im', '+chat-messages-list', '--chat-id', chatId, '--order', 'asc', '--page-size', '50', '--page-all', '--no-reactions']);
   assert.equal(data.has_more, false, 'Message evidence must not be truncated');
   assert.ok(Array.isArray(data.messages));
   return data.messages;
@@ -212,20 +212,22 @@ if (manualFork) {
 const branch = await once('branch-binding', () => until('branch binding from real reply /fork', () => bindingNamed(`${stem}-branch`)), true);
 assert.notEqual(branch.chatId, source.chatId);
 assert.notEqual(branch.bridgeSessionId, source.bridgeSessionId);
-await once('actual-user-fork-reply', async () => {
+const actualFork = await once('actual-user-fork-command', async () => {
   const commands = (await messages(source.chatId)).filter(m => m.sender?.id === auth.identities.user.openId
     && typeof m.content === 'string' && m.content.includes(`/fork ${stem}-branch`));
   assert.ok(commands.length > 0, 'A real user /fork message is required; a synthetic command does not satisfy this test');
-  for (const command of commands) {
+  for (const command of commands.reverse()) {
     const raw = await user<{ items: Array<{ message_id: string; parent_id?: string; sender: { id: string } }> }>([
       'api', 'GET', `/open-apis/im/v1/messages/${command.message_id}`,
     ]);
     const reply = raw.items.find(m => m.message_id === command.message_id);
-    if (reply?.parent_id === cardA.messageId && reply.sender.id === auth.identities.user.openId) return raw;
+    const checkpoint = [cardA, cardB].find(c => c.messageId === reply?.parent_id);
+    if (checkpoint && reply?.sender.id === auth.identities.user.openId) return { raw, checkpoint };
   }
-  throw new Error('The user /fork command did not reply to card A');
+  throw new Error('The user /fork command did not reply to a prepared card');
 }, true);
-await once('fork-invariants', async () => {
+const includesBeta = actualFork.checkpoint.messageId === cardB.messageId;
+await once('fork-history-invariants', async () => {
   const src = session(source.bridgeSessionId), fork = session(branch.bridgeSessionId);
   assert.notEqual(getSessionCodexThreadId(fork), getSessionCodexThreadId(src));
   assert.equal(getSessionWorkingDirectory(fork), getSessionWorkingDirectory(src));
@@ -234,21 +236,50 @@ await once('fork-invariants', async () => {
   assert.deepEqual(projected(fork), projected(src));
   const raw = history(fork);
   assert.ok(raw.includes(state.alpha) && raw.includes('ACK_ALPHA'));
-  assert.ok(!raw.includes(state.beta) && !raw.includes('ACK_BETA'));
+  assert.equal(raw.includes(state.beta), includesBeta);
+  assert.equal(raw.includes('ACK_BETA'), includesBeta);
   assert.equal(history(src), (state.results['source-before-fork'] as { history: string }).history);
   const memberData = await user<{ users: Array<{ member_id: string }>; bots: Array<{ app_id: string }> }>(['im', '+chat-members-list', '--chat-id', branch.chatId, '--page-all']);
   assert.ok(memberData.users.some(u => u.member_id === auth.identities.user.openId), 'Fork must invite the operator');
   assert.ok(memberData.bots.some(b => b.app_id === appId), 'Fork must include dev-debug');
   const branchMessages = await messages(branch.chatId);
-  assert.ok(!JSON.stringify(branchMessages).includes(state.alpha) && !JSON.stringify(branchMessages).includes(state.beta), 'Fork must not replay inherited history into Feishu');
+  const inheritedIds = new Set(checkpoints(branch.chatId).map(c => c.messageId));
+  const cards = branchMessages.filter(m => m.msg_type === 'interactive' && inheritedIds.has(m.message_id));
+  assert.equal(cards.length, includesBeta ? 2 : 1);
+  assert.ok(JSON.stringify(cards).includes(state.alpha), 'Fork must forward the inherited A card into Feishu');
+  assert.equal(JSON.stringify(cards).includes(state.beta), includesBeta, 'Forwarded history must stop at the selected card');
+  assert.ok(String(cards[0]?.content).includes('ACK_ALPHA'), 'Inherited cards must retain chronological order');
+  if (includesBeta) assert.ok(String(cards[1]?.content).includes('ACK_BETA'));
   return { source: src, branch: fork, history: raw, members: memberData, messages: branchMessages };
 }, true);
 await input('branch-recall', branch, '只根据对话记忆，不使用工具。用一行回答 ALPHA=<值>; BETA=<值>。未出现过的值写 UNKNOWN。');
-await completedCard('branch-recall-card', branch, `ALPHA=${state.alpha}; BETA=UNKNOWN`, []);
+await completedCard('branch-recall-card', branch, `ALPHA=${state.alpha}; BETA=${includesBeta ? state.beta : 'UNKNOWN'}`, []);
 await input('branch-private', branch, `记住只在这个分支出现的 GAMMA=${state.branchOnly}，不要访问文件。只回复 ACK_GAMMA。`);
 await completedCard('branch-private-card', branch, 'ACK_GAMMA', [(state.results['branch-recall-card'] as CardForkCheckpoint).messageId]);
 await input('source-recall', source, '只根据对话记忆，不使用工具。用一行回答 ALPHA=<值>; BETA=<值>; GAMMA=<值>。未出现过的值写 UNKNOWN。');
 await completedCard('source-recall-card', source, `ALPHA=${state.alpha}; BETA=${state.beta}; GAMMA=UNKNOWN`, [cardA.messageId, cardB.messageId]);
 assert.ok(!history(session(source.bridgeSessionId)).includes(state.branchOnly), 'Branch messages must not leak into the original thread');
 await once('final-user-readbacks', async () => ({ source: await messages(source.chatId), branch: await messages(branch.chatId) }), true);
-console.log(JSON.stringify({ ok: true, appId, output, sourceChatId: source.chatId, branchChatId: branch.chatId, cardA: cardA.messageId, cardB: cardB.messageId }));
+await input('fork-latest-completed', source, `/fork ${stem}-latest`);
+const latestBranch = await once('latest-branch-binding', () => until('standalone /fork branch', () => bindingNamed(`${stem}-latest`)), true);
+await once('latest-default-invariants', async () => {
+  const latestCard = state.results['source-recall-card'] as CardForkCheckpoint;
+  const srcMessages = await messages(source.chatId);
+  const end = srcMessages.findIndex(m => m.message_id === latestCard.messageId);
+  assert.ok(end >= 0);
+  const expected = srcMessages.slice(0, end + 1).filter(m => m.msg_type !== 'system').slice(-11);
+  const copies = await until('all forwarded messages', async () => {
+    const items = (await messages(latestBranch.chatId)).filter(m => m.msg_type !== 'system');
+    return items.length >= expected.length ? items : undefined;
+  });
+  assert.deepEqual(copies.slice(0, expected.length).map(m => m.content), expected.map(m => m.content));
+  const fork = session(latestBranch.bridgeSessionId);
+  assert.notEqual(getSessionCodexThreadId(fork), getSessionCodexThreadId(session(source.bridgeSessionId)));
+  const inherited = checkpoints(latestBranch.chatId).find(c => c.messageId === copies[expected.length - 1]!.message_id);
+  assert.ok(inherited && inherited.threadId === getSessionCodexThreadId(fork));
+  assert.equal(lastAnswer(prefixAt(inherited)), `ALPHA=${state.alpha}; BETA=${state.beta}; GAMMA=UNKNOWN`);
+  assert.ok(!history(fork).includes(state.branchOnly));
+  return { sourceBoundary: latestCard, branch: latestBranch, forwarded: expected.length, messages: copies };
+}, true);
+console.log(JSON.stringify({ ok: true, appId, output, sourceChatId: source.chatId, branchChatId: branch.chatId,
+  latestChatId: latestBranch.chatId, cardA: cardA.messageId, cardB: cardB.messageId }));
