@@ -75,6 +75,40 @@ function fixture(code = 200860, failContinuation = false) {
   };
 }
 
+it('opens a new concise card for every user input even when all user text is hidden', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 1 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(1), stream);
+    await f.internal.waitForStructuredStreamingUiMessageId(chat, stream);
+    await until(() => f.state()?.userMessageCount === 1);
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 2 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(2), stream);
+    await until(() => f.state()?.cardId === 'card-2');
+    assert.equal(f.state().userMessageCount, 2);
+    for (let i = 0; i < 3; i++) {
+      f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 2 }, stream);
+      f.adapter.onStreamHistory(chat, conciseProgressHistory(3 + i), stream);
+    }
+    await f.internal.awaitCardFlushCompletion(stream, 1000);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 2, 'tool/status updates cannot open cards');
+    // Two user messages arriving in one poll still need two distinct cards.
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 4 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(5), stream);
+    await until(() => f.state()?.cardId === 'card-4');
+    // Finalization must drain boundaries even if the next flush is still throttled.
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 6 }, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, toolCallCount: 5 }, stream);
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'FINAL' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'FINAL', stream), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 6);
+    const final = f.requests.filter(r => r.kind === 'update').at(-1)!;
+    assert.equal(final.payload.path.card_id, 'card-6');
+    assert.match(final.payload.data.card.data, /FINAL/);
+  } finally { f.cleanup(); }
+});
+
 for (const code of [200860]) {
   it(`resumes live updates after asynchronous content error ${code} creates a continuation`, { timeout: 5_000 }, async () => {
     const f = fixture(code);

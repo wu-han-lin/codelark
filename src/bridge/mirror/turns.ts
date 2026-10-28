@@ -56,6 +56,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 export interface FinalizedBridgeMirrorTurn {
   concise?: boolean;
   toolCallCount?: number;
+  toolDetails?: ToolCallInfo[];
   finalText?: string;
   forkSource?: HistoryForkSource;
   streamKey: string;
@@ -378,6 +379,7 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
     ...(pendingTurn.concise !== undefined ? { concise: pendingTurn.concise } : {}),
     ...(pendingTurn.concise ? {
       toolCallCount: pendingTurn.toolCalls.size,
+      toolDetails: Array.from(pendingTurn.toolCalls.values()),
       finalText: preferredText?.trim() || pendingTurn.finalAssistantText || '',
       forkSource: pendingTurn.historyItems.findLast((item) => item.forkSource)?.forkSource,
     } : {}),

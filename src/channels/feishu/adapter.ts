@@ -16,6 +16,8 @@
 
 import crypto from 'crypto';
 import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
+import { ToolDetailsStore, toolDetailsId } from '../../storage/tool-details.js';
+import { ToolDetailsController, TOOL_DETAILS_CALLBACK_PREFIX } from './tool-details.js';
 import { canControlCustomerService, isCustomerServiceChat, parseTopicConversationId, resolveTopicAddress, topicConversationId, type TopicMessage } from './customer-service.js';
 import { isBridgeCommandText } from '../../bridge/command/aliases.js';
 import { editCustomerServiceMode, editCustomerServiceWhitelist, isCustomerServiceManagementCommand } from './customer-service-admin.js';
@@ -76,6 +78,7 @@ import {
   buildStreamingHistoryElements,
   buildStreamingHistoryElementsFromItems,
   buildCardActionElements,
+  buildToolDetailsButtonColumn,
   buildMetadataTagElements,
   buildFinalCardJson,
   buildPermissionButtonCard,
@@ -184,6 +187,7 @@ interface FeishuCardState {
   lastFlushError: string | null;
   consecutiveFlushFailures: number;
   closingStream?: boolean;
+  userMessageCount?: number;
   lastFullRefreshAttemptAt: number;
   lastSuccessfulFullRefreshAt: number | null;
   perf: FeishuCardPerfStats;
@@ -362,6 +366,7 @@ interface StreamingCardRolloverOffsets {
 }
 
 interface StreamingCardInitialState {
+  userMessageCount?: number;
   content: string;
   tasksText: string;
   statusText: string;
@@ -1285,7 +1290,8 @@ function buildStreamingCardBody(
     const index = elements.findIndex((element) => element.element_id === 'stream_history');
     if (index >= 0) elements[index] = {
       tag: 'column_set', columns: [{ tag: 'column', width: 'weighted', weight: 1,
-        element_id: 'stream_history', elements: elements[index]!.elements }],
+        element_id: 'stream_history', elements: elements[index]!.elements },
+        ...(normalizedMetadata.toolDetailsId ? [buildToolDetailsButtonColumn(normalizedMetadata.toolDetailsId)] : [])],
     };
   }
   return {
@@ -1835,6 +1841,8 @@ function normalizeStreamMetadata(metadata: StructuredStreamingUiMetadata = {}): 
   return {
     ...(metadata.concise !== undefined ? { concise: metadata.concise } : {}),
     ...(metadata.toolCallCount !== undefined ? { toolCallCount: metadata.toolCallCount } : {}),
+    ...(metadata.toolDetailsId ? { toolDetailsId: metadata.toolDetailsId } : {}),
+    ...(metadata.userMessageCount !== undefined ? { userMessageCount: metadata.userMessageCount } : {}),
     title: metadata.title?.trim() || undefined,
     tags: (metadata.tags || []).map((tag) => tag.trim()).filter(Boolean).slice(0, 6),
     template: metadata.template || 'blue',
@@ -2470,6 +2478,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private streamActionRows = new Map<string, FeishuCardActionButton[][]>();
   /** Metadata to apply when a streaming card is created or refreshed. */
   private pendingStreamMetadata = new Map<string, StructuredStreamingUiMetadata>();
+  private toolDetailsStore = new ToolDetailsStore();
+  private toolDetailsSignatures = new Map<string, string>();
+  private toolDetailsController: ToolDetailsController;
   /** Recently sent rich command cards that can be updated in-place. */
   private richCardUpdates = new Map<string, RichCardUpdateState>();
   private groupAuthorizationImageKeyPromise: Promise<string | null> | null = null;
@@ -2497,6 +2508,21 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.channelType = instance?.id || 'feishu';
     this.alias = instance?.alias;
     this.channelConfig = (instance?.config || {}) as FeishuChannelConfig;
+    this.toolDetailsController = new ToolDetailsController(this.toolDetailsStore, this.channelType, {
+      reply: async (chatId, messageId, card, uuid) => {
+        const response = await this.createImMessage(chatId, 'interactive', JSON.stringify(card), messageId, uuid);
+        const error = feishuApiErrorFromResponse(response, 'im.message.reply:tool-details');
+        if (error) throw error;
+        if (!response?.data?.message_id) throw new Error('工具详情发送未返回 message_id');
+        return response.data.message_id;
+      },
+      update: async (messageId, card) => {
+        const response = await this.withFeishuRequestTimeout(messageId, 'im.message.patch:tool-details', () =>
+          this.restClient!.im.message.patch({ path: { message_id: messageId }, data: { content: JSON.stringify(card) } }));
+        const error = feishuApiErrorFromResponse(response, 'im.message.patch:tool-details');
+        if (error) throw error;
+      },
+    });
   }
 
   private get appId(): string {
@@ -2955,6 +2981,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.cardCreateConsecutiveFailures.clear();
     this.streamActionRows.clear();
     this.pendingStreamMetadata.clear();
+    this.toolDetailsSignatures.clear();
     this.richCardUpdates.clear();
 
     // Clear state
@@ -3386,6 +3413,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   onMessageEnd(chatId: string, streamKey?: string): void {
     if (this.isCloudDocumentChatId(chatId)) return;
+    this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey)));
     // Clean up any orphaned card state (normally cleaned by finalizeCard)
     this.cleanupCard(chatId, streamKey);
   }
@@ -3482,6 +3510,23 @@ export class FeishuAdapter extends BaseChannelAdapter {
             content: '已收到授权状态',
           },
         };
+      }
+
+      if (String(callbackData).startsWith(TOOL_DETAILS_CALLBACK_PREFIX)) {
+        if (!messageId || !userId) return { toast: { type: 'error', content: '工具详情操作缺少消息或用户信息' } };
+        // A separate read-only route: never enqueue input or change the turn's notification recipient.
+        setImmediate(() => this.runDetachedEventTask('tool details', async () => {
+          try {
+            await this.toolDetailsController.handle(String(callbackData), chatId, messageId);
+            console.log('[feishu-adapter] Tool details action completed:', { chatId, messageId, callbackData });
+          } catch (error) {
+            console.error('[feishu-adapter] Tool details action failed:', error);
+            const result = await this.send({ address: { channelType: this.channelType, chatId },
+              replyToMessageId: messageId, text: `查看工具详情失败：${error instanceof Error ? error.message : String(error)}` });
+            if (!result.ok) throw new Error(result.error || '工具详情错误提示发送失败');
+          }
+        }));
+        return { toast: { type: 'info', content: '正在加载工具详情' } };
       }
 
       const callbackMsg: import('../../domain/index.js').InboundMessage = {
@@ -3753,6 +3798,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
         return false;
       }
 
+      if (initialMetadata?.toolDetailsId) this.toolDetailsStore.bindMessage(initialMetadata.toolDetailsId, messageId);
+
       // Store card state
       const now = Date.now();
       const metadata = normalizeStreamMetadata(initialMetadata);
@@ -3777,6 +3824,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         'success',
       );
       const state: FeishuCardState = {
+        userMessageCount: initialState?.userMessageCount ?? Math.min(1, initialMetadata?.userMessageCount ?? 0),
         chatId,
         cardId,
         messageId,
@@ -4025,6 +4073,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
     actionRows: FeishuCardActionButton[][],
     metadata: StructuredStreamingUiMetadata,
   ): StreamingCardRolloverOffsets | null {
+    if (metadata.concise && metadata.userMessageCount) {
+      state.userMessageCount ||= 1;
+      if (metadata.userMessageCount > state.userMessageCount) return {
+        historyItemOffset: 0, historyToolCallOffset: 0, historyTextOffset: 0, toolCallOffset: 0,
+        reason: 'user_message', componentCount: state.renderedComponentCount,
+      };
+    }
     const fullRender = this.currentStreamingCardRender(
       state,
       content,
@@ -4114,6 +4169,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     const initialRevision = state.desiredRevision;
     const nextInitialState: StreamingCardInitialState = {
+      userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 1) + 1 : state.userMessageCount,
       content,
       tasksText,
       statusText,
@@ -4150,9 +4206,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
     );
     if (created) {
       const next = this.activeCards.get(streamKey)!;
+      // The caller assigns its flush promise after this async rollover first yields.
+      next.flushInFlight = state.flushInFlight;
+      next.backgroundFlushInFlight = state.backgroundFlushInFlight;
       // 创建请求期间仍可能接收新事件，不能用创建时的快照覆盖它们。
       next.desiredRevision = initialRevision;
       next.shadowRevision = initialRevision;
+      if (next.metadata.concise && (next.metadata.userMessageCount ?? 0) > (next.userMessageCount ?? 0)) {
+        this.markCardFlushQueued(next);
+      }
       if (state.desiredRevision !== initialRevision) {
         next.historyItems = state.historyItems;
         next.toolCalls = state.toolCalls;
@@ -5141,7 +5203,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     while (state.historyDriven) {
       const remaining = this.currentStreamingCardRender(state, state.pendingText || '',
         state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
-      if (!remaining.hasMore && !state.renderedPageHasMore) break;
+      const pendingUserBoundary = state.metadata.concise
+        && (state.metadata.userMessageCount ?? 0) > Math.max(1, state.userMessageCount ?? 0);
+      if (!remaining.hasMore && !state.renderedPageHasMore && !pendingUserBoundary) break;
       const previousCardId = state.cardId;
       const previousRevision = state.shadowRevision;
       await this.flushCardUpdate(cardKey);
@@ -5986,6 +6050,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.updateToolProgress(chatId, tools, streamKey);
   }
 
+  onStreamToolDetails(chatId: string, tools: ToolCallInfo[], streamKey?: string): void {
+    if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const id = toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey));
+    const signature = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
+    if (this.toolDetailsSignatures.get(id) === signature) return;
+    this.toolDetailsStore.saveSnapshot(id, { channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
+    this.toolDetailsSignatures.set(id, signature);
+  }
+
   onStreamHistory(chatId: string, items: StreamingHistoryItem[], streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
     const cardKey = this.resolveStreamKey(chatId, streamKey);
@@ -6087,6 +6160,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   onStreamMetadata(chatId: string, metadata: StructuredStreamingUiMetadata, streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    if (metadata.concise) {
+      const id = toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey));
+      if (!this.toolDetailsStore.readSnapshot(id)) this.onStreamToolDetails(chatId, [], streamKey);
+      metadata = { ...metadata, toolDetailsId: id,
+        userMessageCount: metadata.userMessageCount ?? this.pendingStreamMetadata.get(this.resolveStreamKey(chatId, streamKey))?.userMessageCount };
+      const messageId = this.activeCards.get(this.resolveStreamKey(chatId, streamKey))?.messageId;
+      if (messageId) this.toolDetailsStore.bindMessage(id, messageId);
+    }
     this.updateCardMetadata(chatId, metadata, streamKey);
     const key = this.resolveStreamKey(chatId, streamKey);
     if (metadata.concise && !this.activeCards.has(key)) {
@@ -6109,6 +6190,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
   ): Promise<boolean> {
     if (!this.supportsStructuredStreamingUi(chatId)) return false;
     const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const detailsId = toolDetailsId(this.channelType, chatId, cardKey);
+    const details = this.toolDetailsStore.readSnapshot(detailsId);
+    if (details) this.toolDetailsStore.saveSnapshot(detailsId, { ...details, status, updatedAt: Date.now() });
+    this.toolDetailsSignatures.delete(detailsId);
     const active = this.activeCards.get(cardKey);
     if (active) {
       // Keep a recovery snapshot before finalizeCard releases its live state.
@@ -6175,6 +6260,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
         const result = await this.sendStructuredMessage(chatId, 'interactive', cardJson, undefined,
           crypto.createHash('sha256').update(`stream-recovery:${cardKey}:${recovery.page}`).digest('hex').slice(0, 32));
         if (!result.ok) throw new Error(result.error || 'Structured stream recovery failed');
+        if (result.messageId && recovery.pending.metadata?.toolDetailsId) {
+          this.toolDetailsStore.bindMessage(recovery.pending.metadata.toolDetailsId, result.messageId);
+        }
         recovery.page += 1;
         if (!render.hasMore || !render.next) break;
         recovery.cursor = render.next;

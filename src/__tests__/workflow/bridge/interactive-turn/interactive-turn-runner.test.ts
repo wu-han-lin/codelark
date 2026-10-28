@@ -513,7 +513,7 @@ describe('interactive-turn runner', () => {
           onPartialText?.('PRIVATE_COMMENTARY'); onThinkingNote?.('PRIVATE_THOUGHT');
           onToolEvent?.('one', 'Bash', 'running', { input: { command: 'PRIVATE_TOOL' } });
           onToolEvent?.('one', 'Bash', 'complete', { output: 'PRIVATE_OUTPUT' });
-          assert.match(JSON.stringify(simulator.adapter.streamedHistories.at(-1)), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+          assert.match(JSON.stringify(simulator.adapter.streamedHistories.at(-1)), /工具调用 · 1 \(concise模式\)/);
           assert.doesNotMatch(JSON.stringify([simulator.adapter.streamedHistories, simulator.adapter.streamedTexts,
             simulator.adapter.streamedTools, simulator.adapter.streamedStatuses]), /PRIVATE_/);
         },

@@ -42,6 +42,9 @@ export interface StructuredStreamingUiActionButton {
 export interface StructuredStreamingUiMetadata {
   concise?: boolean;
   toolCallCount?: number;
+  toolDetailsId?: string;
+  /** User input boundaries remain meaningful even when concise hides their text. */
+  userMessageCount?: number;
   title?: string;
   tags?: string[];
   template?: 'blue' | 'wathet' | 'turquoise' | 'green' | 'yellow' | 'orange' | 'red' | 'carmine' | 'violet' | 'purple' | 'indigo' | 'grey';
@@ -142,6 +145,8 @@ export abstract class BaseChannelAdapter {
   /** Merge a successful cross-Agent send into the latest active conversation card for this chat. */
   onAgentMessageSent?(_chatId: string, _event: AgentMessageSentInfo): boolean;
   onToolEvent?(_chatId: string, _tools: ToolCallInfo[], _streamKey?: string): void;
+  /** Retain tools without adding them to the visible stream history. */
+  onStreamToolDetails?(_chatId: string, _tools: ToolCallInfo[], _streamKey?: string): void;
   onTaskEvent?(_chatId: string, _tasks: TaskProgressInfo[], _streamKey?: string): void;
   onStreamEnd?(
     _chatId: string,

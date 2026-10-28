@@ -612,7 +612,7 @@ describe('feishu adapter card e2e', () => {
       assert.equal(calls.filter(call => call.kind === 'card-create').length, 1);
       assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_/);
       assert.doesNotMatch(JSON.stringify(calls.filter(call => call.kind === 'card-create')), /Thinking|思考中|处理中/);
-      assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+      assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式\)/);
       assert.doesNotMatch(JSON.stringify(calls), /拼命工作中|已经调用/);
       const initial = JSON.parse(calls.find(call => call.kind === 'card-create')!.payload.data.data);
       const initialSummary = findCardElementsByTag(initial, 'markdown').find(item => item.content.includes('工具调用 ·'));
@@ -624,7 +624,16 @@ describe('feishu adapter card e2e', () => {
       assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.content === 'FINAL_ANSWER'));
       assert.equal(findCardElementsByTag(card, 'collapsible_panel').length, 0);
       assert.match(JSON.stringify(card), /已运行/);
-      assert.match(JSON.stringify(card), /工具调用 · 1 \(concise模式, 不可展开, \/concise off切回\)/);
+      assert.match(JSON.stringify(card), /工具调用 · 1 \(concise模式\)/);
+      const detailButton = findCardElementsByTag(card, 'button').find(item => item.text.content === '查看详情');
+      assert.ok(detailButton);
+      const detailId = detailButton.value.callback_data.split(':')[1];
+      const { ToolDetailsStore } = await import('../../../../storage/tool-details.js');
+      const details = new ToolDetailsStore().readSnapshot(detailId);
+      assert.equal(details?.status, 'completed');
+      assert.equal(details?.tools.length, 1);
+      assert.match(JSON.stringify(details?.tools), /PRIVATE_OUTPUT/);
+      assert.equal(new ToolDetailsStore().readView(detailId), null, 'no detail card before a click');
       const summary = findCardElementsByTag(card, 'markdown').find(item => item.content.includes('工具调用 · 1'));
       assert.equal(summary?.text_size, 'notation');
       assert.match(summary?.content || '', /^<font color='grey'>/);

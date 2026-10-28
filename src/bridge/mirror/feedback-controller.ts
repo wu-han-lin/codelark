@@ -177,6 +177,9 @@ export function createMirrorFeedbackController(
     const adapter = getMirrorStreamingAdapter(subscription);
     if (!adapter) return;
     const target = createStreamTarget(subscription, turn, adapter);
+    adapter.onStreamToolDetails?.(subscription.chatId, Array.from(turn.toolCalls.values()), turn.streamKey);
+    adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+      userMessageCount: turn.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }, turn.streamKey);
     pushStreamFeedbackHistory(target, conciseProgressHistory(turn.toolCalls.size));
     pushMirrorStreamingStatus(subscription, turn);
   }
@@ -470,6 +473,7 @@ export function createMirrorFeedbackController(
     const pendingTurn = subscription.pendingTurn;
     if (!adapter || !pendingTurn?.streamStarted) return;
     if (usesConcise(subscription, pendingTurn)) {
+      adapter.onStreamToolDetails?.(subscription.chatId, Array.from(pendingTurn.toolCalls.values()), pendingTurn.streamKey);
       adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
         toolCallCount: pendingTurn.toolCalls.size }, pendingTurn.streamKey);
       adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseTerminalText('', status)), pendingTurn.streamKey);
@@ -601,6 +605,7 @@ export function createMirrorFeedbackController(
     if (getChannelProviderKey(subscription.channelType) === 'feishu' && typeof adapter.onStreamEnd === 'function') {
       try {
         if (concise) {
+          if (turn.toolDetails) adapter.onStreamToolDetails?.(subscription.chatId, turn.toolDetails, turn.streamKey);
           adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
             toolCallCount: turn.toolCallCount ?? 0 }, turn.streamKey);
           // Replace the progress row, retaining the native boundary for reply-to-card forks.

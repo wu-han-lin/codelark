@@ -76,11 +76,13 @@ describe('concise mirror delivery', () => {
     assert.equal(adapter.tools.length, 0);
     assert.equal(adapter.tasks.length, 0);
     assert.equal(adapter.texts.length, 0);
-    assert.match(JSON.stringify(adapter.histories.at(-1)), /工具调用 · 2 \(concise模式, 不可展开, \/concise off切回\)/);
+    assert.match(JSON.stringify(adapter.histories.at(-1)), /工具调用 · 2 \(concise模式\)/);
     assert.doesNotMatch(JSON.stringify([adapter.histories, adapter.statuses]), /PRIVATE_/);
     assert.match(adapter.statuses.at(-1)!, /Context 84k.*↑84k/);
     assert.match(JSON.stringify(adapter.metadata.at(-1)), /codex.*effort:high.*model:gpt-6-astra/);
     const turns = consume({ role: 'assistant', content: 'FINAL_ONLY' }, { type: 'task_complete', content: 'FINAL_ONLY' });
+    assert.equal(turns[0]!.toolDetails?.length, 2);
+    assert.match(JSON.stringify(turns[0]!.toolDetails), /PRIVATE_OUTPUT/);
     assert.equal(turns[0]!.forkSource!.signature, turns[0]!.signature);
     assert.deepEqual(await controller.deliverMirrorTurns(subscription, turns), { deliveredCount: 1 });
     assert.equal(adapter.streamEnds.at(-1)!.text, 'FINAL_ONLY');
@@ -101,6 +103,17 @@ describe('concise mirror delivery', () => {
     assert.equal(subscription.pendingTurn?.concise, false);
     const turns = consume({ type: 'task_complete', content: 'done' });
     assert.equal(turns[0]?.concise, false);
+  });
+
+  it('retains user input boundaries in concise metadata while hiding their text', () => {
+    const { adapter, consume } = setup();
+    consume({ type: 'task_started', turnId: 'steered-turn' }, { role: 'user', content: 'FIRST_HIDDEN' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
+    consume({ role: 'commentary', content: 'hidden progress' }, { role: 'user', content: 'SECOND_HIDDEN' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 2);
+    consume({ type: 'tool_started', toolId: 't', toolName: 'read' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 2);
+    assert.doesNotMatch(JSON.stringify(adapter.histories), /FIRST_HIDDEN|SECOND_HIDDEN/);
   });
 
   it('pins mode for the current turn and restores full events on the next turn after off', async () => {

@@ -150,6 +150,9 @@ export function createInteractiveStreamUiController(
   const concise = params.concise === true;
   let streamMetadata: StructuredStreamingUiMetadata = {};
   const pushConciseProgress = () => {
+    params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
+    baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
+      userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length });
     baseFeedback.pushHistory(conciseProgressHistory(params.streamState.toolCalls.size));
   };
   let hasStructuredContent = false;
@@ -305,6 +308,7 @@ export function createInteractiveStreamUiController(
           ? appendContextUsageCompactText(responseText, params.streamState.contextUsage)
           : responseText;
         if (concise) {
+          params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
           baseFeedback.pushMetadata({ ...streamMetadata, concise: true, toolCallCount: params.streamState.toolCalls.size });
           baseFeedback.pushHistory(conciseHistory(finalText));
           baseFeedback.pushText(finalText);

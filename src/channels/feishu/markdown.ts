@@ -563,6 +563,10 @@ function buildCardButtonColumn(button: FeishuCardActionButton, chatId?: string):
   };
 }
 
+export function buildToolDetailsButtonColumn(id: string): Record<string, unknown> {
+  return buildCardButtonColumn({ text: '查看详情', callbackData: `clk-tools:${id}:open` })!;
+}
+
 function normalizeSelectElementId(id: string | undefined, index: number): string {
   const normalized = String(id || `command_select_${index + 1}`)
     .replace(/[^A-Za-z0-9_]/g, '_')
@@ -1761,8 +1765,12 @@ export function buildFinalCardJson(
   elements.push(...buildMetadataTagElements(metadata));
 
   if (metadata.concise && metadata.toolCallCount !== undefined) {
-    elements.push({ tag: 'markdown', content: `<font color='grey'>${conciseProgressText(metadata.toolCallCount)}</font>`,
-      text_size: DEFAULT_FEISHU_TOOL_CALL_CARD_STYLE.outerPanel.titleTextSize });
+    const summary = { tag: 'markdown', content: `<font color='grey'>${conciseProgressText(metadata.toolCallCount)}</font>`,
+      text_size: DEFAULT_FEISHU_TOOL_CALL_CARD_STYLE.outerPanel.titleTextSize };
+    elements.push(metadata.toolDetailsId ? { tag: 'column_set', columns: [
+      { tag: 'column', width: 'weighted', weight: 1, elements: [summary] },
+      buildToolDetailsButtonColumn(metadata.toolDetailsId),
+    ] } : summary);
   }
 
   // Main text content

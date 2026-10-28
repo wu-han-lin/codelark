@@ -95,6 +95,16 @@
 - 更新日志 `/home/tiger/.codelark/logs/hot-update-20261028-151806.log`，运行日志 `/home/tiger/.codelark/logs/bridge.log`。权限自动检测仍只是已讨论的改进方案，未包含在本次部署。
 # 默认 Concise 展示
 
+## 工具详情按需查看
+
+- 用户选择独立详情卡：主卡灰色工具计数旁提供入口，第一次点击才回复详情，翻页/刷新复用同一张卡。
+- mirror/SDK 在过滤展示前保存规范化工具快照；按轮次、通道和群隔离，完成及重启后可读。阅读快照固定，刷新回到最新快照第一页。
+- 复用既有工具渲染和容量分页，包括超长单工具输出；按钮操作不进入 Agent 路由、不影响完成 @。
+- 修复 concise 隐藏用户正文导致运行中追加消息不分卡：独立记录输入边界，连续输入及立即收尾都逐张推进；工具状态刷新和查看详情不分卡。
+- 类型检查、构建及完整回归通过（2151 pass、6 skip、0 fail）。dev-debug 真人查看/前后翻页、450行 API 分页、400行真实模型输出和更新后复用均通过；真实模型运行中追加输入生成第二张主卡，最终回复在最新卡，同轮共享详情。
+- 两个本任务测试群已逐个用户身份解散并回读确认；证据保留在 work/tool-details-live 与 work/tool-details-api。
+- 2026-10-29 00:33 已执行 `bash scripts/hot-update-bridge.sh --skip-tests`，无 pull，跳过的是同批已通过的完整回归。默认 Bridge PID2347270，原生 Agent PID1789046、会话/绑定及其他 Bridge 不变，UI4781 HTTP200；验收器 exit0。更新日志 `/home/tiger/.codelark/logs/hot-update-20261029-003250.log`，Bridge 日志 `/home/tiger/.codelark/logs/bridge.log`。
+
 - 默认开启 `/concise`，执行中同一卡片以灰色小字更新“工具调用 · N (concise模式, 不可展开, /concise off切回)”，结束后保留该汇总及最终答复。
 - 运行中与终态共用汇总文案，首次建卡占位也保持一致；正常最终答复不受灰色字号影响。此次修正 typecheck/build 和完整回归通过，2133 pass/6 skip/0 fail。
 - dev-debug 真实模型运行中1/2次工具计数及最终答复均用户身份读回通过，同卡更新、旧文案消失、模型标签和状态栏保留。证据 work/concise-bridge-live-v2/release-running-display.json；复用已有测试群，未新增群。
