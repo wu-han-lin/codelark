@@ -183,6 +183,7 @@ interface FeishuCardState {
   lastFlushErrorAt: number | null;
   lastFlushError: string | null;
   consecutiveFlushFailures: number;
+  closingStream?: boolean;
   lastFullRefreshAttemptAt: number;
   lastSuccessfulFullRefreshAt: number | null;
   perf: FeishuCardPerfStats;
@@ -1194,9 +1195,18 @@ function isFeishuCardPayloadLimitError(error: unknown): boolean {
   const code = error && typeof error === 'object'
     ? (error as Record<string, unknown>).code
     : undefined;
-  if ([200850, 200860, '200850', '200860'].includes(code as number | string)) return true;
+  if (code === 200860 || code === '200860') return true;
   const message = error instanceof Error ? error.message : String(error || '');
-  return /(?:code=|code:\s*)2008(?:50|60)\b/.test(message);
+  return /(?:code=|code:\s*)200860\b/.test(message);
+}
+
+function isFeishuCardStreamClosedError(error: unknown): boolean {
+  const code = error && typeof error === 'object'
+    ? (error as Record<string, unknown>).code
+    : undefined;
+  if ([200850, 300309, '200850', '300309'].includes(code as number | string)) return true;
+  const message = error instanceof Error ? error.message : String(error || '');
+  return /(?:code=|code:\s*)(?:200850|300309)\b/.test(message);
 }
 
 function isFeishuCardInvalidError(error: unknown): boolean {
@@ -3928,7 +3938,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   private enqueueCardFlush(streamKey: string): void {
     const state = this.activeCards.get(streamKey);
-    if (!state) return;
+    if (!state || state.closingStream) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
@@ -3955,7 +3965,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private scheduleCardFlush(streamKey: string): void {
     if (this.runtimeHandoffInProgress) return;
     const state = this.activeCards.get(streamKey);
-    if (!state) return;
+    if (!state || state.closingStream) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
@@ -4192,7 +4202,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     metadata: StructuredStreamingUiMetadata,
     reason: string,
   ): Promise<boolean> {
-    // 飞书 200850/200860 payload 限制不是组件数问题；从“上一个已渲染 group”后续接，保留当前正在更新的 group。
+    // 飞书 payload 限制不是组件数问题；从“上一个已渲染 group”后续接，保留当前正在更新的 group。
     const offsets = this.streamingCardContinuationOffsets(state);
     console.log('[feishu-adapter] Streaming card forcing continuation rollover:', {
       streamKey,
@@ -4281,6 +4291,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       );
       if (state.historyDriven) {
         const history = (staticCard.body as { elements: Array<Record<string, unknown>> }).elements
+          .flatMap((element) => Array.isArray(element.columns) ? element.columns : [element])
           .find((element) => element.element_id === 'stream_history');
         if (history) history.elements = state.renderedHistoryElementIds
           .map((id) => JSON.parse(state.renderedHistoryElementJson[id]!));
@@ -4774,7 +4785,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
             return action;
           });
           const batchStartedAt = Date.now();
-          const result = await this.withFeishuRequestTimeout(streamKey, `card.batchUpdate:${batchableUpdates.map((item) => item.elementId).join(',')}`, () => cardkit.card.batchUpdate({
+          const result = await this.withStreamingCardRequest(streamKey, state, `card.batchUpdate:${batchableUpdates.map((item) => item.elementId).join(',')}`, () => cardkit.card.batchUpdate({
             path: { card_id: cardId },
             data: {
               actions: JSON.stringify(actions),
@@ -4826,18 +4837,22 @@ export class FeishuAdapter extends BaseChannelAdapter {
         }
 
         if (update.kind === 'content') {
-          const sequence = state.sequence;
+          let sequence = state.sequence;
           const backgroundPromise = this.dispatchFeishuRequestInBackground(
             streamKey,
+            state,
             `cardElement.content:${update.elementId}`,
-            () => cardkit.cardElement.content({
-              path: { card_id: cardId, element_id: update.elementId },
-              data: { content: update.content || '', sequence },
-            }),
+            () => {
+              sequence = state.sequence;
+              return cardkit.cardElement.content({
+                path: { card_id: cardId, element_id: update.elementId },
+                data: { content: update.content || '', sequence },
+              });
+            },
             {
               onSuccess: () => {
                 const current = this.activeCards.get(streamKey);
-                if (!current || current.cardId !== cardId) return;
+                if (!current || current.cardId !== cardId || current.closingStream) return;
                 emitRealE2eStreamCardCheckpoint({
                   kind: 'element',
                   streamKey,
@@ -4860,7 +4875,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
               },
               onError: async (err) => {
                 const current = this.activeCards.get(streamKey);
-                if (!current || current.cardId !== cardId) return;
+                if (!current || current.cardId !== cardId || current.closingStream) return;
                 if (isFeishuCardPayloadLimitError(err)) {
                   // Keep this request in flight through the state handoff. Otherwise
                   // its cleanup runs on the source card before the continuation
@@ -4908,7 +4923,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.create || !update.element) {
             throw new Error('cardElement.create is unavailable');
           }
-          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.create:${update.elementId}`, () => cardkit.cardElement.create({
+          const result = await this.withStreamingCardRequest(streamKey, state, `cardElement.create:${update.elementId}`, () => cardkit.cardElement.create({
             path: { card_id: cardId },
             data: {
               type: 'append',
@@ -4922,7 +4937,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.patch || !update.partialElement) {
             throw new Error('cardElement.patch is unavailable');
           }
-          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.patch:${update.elementId}`, () => cardkit.cardElement.patch({
+          const result = await this.withStreamingCardRequest(streamKey, state, `cardElement.patch:${update.elementId}`, () => cardkit.cardElement.patch({
             path: { card_id: cardId, element_id: update.elementId },
             data: {
               partial_element: JSON.stringify(update.partialElement),
@@ -5137,6 +5152,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     let terminalReactionEmoji: string | null = null;
     let streamingModeClosed = false;
+    state.closingStream = true;
     try {
       // Step 1: Close streaming mode
       state.sequence++;
@@ -5658,7 +5674,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         sequence: state.sequence,
         cardJson: refreshCardJson,
       });
-      const refreshResult = await this.withFeishuRequestTimeout(streamKey, 'card.update:streaming_refresh', () => cardkit.card.update({
+      const refreshResult = await this.withStreamingCardRequest(streamKey, state, 'card.update:streaming_refresh', () => cardkit.card.update({
         path: { card_id: state.cardId },
         data: {
           card: {
@@ -5827,8 +5843,45 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
   }
 
+  private async withStreamingCardRequest<T>(
+    streamKey: string,
+    state: FeishuCardState,
+    target: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const result = await this.withFeishuRequestTimeout(streamKey, target, operation);
+      assertFeishuApiOk(result, target);
+      return result;
+    } catch (error) {
+      if (!isFeishuCardStreamClosedError(error)
+        || this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
+      const cardkit = (this.restClient as any)?.cardkit?.v1;
+      if (!cardkit?.card?.settings) throw error;
+
+      // Reopen the same card, keeping this flush in flight until its single retry completes.
+      const reopened = await this.withFeishuRequestTimeout(streamKey, 'card.settings:reopen_stream', () => {
+        if (this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
+        return cardkit.card.settings({
+          path: { card_id: state.cardId },
+          data: { settings: JSON.stringify({ config: { streaming_mode: true } }), sequence: ++state.sequence },
+        });
+      });
+      assertFeishuApiOk(reopened, 'card.settings:reopen_stream');
+      if (this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
+      console.log('[feishu-adapter] Streaming mode reopened on the same card:', {
+        streamKey, cardId: state.cardId, messageId: state.messageId, operation: target,
+      });
+      state.sequence += 1;
+      const retried = await this.withFeishuRequestTimeout(streamKey, target, operation);
+      assertFeishuApiOk(retried, target);
+      return retried;
+    }
+  }
+
   private dispatchFeishuRequestInBackground<T>(
     scope: string,
+    state: FeishuCardState,
     target: string,
     operation: () => Promise<T>,
     handlers: {
@@ -5836,7 +5889,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       onError?: (error: unknown) => void | Promise<void>;
     } = {},
   ): Promise<void> {
-    const promise = this.withFeishuRequestTimeout(scope, target, operation)
+    const promise = this.withStreamingCardRequest(scope, state, target, operation)
       .then((result) => {
         assertFeishuApiOk(result, target);
         handlers.onSuccess?.(result);

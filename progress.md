@@ -1,5 +1,12 @@
 # 开发进度
 
+## 流式超时原卡恢复（2026-10-28）
+
+- 修正200850/300309超时或关闭被当成内容超限的问题：原卡重开流式并最多重试一次当前更新；200860真实体积超限仍分页。
+- 保留恢复期间的最新输入，终态关闭后禁止异步重开。修正concise续接旧卡恢复为Thinking的布局查找问题。
+- typecheck/build及完整回归通过：2143 pass/6 skip/0 fail。dev-debug部署后两种模式均实测超过11分钟，收到平台真实200850后在原card/message上重开，最终答复和完成提醒送达。
+- concise全程1卡；full在原卡恢复后因工具详情接近预算正常分成2卡，游标推进及分页日志已核验，未因超时新开卡。通过公开relay运行真实模型，用户身份回读；非真人WS输入测试。两测试群均已解散，证据work/stream-reopen-live。
+- 已热更新当前Bridge（PID2229263），当前session/thread/native进程及其他Bridge未变，工作台HTTP200。命令`bash scripts/hot-update-bridge.sh --skip-tests`，未pull，同批完整测试已通过；日志`/home/tiger/.codelark/logs/hot-update-20261028-221701.log`，Bridge日志`/home/tiger/.codelark/logs/bridge.log`。本地提交，未push或merge。
 ## 完成后自动 @（2026-10-28）
 
 - Mirror与SDK正常交付完成后，回复结果卡片发送一条原生“@用户 已完成”；读取群绑定最新用户，支持执行期间补充输入，保留原有卡片样式。
