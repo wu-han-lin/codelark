@@ -7,6 +7,7 @@ git 不要提交 `STATUS.md`
 - 向用户提供 URL 时，必须使用 Markdown 超链接（例如 `[打开授权页面](https://example.com)`）或独立代码块；不要直接发送裸 URL，以免当前聊天客户端无法点击或错误解析。
 
 ## 开发工作流
+- 持久记忆（用户于 2026-10-29 明确更新）：以后不需要用户 review，由 Agent 自行端到端完成审阅、实现、验证和本地提交；这覆盖此前 commit 前等待用户 review 的要求。发布仍先在 dev-debug 真实验收，通过后再热更新当前 Bridge；未经明确授权不 push 或 merge。
 - 本仓库的 Node.js 开发命令使用 Node.js 24。
 - 运行 `npm run build`、`npm test`、`npm run typecheck` 或其他 Node 命令前，除非当前 shell 已经是 Node.js 24，否则先运行 `nvm use 24`。
 - 由于环境可能带有普通 Node 不接受的 `NODE_OPTIONS`，必要时使用 `unset NODE_OPTIONS; source ~/.nvm/nvm.sh && nvm use 24 && ...`。

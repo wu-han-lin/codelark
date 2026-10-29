@@ -83,6 +83,17 @@ const MAX_SESSION_TITLE_SCAN_BYTES = 512 * 1024;
 const MAX_SESSION_MODEL_SCAN_BYTES = 2 * 1024 * 1024;
 const TITLE_MAX_CHARS = 72;
 const sessionFileByThreadId = new Map<string, string>();
+interface SessionModelCacheEntry {
+  filePath: string;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  offset: number;
+  model?: string;
+}
+const sessionModelCache = new Map<string, SessionModelCacheEntry>();
 
 function sessionFileCacheKey(threadId: string): string {
   return `${getCodexSessionsRoot()}\0${threadId}`;
@@ -260,33 +271,80 @@ export function getCodexSessionByThreadId(threadId: string): CodexSessionSummary
 }
 
 export function readCodexSessionModel(threadId: string): string | undefined {
+  const key = sessionFileCacheKey(threadId);
   const session = getCodexSessionByThreadId(threadId);
-  if (!session) return undefined;
+  if (!session) {
+    sessionModelCache.delete(key);
+    return undefined;
+  }
   try {
-    const size = fs.statSync(session.filePath).size;
-    const start = Math.max(0, size - MAX_SESSION_MODEL_SCAN_BYTES);
-    const text = readFileUtf8Range(session.filePath, start, size);
-    const lines = text.split(/\r?\n/u);
-    // The first row can be partial when the bounded tail starts in a large
-    // event. Reverse scanning naturally skips that unparsable fragment.
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]?.trim();
-      if (!line) continue;
-      try {
-        const parsed = JSON.parse(line) as {
-          type?: unknown;
-          payload?: { model?: unknown };
-        };
-        const model = codexRecordedModel(parsed, threadId);
-        if (model) return model;
-      } catch {
-        // Continue past partial or unrelated rows.
+    const fd = fs.openSync(session.filePath, 'r');
+    try {
+      const stat = fs.fstatSync(fd);
+      const previous = sessionModelCache.get(key);
+      const sameFile = previous?.filePath === session.filePath && previous.dev === stat.dev && previous.ino === stat.ino;
+      if (sameFile && previous.size === stat.size
+        && previous.mtimeMs === stat.mtimeMs && previous.ctimeMs === stat.ctimeMs) return previous.model;
+      const cached = sameFile && stat.size > previous.size ? previous : undefined;
+      const result = scanSessionModel(fd, cached?.offset ?? 0, stat.size, threadId);
+      if (!result) {
+        sessionModelCache.delete(key);
+        return undefined;
       }
+      const model = result.model ?? cached?.model;
+      sessionModelCache.set(key, { filePath: session.filePath, dev: stat.dev, ino: stat.ino, size: stat.size,
+        mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, offset: result.offset, model });
+      return model;
+    } finally {
+      fs.closeSync(fd);
     }
-  } catch {
-    // Display probing is best effort and must never break a turn.
+  } catch (error) {
+    sessionModelCache.delete(key);
+    if (!['ENOENT', 'EACCES', 'EPERM', 'EIO', 'ESTALE'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+    // An unavailable native history must not break display updates.
   }
   return undefined;
+}
+
+function scanSessionModel(fd: number, start: number, end: number, threadId: string): { offset: number; model?: string } | undefined {
+  const fragments: Buffer[] = [];
+  let offset: number | undefined;
+  const readModel = (): string | undefined => {
+    const text = Buffer.concat(fragments.reverse()).toString('utf8').trim();
+    fragments.length = 0;
+    if (!text) return;
+    let parsed;
+    try { parsed = JSON.parse(text); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return; // Native writers can leave an incomplete final JSON row.
+    }
+    return parsed && typeof parsed === 'object' ? codexRecordedModel(parsed, threadId) : undefined;
+  };
+  // Scan backward without a total tail limit, joining bytes before decoding so
+  // a JSON row (or UTF-8 character) crossing a block boundary remains intact.
+  while (end > start) {
+    const blockStart = Math.max(start, end - 64 * 1024);
+    const block = Buffer.alloc(end - blockStart);
+    let read = 0;
+    while (read < block.length) {
+      const count = fs.readSync(fd, block, read, block.length - read, blockStart + read);
+      if (count === 0) return; // Truncated during the scan; do not cache stale data.
+      read += count;
+    }
+    let rowEnd = block.length;
+    for (let newline = block.lastIndexOf(0x0a); newline >= 0; newline = newline > 0 ? block.lastIndexOf(0x0a, newline - 1) : -1) {
+      offset ??= blockStart + newline + 1;
+      fragments.push(block.subarray(newline + 1, rowEnd));
+      const model = readModel();
+      if (model) return { offset, model };
+      rowEnd = newline;
+    }
+    fragments.push(block.subarray(0, rowEnd));
+    end = blockStart;
+  }
+  // Revisit the unfinished last row on the next append instead of skipping it.
+  return { offset: offset ?? start, model: readModel() };
 }
 
 function codexRecordedModel(parsed: { type?: unknown; payload?: { type?: unknown; thread_id?: unknown; model?: unknown; thread_settings?: { model?: unknown } } }, threadId: string): string | undefined {

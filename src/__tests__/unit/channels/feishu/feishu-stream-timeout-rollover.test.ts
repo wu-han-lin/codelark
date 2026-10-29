@@ -8,6 +8,160 @@ const chat = 'timeout-chat';
 const stream = 'timeout-stream';
 const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
 
+for (const concise of [true, false]) {
+  it(`reserves cards before native consumption and routes replies by input ID (concise=${concise})`, { timeout: 5_000 }, async () => {
+    const f = fixture(0);
+    try {
+      f.adapter.onStreamMetadata(chat, { concise, userMessageCount: 0 }, stream);
+      f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'OLD GOAL' }], stream);
+      await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+      f.adapter.onInputAccepted(chat, 'om_first', { concise });
+      await f.continuationStarted.promise;
+      f.adapter.onInputAccepted(chat, 'om_second', { concise });
+      f.adapter.onInputAccepted(chat, 'om_second', { concise });
+      f.releaseContinuation.resolve();
+      await until(() => f.internal.activeCards.size === 3);
+      assert.equal(f.requests.filter(r => r.kind === 'create').length, 3, 'cards exist without any native user history');
+      const first = { type: 'markdown' as const, role: 'user' as const, content: 'same', inputMessageId: 'om_first' };
+      const second = { ...first, inputMessageId: 'om_second' };
+      f.adapter.onStreamInput(chat, 'om_first', stream);
+      f.adapter.onStreamMetadata(chat, { concise, userMessageCount: 1 }, stream);
+      const firstDetailsId = f.internal.pendingStreamMetadata.get(f.internal.resolveStreamKey(chat, stream))?.toolDetailsId;
+      f.adapter.onStreamHistory(chat, concise ? conciseProgressHistory(1) : [first], stream);
+      assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-2');
+      f.adapter.onStreamInput(chat, 'om_second', stream);
+      f.adapter.onStreamMetadata(chat, { concise, userMessageCount: 2 }, stream);
+      if (concise) assert.equal(f.internal.pendingStreamMetadata.get(f.internal.resolveStreamKey(chat, stream))?.toolDetailsId,
+        firstDetailsId, 'one native turn keeps one shared tool detail view');
+      f.adapter.onStreamHistory(chat, concise ? conciseProgressHistory(2) : [first, second], stream);
+      f.adapter.onStreamHistory(chat, [first, { type: 'markdown', role: 'assistant', content: 'STALE SNAPSHOT' }], stream);
+      const answer = { type: 'markdown' as const, role: 'assistant' as const, content: 'SECOND FINAL',
+        forkSource: { sessionId: 's', threadId: 't', signature: 'a'.repeat(40) } };
+      f.adapter.onStreamHistory(chat, concise ? [answer] : [first, second, answer], stream);
+      assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-3');
+      assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'SECOND FINAL', stream), true);
+      await Promise.all(f.internal.inputCardClosures.values());
+      assert.equal(f.requests.filter(r => r.kind === 'create').length, 3, 'history replay cannot create duplicate cards');
+      assert.ok(f.requests.some(r => r.kind === 'update' && r.payload.path.card_id === 'card-3' && JSON.stringify(r.payload).includes('SECOND FINAL')));
+      const final = f.requests.findLast(r => r.kind === 'update' && r.payload.path.card_id === 'card-3')!;
+      assert.doesNotMatch(JSON.stringify(final), /STALE SNAPSHOT|OLD GOAL/);
+      for (const request of f.requests.filter(r => ['card-1', 'card-2'].includes(r.payload.path?.card_id))) {
+        assert.doesNotMatch(JSON.stringify(request), /SECOND FINAL/);
+      }
+      f.adapter.onInputAccepted(chat, 'om_second', { concise });
+      await nextTurn();
+      assert.equal(f.requests.filter(r => r.kind === 'create').length, 3, 'duplicate delivery after completion is harmless');
+    } finally { f.cleanup(); }
+  });
+}
+
+it('binds tool details received while a reserved card is still being created', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  const bindings: Array<[string, string]> = [];
+  f.internal.toolDetailsStore.bindMessage = (id: string, messageId: string) => bindings.push([id, messageId]);
+  try {
+    f.adapter.onInputAccepted(chat, 'om_before', { concise: true });
+    await until(() => f.internal.activeCards.size === 1);
+    f.adapter.onInputAccepted(chat, 'om_details', { concise: true });
+    await f.continuationStarted.promise;
+    f.adapter.onStreamInput(chat, 'om_details', stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 1 }, stream);
+    const id = f.internal.pendingStreamMetadata.get(f.internal.resolveStreamKey(chat, stream)).toolDetailsId;
+    assert.ok(id);
+    f.releaseContinuation.resolve();
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-2');
+    assert.ok(bindings.some(([detailsId, messageId]) => detailsId === id && messageId === 'message-2'));
+    await f.adapter.onStreamEnd(chat, 'completed', 'DONE', stream);
+  } finally { f.cleanup(); }
+});
+
+it('keeps completion on the consumed input while a later input is still queued', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    f.adapter.onInputAccepted(chat, 'om_consumed', { concise: true });
+    f.adapter.onInputAccepted(chat, 'om_queued', { concise: true });
+    await until(() => f.internal.activeCards.size === 2);
+    f.adapter.onStreamInput(chat, 'om_consumed', 'native-one');
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'FIRST FINAL' }], 'native-one');
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, 'native-one'), 'message-1');
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'FIRST FINAL', 'native-one'), true);
+    assert.equal(f.internal.activeCards.size, 1, 'queued receipt survives prior native completion');
+    f.adapter.onStreamInput(chat, 'om_queued', 'native-two');
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, 'native-two'), 'message-2');
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'SECOND FINAL', 'native-two'), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 2);
+    for (const request of f.requests.filter(r => r.payload.path?.card_id === 'card-2')) {
+      assert.doesNotMatch(JSON.stringify(request), /FIRST FINAL/);
+    }
+  } finally { f.cleanup(); }
+});
+
+it('adopts a native receipt before acceptance returns, including finalization during creation', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  try {
+    f.adapter.onStreamInput(chat, 'om_race', stream);
+    f.adapter.onInputAccepted(chat, 'om_race', { concise: true });
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 1 }, stream);
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'FAST FINAL' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'FAST FINAL', stream), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
+    assert.match(JSON.stringify(f.requests.findLast(r => r.kind === 'update')), /FAST FINAL/);
+  } finally { f.cleanup(); }
+});
+
+it('preserves pending input cards and routing across an adapter handoff', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    f.adapter.onInputAccepted(chat, 'om_handoff', { concise: true });
+    f.adapter.onStreamInput(chat, 'om_handoff', stream);
+    const handoff = await f.adapter.takeRuntimeHandoff();
+    f.adapter.restoreRuntimeHandoff(handoff);
+    f.adapter.onInputAccepted(chat, 'om_handoff', { concise: true });
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-1');
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'AFTER HANDOFF' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'AFTER HANDOFF', stream), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
+  } finally { f.cleanup(); }
+});
+
+it('waits for an old in-flight flush before freezing without sending the new answer to that card', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  const started = deferred();
+  const release = deferred();
+  f.releaseContinuation.resolve();
+  let held = false;
+  const content = f.internal.restClient.cardkit.v1.cardElement.content;
+  f.internal.restClient.cardkit.v1.cardElement.content = async (payload: any) => {
+    if (!held && payload.path.card_id === 'card-1' && payload.data.content === 'OLD FLUSH') {
+      held = true;
+      started.resolve();
+      await release.promise;
+    }
+    return content(payload);
+  };
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 0 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(0), stream);
+    await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    f.adapter.onStreamStatus(chat, 'OLD FLUSH', stream);
+    await started.promise;
+    f.adapter.onInputAccepted(chat, 'om_during_flush', { concise: true });
+    f.adapter.onStreamInput(chat, 'om_during_flush', stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 1 }, stream);
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'NEW FINAL' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'NEW FINAL', stream), true);
+    assert.equal(f.requests.some(r => r.kind === 'settings' && r.payload.path.card_id === 'card-1'), false);
+    release.resolve();
+    await Promise.all(f.internal.inputCardClosures.values());
+    assert.ok(f.requests.some(r => r.kind === 'update' && r.payload.path.card_id === 'card-1'));
+    for (const request of f.requests.filter(r => r.payload.path?.card_id === 'card-1')) {
+      assert.doesNotMatch(JSON.stringify(request), /NEW FINAL/);
+    }
+  } finally { release.resolve(); f.cleanup(); }
+});
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -107,6 +261,58 @@ it('opens a new concise card for every user input even when all user text is hid
     assert.equal(final.payload.path.card_id, 'card-6');
     assert.match(final.payload.data.card.data, /FINAL/);
   } finally { f.cleanup(); }
+});
+
+it('splits the first human input after a zero-input automatic turn, including finalization', { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 0 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(2), stream);
+    await f.internal.waitForStructuredStreamingUiMessageId(chat, stream);
+    assert.equal(f.state().userMessageCount, 0);
+    for (let i = 0; i < 3; i++) {
+      f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 0 }, stream);
+      f.adapter.onStreamHistory(chat, conciseProgressHistory(i + 3), stream);
+    }
+    await f.internal.awaitCardFlushCompletion(stream, 1000);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: 1 }, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, toolCallCount: 5 }, stream);
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'HUMAN FINAL' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'HUMAN FINAL', stream), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 2);
+    assert.equal(f.requests.filter(r => r.kind === 'update').at(-1)!.payload.path.card_id, 'card-2');
+    const oldCardWrites = f.requests.filter(r => r.payload.path?.card_id === 'card-1');
+    assert.ok(oldCardWrites.some(r => r.kind === 'update'), 'exercise static finalization of the old automatic card');
+    assert.doesNotMatch(JSON.stringify(oldCardWrites), /HUMAN FINAL/, 'a new reply must never be written above its user message');
+    const finalCard = f.requests.filter(r => r.kind === 'update' && r.payload.path.card_id === 'card-2').at(-1)!;
+    assert.match(finalCard.payload.data.card.data, /HUMAN FINAL/);
+  } finally { f.cleanup(); }
+});
+
+for (const initialCount of [0, 1]) it(`preserves the initial count ${initialCount} while card creation is in flight`, { timeout: 5_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const firstCreate = deferred();
+  const create = f.internal.restClient.cardkit.v1.card.create;
+  f.internal.restClient.cardkit.v1.card.create = async (payload: unknown) => {
+    await firstCreate.promise;
+    return create(payload);
+  };
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: initialCount }, stream);
+    f.adapter.onMirrorStreamStart(chat, stream);
+    await nextTurn();
+    f.adapter.onStreamMetadata(chat, { concise: true, userMessageCount: initialCount + 1 }, stream);
+    f.adapter.onStreamHistory(chat, conciseProgressHistory(1), stream);
+    firstCreate.resolve();
+    await f.internal.waitForStructuredStreamingUiMessageId(chat, stream);
+    await until(() => f.state()?.cardId === 'card-2');
+    await f.internal.awaitCardFlushCompletion(stream, 1000);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 2);
+    assert.equal(f.state().userMessageCount, initialCount + 1);
+  } finally { firstCreate.resolve(); f.cleanup(); }
 });
 
 for (const code of [200860]) {

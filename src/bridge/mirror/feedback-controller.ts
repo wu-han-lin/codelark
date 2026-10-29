@@ -1,4 +1,5 @@
 import type { BaseChannelAdapter } from '../../channels/contracts.js';
+import { latestInputMessageId } from '../../shared/accepted-input.js';
 import { deliver, enqueueDelivery } from '../../channels/delivery/deliver.js';
 import { StructuredStreamDeliveryError } from '../../channels/delivery/stream-feedback-error.js';
 import { supportsOutboundArtifacts } from '../../channels/delivery/artifacts.js';
@@ -303,8 +304,12 @@ export function createMirrorFeedbackController(
 
     try {
       const metadata = getMirrorStreamMetadata(subscription);
+      const inputId = latestInputMessageId(turnState.historyItems);
+      if (inputId) adapter.onStreamInput?.(subscription.chatId, inputId, turnState.streamKey);
       adapter.onStreamMetadata?.(subscription.chatId, usesConcise(subscription, turnState)
-        ? { ...metadata, concise: true } : metadata, turnState.streamKey);
+        ? { ...metadata, concise: true,
+          userMessageCount: turnState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }
+        : metadata, turnState.streamKey);
       adapter.onMirrorStreamStart?.(subscription.chatId, turnState.streamKey);
       deps.onMirrorStreamStart?.(subscription, turnState);
       if (!adapter.onMirrorStreamStart) {
@@ -322,6 +327,8 @@ export function createMirrorFeedbackController(
     turnState: BridgeMirrorTurnState,
     adapter: BaseChannelAdapter,
   ) {
+    const inputId = latestInputMessageId(turnState.historyItems);
+    if (inputId) adapter.onStreamInput?.(subscription.chatId, inputId, turnState.streamKey);
     return createMirrorStreamFeedbackTarget(subscription, turnState, adapter, startMirrorStreaming);
   }
 
@@ -753,7 +760,9 @@ export function createMirrorFeedbackController(
       onTurnStarted: (subscription, turnState) => {
         usesConcise(subscription, turnState);
         deps.onMirrorTurnStarted?.(subscription, turnState);
-        if (turnState.concise) pushConciseProgress(subscription, turnState);
+        // task_started precedes its input in native histories. Start on the first
+        // input/progress event so a normal turn does not create an extra zero-input card.
+        if (turnState.concise && turnState.historyItems.length > 0) pushConciseProgress(subscription, turnState);
       },
       onStreamText: updateMirrorStreaming,
       onHistoryCheckpoint: (subscription, turnState) => {

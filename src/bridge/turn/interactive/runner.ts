@@ -65,6 +65,7 @@ import {
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
 import { sessionUsesConcise } from '../../session/concise.js';
+import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../../shared/accepted-input.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -331,6 +332,9 @@ export async function runInteractiveMessage(
   const taskId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const taskStartedAt = nowMs();
   const streamState = createStreamState(taskStartedAt);
+  if (useInteractiveStreamUi && (msg.text.trim() || attachments?.length)) {
+    applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(msg.text || DEFAULT_ATTACHMENT_PROMPT, msg), msg.contextText);
+  }
   const externalTerminal = createExternalTerminalFinalizationController({
     abortSignal: taskAbort.signal,
     hasCodexThread: () => Boolean(observedCodexThreadId),
@@ -361,6 +365,12 @@ export async function runInteractiveMessage(
     },
   };
   deps.registerInteractiveTask(taskState);
+  text = withInputReceipt(text || (attachments?.length ? DEFAULT_ATTACHMENT_PROMPT : ''), msg);
+  const inputId = readInputReceipt(text).messageId;
+  if (inputId && inputId === humanInputMessageId(msg)) {
+    adapter.onInputAccepted?.(msg.address.chatId, inputId, { concise });
+    if (useInteractiveStreamUi) adapter.onStreamInput?.(msg.address.chatId, inputId, streamKey);
+  }
   deps.registerBridgeTurn?.({
     id: taskId,
     sessionId: binding.bridgeSessionId,
@@ -639,7 +649,6 @@ export async function runInteractiveMessage(
   try {
     const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
     if (useInteractiveStreamUi && msg.text.trim()) {
-      applyUnifiedTurnHistoryUserText(streamState, msg.text);
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 

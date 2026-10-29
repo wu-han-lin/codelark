@@ -4,6 +4,7 @@ import type {
   StructuredStreamingUiMetadata,
   StructuredStreamingUiSnapshot,
 } from '../../../channels/contracts.js';
+import { latestInputMessageId } from '../../../shared/accepted-input.js';
 import {
   finalizeStreamFeedback,
   pushStreamFeedbackActions,
@@ -149,7 +150,12 @@ export function createInteractiveStreamUiController(
   const baseFeedback = createInteractiveStreamFeedback(target);
   const concise = params.concise === true;
   let streamMetadata: StructuredStreamingUiMetadata = {};
+  const bindInput = () => {
+    const id = latestInputMessageId(params.streamState.historyItems);
+    if (id) params.adapter.onStreamInput?.(params.chatId, id, params.streamKey);
+  };
   const pushConciseProgress = () => {
+    bindInput();
     params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
     baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
       userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length });
@@ -159,11 +165,13 @@ export function createInteractiveStreamUiController(
   const feedback: InteractiveStreamFeedback = {
     ...baseFeedback,
     pushText(text) {
+      bindInput();
       if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || Boolean(text.trim());
       baseFeedback.pushText(text);
     },
     pushHistory(items) {
+      bindInput();
       if (concise) { pushConciseProgress(); return; }
       hasStructuredContent = hasStructuredContent || items.length > 0;
       baseFeedback.pushHistory(items);
@@ -179,8 +187,10 @@ export function createInteractiveStreamUiController(
       baseFeedback.pushTasks(tasks);
     },
     pushMetadata(metadata) {
+      bindInput();
       streamMetadata = metadata;
-      return baseFeedback.pushMetadata(concise ? { ...metadata, concise: true } : metadata);
+      return baseFeedback.pushMetadata(concise ? { ...metadata, concise: true,
+        userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length } : metadata);
     },
     pushStatus(text) {
       if (!concise) return baseFeedback.pushStatus(text);

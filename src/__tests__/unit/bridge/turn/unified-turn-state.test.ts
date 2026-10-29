@@ -17,8 +17,46 @@ import {
   recordUnifiedTurnContentResponse,
 } from '../../../../bridge/turn/unified-turn-state.js';
 import { codexTurnEventFromSdkToolEvent } from '../../../../runtime/codex/turn-events.js';
+import { formatAutomatedInput } from '../../../../shared/automated-input.js';
+import { withInputReceipt, readInputReceipt, latestInputMessageId } from '../../../../shared/accepted-input.js';
+import { buildHistoryPage } from '../../../../channels/feishu/streaming-history-page.js';
 
 describe('unified-turn-state', () => {
+  it('retains input IDs through replay, deduplicates IDs but not identical human prompts', () => {
+    const state = createUnifiedTurnProgressState(1000);
+    const msg = { messageId: 'om_first', text: 'same prompt', timestamp: 0,
+      address: { channelType: 'feishu', chatId: 'chat', userId: 'user' } };
+    const first = withInputReceipt(msg.text, msg);
+    applyUnifiedTurnHistoryUserText(state, first);
+    applyUnifiedTurnHistoryUserText(state, first);
+    const second = withInputReceipt(msg.text, { ...msg, messageId: 'om_second' });
+    applyUnifiedTurnHistoryUserText(state, `${second}\n<local_attachments>file</local_attachments>`);
+    assert.equal(state.historyItems.length, 2);
+    assert.equal(latestInputMessageId(state.historyItems), 'om_second');
+    assert.doesNotMatch(JSON.stringify(state.historyItems), /codelark_input/);
+    assert.equal(readInputReceipt(first).text, msg.text);
+    assert.equal(withInputReceipt('/compact', msg), '/compact');
+    assert.equal(withInputReceipt('relay', { ...msg, raw: { manualIngress: true } }), 'relay');
+    assert.equal(withInputReceipt('timer', { ...msg, text: formatAutomatedInput('every', 'timer') }), 'timer');
+  });
+  it('keeps scheduled and relayed inputs out of human boundaries in both display modes', () => {
+    const state = createUnifiedTurnProgressState(1000);
+    for (const source of ['every', 'then'] as const) {
+      applyUnifiedTurnHistoryUserText(state, formatAutomatedInput(source, '检查进度\n继续执行'));
+    }
+    const context = '<codelark_source>\n来源会话 ID："monitor"\n当前会话 ID："target"\n</codelark_source>';
+    applyUnifiedTurnHistoryUserText(state, `条件已满足\n\n${context}`);
+    applyUnifiedTurnHistoryUserText(state, `${context}\n\n实际发送的前置来源`);
+    applyUnifiedTurnHistoryUserText(state, 'SDK relay', context);
+    assert.equal(state.historyItems.filter(i => i.type === 'markdown' && i.role === 'user').length, 0);
+    assert.equal(buildHistoryPage(state.historyItems, { historyItemOffset: 0, historyToolCallOffset: 0 }, () => true).hasMore, false);
+    applyUnifiedTurnHistoryUserText(state, '真人追问 /every 现在怎么样了？');
+    const page = buildHistoryPage(state.historyItems, { historyItemOffset: 0, historyToolCallOffset: 0 }, () => true);
+    assert.equal(page.next.historyItemOffset, 5);
+    assert.equal(page.hasMore, true);
+    assert.equal(state.historyItems.filter(i => i.type === 'markdown' && i.role === 'user').length, 1);
+  });
+
   it('tracks activity and content response timestamps monotonically', () => {
     const state = createUnifiedTurnProgressState(1000);
 

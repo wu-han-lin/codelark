@@ -8,6 +8,7 @@
  */
 
 import { sendCursorDesktopMessage } from '../../runtime/cursor/desktop-bridge-client.js';
+import { formatAutomatedInput } from '../../shared/automated-input.js';
 import type {
   ChannelAddress,
   BridgeStatus,
@@ -156,6 +157,7 @@ import {
 } from '../session/support.js';
 import { createConfigService } from '../../configuration/service.js';
 import { sessionUsesConcise } from '../session/concise.js';
+import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../shared/accepted-input.js';
 import {
   getGlobalDefaultChannelConfig,
   getGlobalRuntimeAgent,
@@ -414,6 +416,11 @@ function tmuxSelectionUpdateExitProbeDelayMs(): number {
   if (raw === undefined || raw.trim() === '') return TMUX_SELECTION_UPDATE_EXIT_PROBE_DELAY_MS;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : TMUX_SELECTION_UPDATE_EXIT_PROBE_DELAY_MS;
+}
+
+function acceptInputCard(adapter: BaseChannelAdapter, msg: InboundMessage, prompt: string, sessionId: string): void {
+  const id = readInputReceipt(prompt).messageId;
+  if (id && id === humanInputMessageId(msg)) adapter.onInputAccepted?.(msg.address.chatId, id, { concise: sessionUsesConcise(sessionId) });
 }
 
 function addInboundGetReaction(
@@ -4261,9 +4268,10 @@ async function sendAgentMessageToSession(options: {
 
   const address = agentMessageTaskAddress(options.task);
   const syntheticBinding = buildAgentMessageTaskBinding(options.source, options.task, options.session);
+  const prompt = formatAutomatedInput(options.source, options.prompt);
   const msg: InboundMessage = {
     address,
-    text: options.prompt,
+    text: prompt,
     messageId: options.messageId,
     timestamp: Date.now(),
   };
@@ -4275,14 +4283,14 @@ async function sendAgentMessageToSession(options: {
       if (effectiveRuntimeProvider.provider === 'tmux') {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
-        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: options.prompt }], codexAppServerTurnOptions(syntheticBinding, options.session));
+        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt }], codexAppServerTurnOptions(syntheticBinding, options.session));
         void reconcileMirrorSubscriptions().catch((error) => console.warn('[bridge-manager] app-server mirror:', error));
         return { ok: true };
       }
     }
   }
   if (effectiveRuntimeProvider?.provider === 'tmux' && resolveCursorTransport(options.session) !== 'desktop') {
-    await handleCommand(adapter, msg, `/tmux ${options.prompt}`, {
+    await handleCommand(adapter, msg, `/tmux ${prompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
     });
@@ -4290,7 +4298,7 @@ async function sendAgentMessageToSession(options: {
   }
 
   const displayService = new ThreadDisplayService(getBridgeContext().store);
-  await runInteractiveMessage(adapter, msg, options.prompt, undefined, {
+  await runInteractiveMessage(adapter, msg, prompt, undefined, {
     registerInteractiveTask: (taskState) => INTERACTIVE_RUNTIME.registerInteractiveTask(taskState),
     registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
     resetMirrorSessionForInteractiveRun,
@@ -5393,11 +5401,12 @@ async function handleMessage(
               if (hasAttachments && prepared.persistedFileMeta.length !== msg.attachments!.length) {
                 throw new Error('附件保存失败，消息尚未提交，请重试。');
               }
-              const prompt = sanitizeInput(appendModelContextText(buildConversationPromptText(
-                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), prepared.persistedFileMeta), msg.contextText)).text;
+              const prompt = withInputReceipt(sanitizeInput(appendModelContextText(buildConversationPromptText(
+                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), prepared.persistedFileMeta), msg.contextText)).text, msg);
               if (prompt) {
                 await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt },
                   ...prepared.persistedFileMeta.filter((file) => file.type.startsWith('image/')).map((file) => ({ type: 'localImage' as const, path: file.filePath }))], codexAppServerTurnOptions(binding, session));
+                acceptInputCard(adapter, msg, prompt, session.id);
                 addInboundGetReaction(adapter, msg, 'app_server_input_accepted');
               }
               void reconcileMirrorSubscriptions().catch((error) => console.warn('[bridge-manager] app-server mirror:', error));
@@ -5511,9 +5520,11 @@ async function handleMessage(
       const tmuxProviderForwardStartedAtMs = Date.now();
       try {
         const tmuxProviderCommandStartedAtMs = Date.now();
-        await handleCommand(adapter, msg, `/tmux ${text}`, {
+        const acceptedPrompt = withInputReceipt(text, msg);
+        await handleCommand(adapter, msg, `/tmux ${acceptedPrompt}`, {
           tmuxProviderAutoForward: true,
           onTmuxProviderAutoForwarded: () => {
+            acceptInputCard(adapter, msg, acceptedPrompt, tmuxProviderBridgeSessionId);
             // Get means the tmux input actions completed. It does not claim the
             // TUI has created a turn. Adding it is detached from the message lane.
             addInboundGetReaction(adapter, msg, 'tmux_input_actions_completed');
@@ -5589,7 +5600,8 @@ async function handleMessage(
     try {
       if (!threadId) throw new Error('当前 Cursor Desktop 会话没有绑定 thread，消息未发送。');
       const { text } = sanitizeInput(appendModelContextText(prepareTextAttachmentPrompt({ prompt: modelText, files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }), msg.contextText));
-      const sent = await sendCursorDesktopMessage(threadId, text, {
+      const acceptedPrompt = withInputReceipt(text, msg);
+      const sent = await sendCursorDesktopMessage(threadId, acceptedPrompt, {
         delivery: 'auto',
         isCurrentTarget: () => {
           const currentBinding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
@@ -5598,6 +5610,7 @@ async function handleMessage(
             && resolveCursorTransport(current) === 'desktop' && getSessionCursorSessionId(current) === threadId;
         },
       });
+      acceptInputCard(adapter, msg, acceptedPrompt, tmuxProviderSession.id);
       addInboundGetReaction(adapter, msg, 'cursor_desktop_input_accepted');
       if (sent.status === 'queued' || sent.warning) {
         enqueueBridgeNotice(adapter, msg.address, sent.warning || 'Cursor 未完成 steer，消息已在同一对话排队。', { replyToMessageId: msg.messageId });
@@ -5645,7 +5658,9 @@ async function handleMessage(
         summary: `[TRUNCATED] terminal provider append input truncated from ${promptText.length} chars`,
       });
     }
-    const appended = await injectPromptIntoClaudePtySession(terminalAppendBinding.bridgeSessionId, text);
+    const acceptedPrompt = withInputReceipt(text, msg);
+    const appended = await injectPromptIntoClaudePtySession(terminalAppendBinding.bridgeSessionId, acceptedPrompt);
+    if (appended) acceptInputCard(adapter, msg, acceptedPrompt, terminalAppendBinding.bridgeSessionId);
     store.insertAuditLog({
       channelType: adapter.channelType,
       chatId: msg.address.chatId,

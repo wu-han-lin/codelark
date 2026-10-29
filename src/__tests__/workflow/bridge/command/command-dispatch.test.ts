@@ -9353,9 +9353,9 @@ enabled = true
       } as any,
     );
 
-    await waitForCondition(() => calls.length === 1 && sent.some((message) => message.text.includes('agent saw: follow up after done')));
+    await waitForCondition(() => calls.length === 1 && sent.some((message) => message.text.includes('agent saw:') && message.text.includes('follow up after done')));
     assert.match(sent[0].text, /已创建 \/then 后续输入/);
-    assert.equal(calls[0].prompt, 'follow up after done');
+    assert.equal(calls[0].prompt, '<codelark_automated_input source="then">\nfollow up after done\n</codelark_automated_input>');
     assert.equal(calls[0].runtime, 'claude');
     assert.equal(listThenTasks({ channelType: address.channelType, chatId: address.chatId, statuses: ['pending', 'running'] }).length, 0);
     assert.equal(listThenTasks({ channelType: address.channelType, chatId: address.chatId, statuses: ['completed'] }).length, 1);
@@ -9437,7 +9437,7 @@ enabled = true
     await firstTurn;
 
     await waitForCondition(() => calls.length === 2, 2_000);
-    assert.equal(calls[1].prompt, '第一轮完成后再发送这句话');
+    assert.equal(calls[1].prompt, '<codelark_automated_input source="then">\n第一轮完成后再发送这句话\n</codelark_automated_input>');
     assert.equal(calls[1].runtime, 'claude');
     calls[1].controller.enqueue(sseEvent('text', '第二轮已在第一轮 completed 后启动'));
     calls[1].controller.enqueue(sseEvent('result', { session_id: 'then-partial-second-session' }));

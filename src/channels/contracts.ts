@@ -125,6 +125,10 @@ export abstract class BaseChannelAdapter {
   manageCustomerServiceMode?(_msg: InboundMessage, _args: string): string;
 
   onMessageStart?(_chatId: string, _streamKey?: string): void;
+  /** Reserve a reply card after transport acceptance, before native consumption. */
+  onInputAccepted?(_chatId: string, _messageId: string, _metadata?: StructuredStreamingUiMetadata): void;
+  /** Bind native output to the input identity retained in its transcript. */
+  onStreamInput?(_chatId: string, _messageId: string, _streamKey?: string): void;
   onMessageEnd?(_chatId: string, _streamKey?: string): void;
   acknowledgeUpdate?(_updateId: number): void;
   getPreviewCapabilities?(_chatId: string): PreviewCapabilities | null;

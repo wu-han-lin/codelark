@@ -1,6 +1,9 @@
 import '../../../setup/test-setup.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { parseCodexMirrorRecordText } from '../../../../runtime/codex/session-index/event-mirror-parser.js';
+import { latestInputMessageId } from '../../../../shared/accepted-input.js';
+import { formatAutomatedInput } from '../../../../shared/automated-input.js';
 
 import {
   enqueuePendingMirrorDeliveries,
@@ -11,6 +14,24 @@ import {
 } from '../../../../bridge/mirror/turns.js';
 
 describe('mirror-turns pending delivery queue', () => {
+  it('recovers automatic provenance and human receipt IDs from real native JSONL shapes', () => {
+    const prompts = [
+      '<codex_internal_context source="goal">continue</codex_internal_context>',
+      formatAutomatedInput('every', 'check'),
+      formatAutomatedInput('then', 'next'),
+      '<codelark_source>\nmonitor\n</codelark_source>\n\ncondition met',
+      'human\n<codelark_input message_id="om_jsonl" />',
+    ];
+    const jsonl = prompts.map((prompt, index) => JSON.stringify({ timestamp: `2026-10-29T10:00:0${index}.000Z`,
+      type: 'event_msg', payload: { type: 'user_message', message: prompt } })).join('\n') + '\n';
+    const subscription: any = { sessionId: 's', threadId: 't', pendingTurn: null };
+    consumeMirrorRecords(subscription, parseCodexMirrorRecordText(jsonl).records);
+    const items = subscription.pendingTurn.historyItems;
+    assert.equal(items.filter((item: any) => item.role === 'user').length, 1);
+    assert.equal(items.filter((item: any) => item.role === 'system').length, 3);
+    assert.equal(latestInputMessageId(items), 'om_jsonl');
+    assert.doesNotMatch(JSON.stringify(items), /codelark_input|codex_internal_context/);
+  });
   it('finalizes an error-bearing Codex task_complete as error', () => {
     const subscription = {
       sessionId: 'session-error',

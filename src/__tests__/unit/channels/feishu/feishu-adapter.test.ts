@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventDispatcher } from '@larksuiteoapi/node-sdk';
 
 import { createConfigService } from '../../../../configuration/service.js';
 import * as router from '../../../../bridge/session/channel-router.js';
@@ -2387,6 +2388,42 @@ describe('feishu-adapter structured streaming regions', () => {
     });
 
     assert.equal(await adapter.consumeOne(), null);
+  });
+
+  it('correlates SDK event headers with the receiving instance before filtering', async () => {
+    const adapter = new FeishuAdapter({
+      id: 'feishu-diagnostics', provider: 'feishu', enabled: true, alias: 'test',
+      config: { appId: 'cli-test', appSecret: 'secret-not-for-logs' },
+    });
+    const dispatcher = new EventDispatcher({}).register({
+      'im.message.receive_v1': (data) => (adapter as any).handleIncomingEvent(data),
+    });
+    const logs: unknown[][] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args); };
+    try {
+      await dispatcher.invoke({
+        schema: '2.0',
+        header: { event_id: 'event-probe', app_id: 'cli-test', tenant_key: 'tenant-test', event_type: 'im.message.receive_v1' },
+        event: {
+          sender: { sender_type: 'app' },
+          message: { message_id: 'message-probe', chat_id: 'chat-probe', chat_type: 'group', message_type: 'text', content: '{}', create_time: String(Date.now()) },
+        },
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    const entry = logs.find(([label]) => label === '[feishu-adapter] Incoming message event:')?.[1] as Record<string, unknown>;
+    assert.ok(entry);
+    assert.equal(entry.eventId, 'event-probe');
+    assert.equal(entry.eventAppId, 'cli-test');
+    assert.equal(entry.appId, 'cli-test');
+    assert.equal(entry.tenantKey, 'tenant-test');
+    assert.equal(entry.messageId, 'message-probe');
+    assert.equal(entry.channel, 'feishu-diagnostics');
+    assert.equal(entry.pid, process.pid);
+    assert.equal(entry.hostname, os.hostname());
+    assert.ok(!JSON.stringify(logs).includes('secret-not-for-logs'));
   });
 
   it('passes an HTTPS proxy agent to the Feishu WS client options', () => {

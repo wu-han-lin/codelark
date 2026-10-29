@@ -16,12 +16,14 @@
 
 import crypto from 'crypto';
 import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
+import { latestInputMessageId } from '../../shared/accepted-input.js';
 import { ToolDetailsStore, toolDetailsId } from '../../storage/tool-details.js';
 import { ToolDetailsController, TOOL_DETAILS_CALLBACK_PREFIX } from './tool-details.js';
 import { canControlCustomerService, isCustomerServiceChat, parseTopicConversationId, resolveTopicAddress, topicConversationId, type TopicMessage } from './customer-service.js';
 import { isBridgeCommandText } from '../../bridge/command/aliases.js';
 import { editCustomerServiceMode, editCustomerServiceWhitelist, isCustomerServiceManagementCommand } from './customer-service-admin.js';
 import fs from 'node:fs';
+import { hostname } from 'node:os';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import * as lark from '@larksuiteoapi/node-sdk';
@@ -198,6 +200,8 @@ interface FeishuAdapterRuntimeHandoff {
   activeCards: Map<string, FeishuCardState>;
   streamActionRows: Map<string, FeishuCardActionButton[][]>;
   pendingStreamMetadata: Map<string, StructuredStreamingUiMetadata>;
+  inputCards?: Map<string, number>;
+  inputStreamAliases?: Map<string, string>;
 }
 
 type StreamingCardFlushCarry = Pick<FeishuCardState, 'flushInFlight' | 'backgroundFlushInFlight' | 'flushQueued' | 'lastFlushStartedAt'>;
@@ -1897,6 +1901,9 @@ function extractFeishuCardActionCallbackData(event: any): string {
 
 /** Shape of the SDK's im.message.receive_v1 event data. */
 type FeishuMessageEventData = {
+  event_id?: string;
+  app_id?: string;
+  tenant_key?: string;
   sender: {
     sender_id?: {
       open_id?: string;
@@ -2463,6 +2470,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private cloudDocumentTypingReactionAdds = new Map<string, Promise<boolean>>();
   /** Active streaming card state per stream key. */
   private activeCards = new Map<string, FeishuCardState>();
+  private inputCards = new Map<string, number>();
+  private inputStreamAliases = new Map<string, string>();
+  private inputCardCreates = new Map<string, Promise<boolean>>();
+  private inputChatQueues = new Map<string, Promise<boolean>>();
+  private inputCardClosures = new Map<string, Promise<void>>();
   /** In-flight card creation promises per stream key — prevents duplicate creation. */
   private cardCreatePromises = new Map<string, Promise<boolean>>();
   /** In-flight card finalization promises per stream key — prevents sequence races. */
@@ -2660,7 +2672,66 @@ export class FeishuAdapter extends BaseChannelAdapter {
   }
 
   private resolveStreamKey(chatId: string, streamKey?: string): string {
-    return streamKey?.trim() || chatId;
+    const key = streamKey?.trim() || chatId;
+    return this.inputStreamAliases.get(key) || key;
+  }
+
+  private inputCardKey(chatId: string, messageId: string): string {
+    return `input:${chatId}:${messageId}`;
+  }
+
+  onInputAccepted(chatId: string, messageId: string, metadata: StructuredStreamingUiMetadata = {}): void {
+    if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const key = this.inputCardKey(chatId, messageId);
+    if (this.inputCards.has(key)) return;
+    this.inputCards.set(key, this.inputCards.size);
+    this.updateCardMetadata(chatId, { ...metadata, userMessageCount: 1 }, key);
+    Object.assign(this.pendingCardCreateState(key), {
+      historyItems: metadata.concise ? conciseProgressHistory(0) : [], historyDriven: true,
+    });
+    // Serialize sends in a chat, including when several inputs arrive during a slow create.
+    const previous = this.inputChatQueues.get(chatId) || Promise.resolve(true);
+    const creating = previous.then(() => {
+      this.inputCardCreates.delete(key);
+      return this.createStreamingCard(chatId, undefined, key);
+    });
+    this.inputCardCreates.set(key, creating);
+    this.inputChatQueues.set(chatId, creating);
+    void creating.finally(() => {
+      if (this.inputChatQueues.get(chatId) === creating) this.inputChatQueues.delete(chatId);
+    });
+  }
+
+  onStreamInput(chatId: string, messageId: string, streamKey?: string): void {
+    if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const source = streamKey?.trim() || chatId;
+    const previous = this.resolveStreamKey(chatId, source);
+    const next = this.inputCardKey(chatId, messageId);
+    if (previous === next) return;
+    if ((this.inputCards.get(next) ?? Infinity) < (this.inputCards.get(previous) ?? -1)) return;
+    this.onInputAccepted(chatId, messageId, this.pendingStreamMetadata.get(previous));
+    this.inputStreamAliases.set(source, next);
+    // Only native consumption transfers ownership. A queued input never steals
+    // the prior input's final answer; late snapshots cannot recreate its card.
+    const old = this.activeCards.get(previous);
+    if (old) {
+      old.closingStream = true;
+      old.flushQueued = false;
+      if (old.throttleTimer) clearTimeout(old.throttleTimer);
+    }
+    const closing = (async () => {
+      await (this.inputCardCreates.get(previous) || this.cardCreatePromises.get(previous));
+      await this.awaitCardFlushCompletion(previous);
+      const state = this.activeCards.get(previous);
+      if (!state) return;
+      state.closingStream = true;
+      if (state.throttleTimer) clearTimeout(state.throttleTimer);
+      await this.finalizeRolloverSourceCard(previous, state);
+      if (this.activeCards.get(previous) === state) this.activeCards.delete(previous);
+    })();
+    this.inputCardClosures.set(previous, closing);
+    void closing.catch(error => console.error('[feishu-adapter] Input card boundary close failed:', error))
+      .finally(() => this.inputCardClosures.delete(previous));
   }
 
   private previewLogValue(value: unknown, maxLength = 240): string {
@@ -2693,6 +2764,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
         mention.id?.open_id || mention.id?.user_id || mention.id?.union_id || mention.name || mention.key)
       : [];
     console.log('[feishu-adapter] Incoming message event:', {
+      event: 'feishu.message.received',
+      eventId: data.event_id,
+      eventAppId: data.app_id,
+      tenantKey: data.tenant_key || data.sender.tenant_key,
+      appId: this.appId,
+      channel: this.channelType,
+      pid: process.pid,
+      hostname: hostname(),
       messageId: data.message.message_id,
       chatId: data.message.chat_id,
       chatType: data.message.chat_type,
@@ -2922,7 +3001,24 @@ export class FeishuAdapter extends BaseChannelAdapter {
     // Create and start WSClient. `httpInstance` covers endpoint discovery,
     // while `agent` covers the final WSS socket.
     const wsClientOptions = buildWsClientOptions(appId, appSecret, domain, site, process.env, httpInstance);
-    this.wsClient = createWsClient(wsClientOptions as ConstructorParameters<typeof lark.WSClient>[0]);
+    const logConnection = (state: string) => {
+      console.log('[feishu-adapter] WebSocket lifecycle:', {
+        event: 'feishu.ws.lifecycle',
+        state,
+        appId,
+        channel: this.channelType,
+        botOpenId: this.botOpenId,
+        pid: process.pid,
+        hostname: hostname(),
+      });
+    };
+    this.wsClient = createWsClient({
+      ...wsClientOptions,
+      onReady: () => logConnection('connected'),
+      onReconnecting: () => logConnection('reconnecting'),
+      onReconnected: () => logConnection('reconnected'),
+      onError: () => logConnection('failed'),
+    } as ConstructorParameters<typeof lark.WSClient>[0]);
 
     // Monkey-patch WSClient.handleEventData to support card action events (type: "card").
     // The SDK's WSClient only processes type="event" messages. Card action callbacks
@@ -2946,9 +3042,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       };
     }
 
+    logConnection('starting');
     this.wsClient.start({ eventDispatcher: dispatcher });
-
-    console.log('[feishu-adapter] Started (botOpenId:', this.botOpenId || 'unknown', ')');
   }
 
   async stop(): Promise<void> {
@@ -2992,11 +3087,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
   }
 
   async takeRuntimeHandoff(): Promise<FeishuAdapterRuntimeHandoff> {
+    // Accepted receipts are queued before createStreamingCard. Drain them before
+    // disabling creation, otherwise handoff would silently lose the pending cards.
+    while (this.inputChatQueues.size > 0) await Promise.all(this.inputChatQueues.values());
     this.runtimeHandoffInProgress = true;
     this.clearAllCardCreateRetryTimers();
     this.scheduledCardCreatePromises = new Map();
 
     try {
+      await Promise.all([...this.inputChatQueues.values(), ...this.inputCardClosures.values()]);
       const pendingCreates = [...this.cardCreatePromises.values()];
       if (pendingCreates.length > 0) {
         await Promise.allSettled(pendingCreates);
@@ -3024,10 +3123,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
         activeCards: this.activeCards,
         streamActionRows: this.streamActionRows,
         pendingStreamMetadata: this.pendingStreamMetadata,
+        inputCards: this.inputCards,
+        inputStreamAliases: this.inputStreamAliases,
       };
       this.activeCards = new Map();
       this.streamActionRows = new Map();
       this.pendingStreamMetadata = new Map();
+      this.inputCards = new Map();
+      this.inputStreamAliases = new Map();
       return handoff;
     } catch (error) {
       this.runtimeHandoffInProgress = false;
@@ -3046,6 +3149,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.activeCards = state.activeCards;
     this.streamActionRows = state.streamActionRows;
     this.pendingStreamMetadata = state.pendingStreamMetadata;
+    this.inputCards = state.inputCards || new Map();
+    this.inputStreamAliases = state.inputStreamAliases || new Map();
     for (const [streamKey, card] of this.activeCards) {
       card.injectedHistoryItems ||= [];
       card.shadowTrust = 'unknown';
@@ -3413,7 +3518,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   onMessageEnd(chatId: string, streamKey?: string): void {
     if (this.isCloudDocumentChatId(chatId)) return;
-    this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey)));
+    this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId));
     // Clean up any orphaned card state (normally cleaned by finalizeCard)
     this.cleanupCard(chatId, streamKey);
   }
@@ -3577,7 +3682,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (!this.restClient || this.activeCards.has(cardKey)) return Promise.resolve(false);
 
     // In-flight guard: if creation is already in progress, return the existing promise
-    const existing = this.cardCreatePromises.get(cardKey);
+    const existing = this.inputCardCreates.get(cardKey) || this.cardCreatePromises.get(cardKey);
     if (existing) return existing;
     if (this.runtimeHandoffInProgress) return Promise.resolve(false);
 
@@ -3711,7 +3816,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     flushCarry?: StreamingCardFlushCarry,
   ): Promise<boolean> {
     if (!this.restClient) return false;
-    const cardKey = this.resolveStreamKey(chatId, streamKey);
+    // Callers already resolved the key. It must stay stable across native input handoffs.
+    const cardKey = streamKey?.trim() || chatId;
     const cardkit = (this.restClient as any).cardkit?.v1;
     if (!cardkit?.card) {
       console.warn('[feishu-adapter] CardKit v1 API is unavailable in the current Feishu SDK client');
@@ -3898,6 +4004,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!initialState) {
         this.applyPendingCardCreateState(cardKey, state);
       }
+      // Native metadata can arrive while the receipt card's API calls are in flight.
+      if (state.metadata?.toolDetailsId) this.toolDetailsStore.bindMessage(state.metadata.toolDetailsId, messageId);
 
       console.log(`[feishu-adapter] Streaming card created: streamKey=${cardKey}, cardId=${cardId}, msgId=${messageId}`);
       return true;
@@ -4074,7 +4182,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     metadata: StructuredStreamingUiMetadata,
   ): StreamingCardRolloverOffsets | null {
     if (metadata.concise && metadata.userMessageCount) {
-      state.userMessageCount ||= 1;
+      state.userMessageCount ??= 0;
       if (metadata.userMessageCount > state.userMessageCount) return {
         historyItemOffset: 0, historyToolCallOffset: 0, historyTextOffset: 0, toolCallOffset: 0,
         reason: 'user_message', componentCount: state.renderedComponentCount,
@@ -4169,7 +4277,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     const initialRevision = state.desiredRevision;
     const nextInitialState: StreamingCardInitialState = {
-      userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 1) + 1 : state.userMessageCount,
+      userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 0) + 1 : state.userMessageCount,
       content,
       tasksText,
       statusText,
@@ -5160,7 +5268,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   ): Promise<boolean> {
     const cardKey = this.resolveStreamKey(chatId, streamKey);
     // Wait for in-flight card creation to complete before finalizing
-    const pending = this.cardCreatePromises.get(cardKey) || this.scheduledCardCreatePromises.get(cardKey);
+    const pending = this.inputCardCreates.get(cardKey) || this.cardCreatePromises.get(cardKey) || this.scheduledCardCreatePromises.get(cardKey);
     if (pending) {
       try { await pending; } catch { /* creation failed — no card to finalize */ }
     }
@@ -5204,7 +5312,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       const remaining = this.currentStreamingCardRender(state, state.pendingText || '',
         state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
       const pendingUserBoundary = state.metadata.concise
-        && (state.metadata.userMessageCount ?? 0) > Math.max(1, state.userMessageCount ?? 0);
+        && (state.metadata.userMessageCount ?? 0) > (state.userMessageCount ?? 0);
       if (!remaining.hasMore && !state.renderedPageHasMore && !pendingUserBoundary) break;
       const previousCardId = state.cardId;
       const previousRevision = state.shadowRevision;
@@ -5673,7 +5781,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   async waitForStructuredStreamingUiMessageId(chatId: string, streamKey?: string): Promise<string | null> {
     const cardKey = this.resolveStreamKey(chatId, streamKey);
-    const pending = this.cardCreatePromises.get(cardKey) || this.scheduledCardCreatePromises.get(cardKey);
+    const pending = this.inputCardCreates.get(cardKey) || this.cardCreatePromises.get(cardKey) || this.scheduledCardCreatePromises.get(cardKey);
     if (pending) await pending;
     return this.activeCards.get(cardKey)?.messageId || null;
   }
@@ -6052,7 +6160,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   onStreamToolDetails(chatId: string, tools: ToolCallInfo[], streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
-    const id = toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey));
+    const id = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
     const signature = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
     if (this.toolDetailsSignatures.get(id) === signature) return;
     this.toolDetailsStore.saveSnapshot(id, { channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
@@ -6061,6 +6169,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   onStreamHistory(chatId: string, items: StreamingHistoryItem[], streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const inputId = latestInputMessageId(items);
+    if (inputId) {
+      this.onStreamInput(chatId, inputId, streamKey);
+      if (this.resolveStreamKey(chatId, streamKey) !== this.inputCardKey(chatId, inputId)) return;
+      const boundary = items.findLastIndex(item => item.inputMessageId === inputId);
+      items = items.slice(boundary);
+    }
     const cardKey = this.resolveStreamKey(chatId, streamKey);
     if (!this.activeCards.has(cardKey)) {
       const pending = this.pendingCardCreateState(cardKey);
@@ -6160,8 +6275,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   onStreamMetadata(chatId: string, metadata: StructuredStreamingUiMetadata, streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    if (this.inputCards.has(this.resolveStreamKey(chatId, streamKey))) metadata = { ...metadata, userMessageCount: 1 };
     if (metadata.concise) {
-      const id = toolDetailsId(this.channelType, chatId, this.resolveStreamKey(chatId, streamKey));
+      const id = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
       if (!this.toolDetailsStore.readSnapshot(id)) this.onStreamToolDetails(chatId, [], streamKey);
       metadata = { ...metadata, toolDetailsId: id,
         userMessageCount: metadata.userMessageCount ?? this.pendingStreamMetadata.get(this.resolveStreamKey(chatId, streamKey))?.userMessageCount };
@@ -6190,7 +6306,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   ): Promise<boolean> {
     if (!this.supportsStructuredStreamingUi(chatId)) return false;
     const cardKey = this.resolveStreamKey(chatId, streamKey);
-    const detailsId = toolDetailsId(this.channelType, chatId, cardKey);
+    const detailsId = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
     const details = this.toolDetailsStore.readSnapshot(detailsId);
     if (details) this.toolDetailsStore.saveSnapshot(detailsId, { ...details, status, updatedAt: Date.now() });
     this.toolDetailsSignatures.delete(detailsId);

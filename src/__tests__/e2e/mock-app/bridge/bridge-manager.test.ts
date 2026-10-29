@@ -274,7 +274,12 @@ describe('bridge-manager model prompt context', () => {
       send: async () => assert.fail('no extra notice or SDK response card'),
       onMessageStart: () => assert.fail('no SDK stream'),
     };
-    await _testOnly.handleMessage(adapter, { messageId: 'native-image', address, text: '查看附件', timestamp: Date.now(), attachments: [
+    const accepted: string[] = [];
+    adapter.onInputAccepted = (_chat: string, id: string) => {
+      assert.equal(submit.mock.callCount(), 1, 'receipt only after native submission succeeds');
+      accepted.push(id);
+    };
+    await _testOnly.handleMessage(adapter, { messageId: 'om_native_image', address, text: '查看附件', timestamp: Date.now(), attachments: [
       { id: 'image', name: 'same.png', type: 'image/png', size: 4, data: Buffer.from('test').toString('base64') },
       { id: 'file', name: 'bridge.log', type: 'application/octet-stream', size: 5, data: Buffer.from('hello').toString('base64') },
     ] });
@@ -287,6 +292,8 @@ describe('bridge-manager model prompt context', () => {
     assert.equal(input[0].type, 'text');
     assert.match(input[0].text, /bridge\.log/);
     assert.match(input[0].text, /<local_attachments>/);
+    assert.match(input[0].text, /<codelark_input message_id="om_native_image" \/>/);
+    assert.deepEqual(accepted, ['om_native_image']);
     assert.equal(store.getSession(binding.bridgeSessionId)?.runtime?.codex?.threadId, 'attachment-thread');
   });
 
@@ -2743,6 +2750,7 @@ agent = "claude"
         streamedText: 'thinking',
         streamStarted: true,
         toolCalls: new Map(),
+        historyItems: [],
       },
       sessionId: 'session-1',
       threadId: 'thread-1',
@@ -2796,6 +2804,7 @@ agent = "claude"
         streamedText: 'thinking',
         streamStarted: true,
         toolCalls: new Map(),
+        historyItems: [],
       },
       sessionId: 'session-1',
       threadId: 'thread-1',
@@ -3103,6 +3112,7 @@ agent = "claude"
         streamedText: 'still running',
         streamStarted: true,
         toolCalls: new Map(),
+        historyItems: [],
       },
     } as { pendingTurn: any; threadId: string; bufferedRecords: unknown[] };
 

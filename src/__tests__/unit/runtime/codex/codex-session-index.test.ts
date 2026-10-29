@@ -31,6 +31,71 @@ afterEach(() => {
 });
 
 describe('listCodexSessions', () => {
+  it('finds a model before a multi-megabyte tool row and scans only appended records after caching', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-codex-long-model-'));
+    process.env.CODEX_HOME = root;
+    const threadId = '019f9699-7f1a-7000-8000-000000000098';
+    const directory = path.join(root, 'sessions');
+    fs.mkdirSync(directory);
+    const file = path.join(directory, `rollout-${threadId}.jsonl`);
+    const append = (value: unknown) => fs.appendFileSync(file, JSON.stringify(value) + '\n');
+    append({ type: 'session_meta', payload: { id: threadId, cwd: root, originator: 'codex_cli' } });
+    append({ type: 'turn_context', payload: { model: 'gpt-6-astra' } });
+    append({ type: 'response_item', payload: { type: 'function_call_output', output: '工具输出'.repeat(300_000) } });
+    try {
+      assert.equal(readCodexSessionModel(threadId), 'gpt-6-astra');
+      const originalRead = fs.readSync;
+      let bytesRead = 0;
+      fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+        const count = (originalRead as (...args: any[]) => number)(...args);
+        bytesRead += count;
+        return count;
+      }) as typeof fs.readSync;
+      try {
+        assert.equal(readCodexSessionModel(threadId), 'gpt-6-astra');
+        append({ type: 'event_msg', payload: { type: 'agent_message', message: 'still working' } });
+        assert.equal(readCodexSessionModel(threadId), 'gpt-6-astra');
+        assert.ok(bytesRead < 2 * 1024 * 1024, `repeated metadata reads rescanned the old output: ${bytesRead}`);
+      } finally { fs.readSync = originalRead; }
+      fs.appendFileSync(file, '{"type":"event_msg","payload":{"type":"thread_settings_applied",');
+      assert.equal(readCodexSessionModel(threadId), 'gpt-6-astra');
+      fs.appendFileSync(file, `"thread_id":"${threadId}","thread_settings":{"model":"new-model"}}}\n`);
+      assert.equal(readCodexSessionModel(threadId), 'new-model', 'complete a previously partial record');
+      append({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: 'other', thread_settings: { model: 'foreign' } } });
+      assert.equal(readCodexSessionModel(threadId), 'new-model');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('reassembles a model record across backward scan blocks and invalidates rewritten histories', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-codex-model-rewrite-'));
+    process.env.CODEX_HOME = root;
+    const threadId = '019f9699-7f1a-7000-8000-000000000097';
+    fs.mkdirSync(path.join(root, 'sessions'));
+    const file = path.join(root, 'sessions', `rollout-${threadId}.jsonl`);
+    const meta = JSON.stringify({ type: 'session_meta', payload: { id: threadId, cwd: root, originator: 'codex_cli' } }) + '\n';
+    const modelRow = (model: string) => JSON.stringify({ type: 'turn_context', payload: { model } }) + '\n';
+    try {
+      // The 64 KiB boundary lands inside the UTF-8 model name.
+      const model = 'model-模型';
+      const row = modelRow(model);
+      const suffixBytes = Buffer.byteLength(row.slice(row.indexOf('模型'))) - 1;
+      fs.writeFileSync(file, meta + row + ' '.repeat(64 * 1024 - suffixBytes));
+      assert.equal(readCodexSessionModel(threadId), model);
+      fs.writeFileSync(file, meta + modelRow('short'));
+      assert.equal(readCodexSessionModel(threadId), 'short', 'truncate invalidates cached model');
+      fs.writeFileSync(file, meta + modelRow('other'));
+      fs.utimesSync(file, new Date(), new Date(Date.now() + 1000));
+      assert.equal(readCodexSessionModel(threadId), 'other', 'same-size rewrite invalidates cache');
+      fs.renameSync(file, file + '.old');
+      fs.writeFileSync(file, meta + modelRow('replacement') + ' '.repeat(100_000));
+      assert.equal(readCodexSessionModel(threadId), 'replacement', 'replacement must not reuse previous inode cache');
+      fs.writeFileSync(file, meta);
+      assert.equal(readCodexSessionModel(threadId), undefined, 'no stale model when history contains none');
+      fs.appendFileSync(file, modelRow('arrived-later').trimEnd());
+      assert.equal(readCodexSessionModel(threadId), 'arrived-later', 'accept a complete last JSON row without a newline');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('compares an owned resume with only its new native settings checkpoint', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-codex-resume-'));
     process.env.CODEX_HOME = root;

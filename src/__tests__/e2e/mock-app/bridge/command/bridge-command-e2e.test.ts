@@ -1189,14 +1189,14 @@ describe('bridge command e2e', () => {
       await waitForCondition(() => {
         const log = fs.readFileSync(fakeTmux.logPath, 'utf-8');
         return (
-          log.includes(`send-keys -t ${tmuxSessionName} -l tmux prompt`)
+          log.includes('<codelark_automated_input source="every">\ntmux prompt\n</codelark_automated_input>')
           && log.includes(`send-keys -t ${tmuxSessionName} Enter`)
         );
       }, 2500);
 
       assert.equal(calls.length, 0);
       const tmuxLog = fs.readFileSync(fakeTmux.logPath, 'utf-8');
-      assert.match(tmuxLog, new RegExp(`send-keys -t ${tmuxSessionName} -l tmux prompt`));
+      assert.ok(tmuxLog.includes('<codelark_automated_input source="every">\ntmux prompt\n</codelark_automated_input>'));
       assert.match(tmuxLog, new RegExp(`send-keys -t ${tmuxSessionName} Enter`));
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/every no 1', 'incoming-every-tmux-rm'));

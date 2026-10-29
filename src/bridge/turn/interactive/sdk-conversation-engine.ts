@@ -30,6 +30,7 @@ import type {
   RuntimeTurnOutcome,
 } from '../../../runtime/contracts.js';
 import crypto from 'crypto';
+import { readInputReceipt } from '../../../shared/accepted-input.js';
 import {
   collectFinalResponseArtifacts,
   dedupeOutboundAttachments,
@@ -226,7 +227,7 @@ export async function processMessage(
     const zcodeRuntimeConfig = activeRuntime === 'zcode' ? resolveZcodeRuntimeConfig(session, binding) : null;
 
     const { savedContent, llmFiles, persistedFileMeta } = prepareMessageAttachments({ text, files, workDir });
-    store.addMessage(sessionId, 'user', savedContent);
+    store.addMessage(sessionId, 'user', readInputReceipt(savedContent).text);
 
     const promptText = buildConversationPromptText(text, persistedFileMeta);
     onPromptPrepared?.(promptText);

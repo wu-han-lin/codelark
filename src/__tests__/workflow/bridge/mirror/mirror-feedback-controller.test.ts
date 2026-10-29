@@ -63,6 +63,23 @@ describe('concise mirror delivery', () => {
     assert.equal(completed.length, 1);
   });
 
+  it('binds consumed input before streaming and retains a terminal-only answer and fork checkpoint in full mode', async () => {
+    const { adapter, controller, subscription, consume, setEnabled } = setup();
+    setEnabled(false);
+    consume({ type: 'task_started', turnId: 'receipt-turn' },
+      { role: 'user', content: 'first\n<codelark_input message_id="om_first" />' },
+      { role: 'commentary', content: 'EARLIER PROGRESS' },
+      { role: 'user', content: 'second\n<codelark_input message_id="om_second" />' });
+    assert.equal(adapter.inputBindings.at(-1), 'om_second');
+    const turns = consume({ type: 'task_complete', content: 'TERMINAL ONLY ANSWER' });
+    const history = adapter.histories.at(-1)!;
+    assert.equal(history.at(-1)?.type, 'markdown');
+    assert.match(JSON.stringify(history.at(-1)), /TERMINAL ONLY ANSWER/);
+    assert.equal(history.at(-1)?.forkSource?.signature, turns[0]!.signature);
+    assert.doesNotMatch(JSON.stringify(history), /codelark_input/);
+    await controller.deliverMirrorTurns(subscription, turns);
+  });
+
   it('keeps one progress row, counts IDs once, hides all intermediate content, and retains the final fork boundary', async () => {
     const { adapter, controller, subscription, consume } = setup();
     consume({ type: 'task_started', turnId: 't1' }, { role: 'user', content: 'PRIVATE_PROMPT' },
@@ -105,6 +122,20 @@ describe('concise mirror delivery', () => {
     assert.equal(turns[0]?.concise, false);
   });
 
+  it('starts normal turns at their first input and keeps automatic progress at zero human inputs', () => {
+    const { adapter, consume } = setup();
+    consume({ type: 'task_started', turnId: 'automatic' });
+    assert.equal(adapter.metadata.length, 0);
+    consume({ role: 'commentary', content: 'goal continuation' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 0);
+    for (const source of ['every', 'then']) {
+      consume({ role: 'user', content: `<codelark_automated_input source="${source}">\ncheck\n</codelark_automated_input>` });
+      assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 0);
+    }
+    consume({ role: 'user', content: 'human follow-up' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
+  });
+
   it('retains user input boundaries in concise metadata while hiding their text', () => {
     const { adapter, consume } = setup();
     consume({ type: 'task_started', turnId: 'steered-turn' }, { role: 'user', content: 'FIRST_HIDDEN' });
@@ -144,6 +175,8 @@ describe('concise mirror delivery', () => {
 });
 
 class FakeMirrorFeishuAdapter extends BaseChannelAdapter {
+  readonly inputBindings: string[] = [];
+  onStreamInput(_chatId: string, messageId: string): void { this.inputBindings.push(messageId); }
   readonly channelType = 'feishu-default';
   readonly provider = 'feishu';
   readonly texts: string[] = [];

@@ -71,6 +71,10 @@ function setSessionConfigToml(sessionId: string, patch: ConfigPatch): void {
 }
 
 class FakeFeishuStreamingAdapter extends BaseChannelAdapter {
+  readonly inputReceipts: string[] = [];
+  readonly inputBindings: string[] = [];
+  onInputAccepted(_chatId: string, messageId: string): void { this.inputReceipts.push(messageId); }
+  onStreamInput(_chatId: string, messageId: string): void { this.inputBindings.push(messageId); }
   readonly channelType = 'feishu-default';
   readonly provider = 'feishu';
   readonly streamedTexts: string[] = [];
@@ -507,9 +511,12 @@ describe('interactive-turn runner', () => {
     setSessionConfigToml(simulator.sessionId(), { session: { concise: true } });
     simulator.adapter.streamEndResult = true;
     await simulator.send({
-      messageId: 'concise-sdk-1', text: 'PRIVATE_USER', finalText: 'FINAL_SDK',
+      messageId: 'om_concise_sdk_1', text: 'PRIVATE_USER', finalText: 'FINAL_SDK',
       steps: [
         ({ onPartialText, onThinkingNote, onToolEvent }) => {
+          assert.deepEqual(simulator.adapter.inputReceipts, ['om_concise_sdk_1']);
+          assert.equal(simulator.adapter.inputBindings.at(-1), 'om_concise_sdk_1');
+          assert.match(simulator.processedTexts.at(-1)!, /<codelark_input message_id="om_concise_sdk_1" \/>/);
           onPartialText?.('PRIVATE_COMMENTARY'); onThinkingNote?.('PRIVATE_THOUGHT');
           onToolEvent?.('one', 'Bash', 'running', { input: { command: 'PRIVATE_TOOL' } });
           onToolEvent?.('one', 'Bash', 'complete', { output: 'PRIVATE_OUTPUT' });

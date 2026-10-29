@@ -152,6 +152,18 @@ describe('interactive-turn sdk-stream-events-controller', () => {
     assert.equal(harness.snapshotSyncCount, 1);
   });
 
+  it('classifies automatic SDK inputs and keeps IDs on live human follow-ups', () => {
+    const harness = makeHarness();
+    harness.controller.onHistoryItem({ type: 'markdown', role: 'user',
+      content: '<codelark_source>\nmonitor\n</codelark_source>\n\nautomatic' });
+    harness.controller.onHistoryItem({ type: 'markdown', role: 'user',
+      content: 'human\n<codelark_input message_id="om_live" />' });
+    assert.deepEqual(harness.historySnapshots.at(-1), [
+      { type: 'markdown', role: 'system', content: '<codelark_source>\nmonitor\n</codelark_source>\n\nautomatic' },
+      { type: 'markdown', role: 'user', content: 'human', inputMessageId: 'om_live' },
+    ]);
+  });
+
   it('keeps a provider reasoning heading while a later snapshot replaces only the answer', () => {
     const harness = makeHarness();
 

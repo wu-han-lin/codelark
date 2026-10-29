@@ -1,4 +1,5 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
+import { latestInputMessageId, readInputReceipt } from '../../shared/accepted-input.js';
 import type { HistoryForkSource, RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
@@ -142,7 +143,7 @@ export function appendMirrorUserText(
   turnState: BridgeMirrorTurnState,
   chunk: string,
 ): void {
-  const normalized = formatMirrorUserText(chunk);
+  const normalized = formatMirrorUserText(readInputReceipt(chunk).text);
   if (!normalized) return;
   if (!turnState.userText) {
     turnState.userText = normalized;
@@ -432,6 +433,14 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
 
     if (record.type === 'task_complete') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
+      const finalText = record.content.trim();
+      if (latestInputMessageId(pendingTurn.historyItems) && finalText) {
+        const last = pendingTurn.historyItems.at(-1);
+        // Some native transports put the final answer only on task_complete.
+        if (last?.type !== 'markdown' || last.role !== 'assistant' || last.content.trim() !== finalText) {
+          applyUnifiedTurnHistoryModelText(pendingTurn, finalText);
+        }
+      }
       stampHistoryForkSource(subscription, pendingTurn, record);
       if (pendingTurn.historyItems.length) hooks.onHistoryCheckpoint?.(subscription, pendingTurn);
       const completed = finalizeMirrorTurn(
@@ -471,6 +480,8 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       const text = record.content.trim();
       if (text) {
+        const inputId = readInputReceipt(record.userPrompt || text).messageId;
+        if (inputId && inputId !== latestInputMessageId(pendingTurn.historyItems)) pendingTurn.finalAssistantText = '';
         appendMirrorUserText(pendingTurn, text);
         applyUnifiedTurnHistoryUserText(pendingTurn, (record.userPrompt || text).trim());
         stampHistoryForkSource(subscription, pendingTurn, record);
