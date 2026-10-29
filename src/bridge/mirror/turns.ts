@@ -1,5 +1,7 @@
 import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
 import { latestInputMessageId, readInputReceipt } from '../../shared/accepted-input.js';
+import { conciseContextMetadata } from '../turn/concise.js';
+import type { StructuredStreamingUiMetadata } from '../../channels/contracts.js';
 import type { HistoryForkSource, RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
@@ -55,6 +57,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 }
 
 export interface FinalizedBridgeMirrorTurn {
+  userPrompt?: StructuredStreamingUiMetadata['userPrompt'];
   concise?: boolean;
   toolCallCount?: number;
   toolDetails?: ToolCallInfo[];
@@ -379,6 +382,7 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
     streamKey: pendingTurn.streamKey,
     ...(pendingTurn.concise !== undefined ? { concise: pendingTurn.concise } : {}),
     ...(pendingTurn.concise ? {
+      userPrompt: conciseContextMetadata(pendingTurn).userPrompt,
       toolCallCount: pendingTurn.toolCalls.size,
       toolDetails: Array.from(pendingTurn.toolCalls.values()),
       finalText: preferredText?.trim() || pendingTurn.finalAssistantText || '',

@@ -72,6 +72,7 @@ import {
   hasComplexMarkdown,
   buildCardContent,
   buildCardTitleHeader,
+  buildConciseContextElements,
   buildRichCardContent,
   buildPostContent,
   buildStreamingTaskContent,
@@ -1264,6 +1265,7 @@ function buildStreamingCardBody(
   const normalizedMetadata = normalizeStreamMetadata(metadata);
   const elements: Array<Record<string, unknown>> = [];
   elements.push(...buildMetadataTagElements(normalizedMetadata));
+  elements.push(...buildConciseContextElements(normalizedMetadata));
   elements.push(
     ...(historyItems
       ? buildStreamingHistoryElementsFromItems(content, historyItems, 'streaming_content')
@@ -1847,6 +1849,8 @@ function normalizeStreamMetadata(metadata: StructuredStreamingUiMetadata = {}): 
     ...(metadata.toolCallCount !== undefined ? { toolCallCount: metadata.toolCallCount } : {}),
     ...(metadata.toolDetailsId ? { toolDetailsId: metadata.toolDetailsId } : {}),
     ...(metadata.userMessageCount !== undefined ? { userMessageCount: metadata.userMessageCount } : {}),
+    ...(metadata.userPrompt !== undefined ? { userPrompt: metadata.userPrompt ? { ...metadata.userPrompt } : null } : {}),
+    ...(metadata.goalStatus !== undefined ? { goalStatus: metadata.goalStatus ? { ...metadata.goalStatus } : null } : {}),
     title: metadata.title?.trim() || undefined,
     tags: (metadata.tags || []).map((tag) => tag.trim()).filter(Boolean).slice(0, 6),
     template: metadata.template || 'blue',
@@ -2709,7 +2713,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const next = this.inputCardKey(chatId, messageId);
     if (previous === next) return;
     if ((this.inputCards.get(next) ?? Infinity) < (this.inputCards.get(previous) ?? -1)) return;
-    this.onInputAccepted(chatId, messageId, this.pendingStreamMetadata.get(previous));
+    this.onInputAccepted(chatId, messageId, { ...this.pendingStreamMetadata.get(previous), userPrompt: null });
     this.inputStreamAliases.set(source, next);
     // Only native consumption transfers ownership. A queued input never steals
     // the prior input's final answer; late snapshots cannot recreate its card.
@@ -4069,7 +4073,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   private updateCardMetadata(chatId: string, metadata: StructuredStreamingUiMetadata, streamKey?: string): void {
     const cardKey = this.resolveStreamKey(chatId, streamKey);
-    const normalized = normalizeStreamMetadata(metadata);
+    const previous = this.pendingStreamMetadata.get(cardKey);
+    // Accepted prompts remain immutable across later native snapshots and heartbeats.
+    const lockedPrompt = this.inputCards.has(cardKey) && previous?.userPrompt;
+    const normalized = normalizeStreamMetadata({ ...metadata,
+      userPrompt: lockedPrompt || (metadata.userPrompt === undefined ? previous?.userPrompt : metadata.userPrompt),
+      goalStatus: metadata.goalStatus === undefined ? previous?.goalStatus : metadata.goalStatus,
+    });
     this.pendingStreamMetadata.set(cardKey, normalized);
     const state = this.activeCards.get(cardKey);
     if (!state) {
@@ -6275,6 +6285,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   onStreamMetadata(chatId: string, metadata: StructuredStreamingUiMetadata, streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const promptId = metadata.userPrompt?.messageId;
+    if (promptId && this.inputCards.has(this.resolveStreamKey(chatId, streamKey))
+      && this.resolveStreamKey(chatId, streamKey) !== this.inputCardKey(chatId, promptId)) return;
     if (this.inputCards.has(this.resolveStreamKey(chatId, streamKey))) metadata = { ...metadata, userMessageCount: 1 };
     if (metadata.concise) {
       const id = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);

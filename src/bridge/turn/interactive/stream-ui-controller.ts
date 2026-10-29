@@ -18,7 +18,7 @@ import {
 } from '../../../channels/delivery/stream-feedback.js';
 import type { StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../../domain/index.js';
 import { appendContextUsageCompactText } from '../../../shared/progress/context-usage.js';
-import { conciseHistory, conciseProgressHistory, conciseTerminalText } from '../concise.js';
+import { conciseContextMetadata, conciseHistory, conciseProgressHistory, conciseTerminalText } from '../concise.js';
 import {
   buildStreamRuntimeStatus,
   formatStreamRuntimeStatus,
@@ -158,6 +158,7 @@ export function createInteractiveStreamUiController(
     bindInput();
     params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
     baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
+      ...conciseContextMetadata(params.streamState),
       userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length });
     baseFeedback.pushHistory(conciseProgressHistory(params.streamState.toolCalls.size));
   };
@@ -190,6 +191,7 @@ export function createInteractiveStreamUiController(
       bindInput();
       streamMetadata = metadata;
       return baseFeedback.pushMetadata(concise ? { ...metadata, concise: true,
+        ...conciseContextMetadata(params.streamState),
         userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length } : metadata);
     },
     pushStatus(text) {
@@ -319,7 +321,8 @@ export function createInteractiveStreamUiController(
           : responseText;
         if (concise) {
           params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
-          baseFeedback.pushMetadata({ ...streamMetadata, concise: true, toolCallCount: params.streamState.toolCalls.size });
+          baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
+            ...conciseContextMetadata(params.streamState), toolCallCount: params.streamState.toolCalls.size });
           baseFeedback.pushHistory(conciseHistory(finalText));
           baseFeedback.pushText(finalText);
         }

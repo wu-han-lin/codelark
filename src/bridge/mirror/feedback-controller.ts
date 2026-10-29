@@ -19,7 +19,7 @@ import type {
   MirrorTurnHooks,
 } from './turns.js';
 import type { BridgeMirrorSubscription } from './subscription-state.js';
-import { conciseHistory, conciseProgressHistory, conciseTerminalText } from '../turn/concise.js';
+import { conciseContextMetadata, conciseHistory, conciseProgressHistory, conciseTerminalText } from '../turn/concise.js';
 import { appendContextUsageCompactText } from '../../shared/progress/context-usage.js';
 import {
   stripOutboundArtifactBlocksForStreaming,
@@ -180,6 +180,7 @@ export function createMirrorFeedbackController(
     const target = createStreamTarget(subscription, turn, adapter);
     adapter.onStreamToolDetails?.(subscription.chatId, Array.from(turn.toolCalls.values()), turn.streamKey);
     adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+      ...conciseContextMetadata(turn),
       userMessageCount: turn.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }, turn.streamKey);
     pushStreamFeedbackHistory(target, conciseProgressHistory(turn.toolCalls.size));
     pushMirrorStreamingStatus(subscription, turn);
@@ -308,6 +309,7 @@ export function createMirrorFeedbackController(
       if (inputId) adapter.onStreamInput?.(subscription.chatId, inputId, turnState.streamKey);
       adapter.onStreamMetadata?.(subscription.chatId, usesConcise(subscription, turnState)
         ? { ...metadata, concise: true,
+          ...conciseContextMetadata(turnState),
           userMessageCount: turnState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }
         : metadata, turnState.streamKey);
       adapter.onMirrorStreamStart?.(subscription.chatId, turnState.streamKey);
@@ -614,6 +616,7 @@ export function createMirrorFeedbackController(
         if (concise) {
           if (turn.toolDetails) adapter.onStreamToolDetails?.(subscription.chatId, turn.toolDetails, turn.streamKey);
           adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+            userPrompt: turn.userPrompt, goalStatus: turn.goalStatus ?? null,
             toolCallCount: turn.toolCallCount ?? 0 }, turn.streamKey);
           // Replace the progress row, retaining the native boundary for reply-to-card forks.
           adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseText, turn.forkSource), turn.streamKey);

@@ -43,7 +43,10 @@ export interface StructuredStreamingUiMetadata {
   concise?: boolean;
   toolCallCount?: number;
   toolDetailsId?: string;
-  /** User input boundaries remain meaningful even when concise hides their text. */
+  /** The prompt is owned by its input card, not the latest message in the chat. */
+  userPrompt?: { messageId?: string; text: string } | null;
+  goalStatus?: { status: string; objective: string } | null;
+  /** User input boundaries remain meaningful without the full history. */
   userMessageCount?: number;
   title?: string;
   tags?: string[];

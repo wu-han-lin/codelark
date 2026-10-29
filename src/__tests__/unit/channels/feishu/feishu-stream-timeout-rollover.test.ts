@@ -8,6 +8,44 @@ const chat = 'timeout-chat';
 const stream = 'timeout-stream';
 const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
 
+it('locks concise prompts through queued inputs, goal changes, stale snapshots and finalization', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    const first = { messageId: 'om_prompt_a', text: 'PROMPT_A' };
+    const second = { messageId: 'om_prompt_b', text: 'PROMPT_B' };
+    f.adapter.onInputAccepted(chat, first.messageId, { concise: true, userPrompt: first });
+    f.adapter.onInputAccepted(chat, second.messageId, { concise: true, userPrompt: second });
+    await until(() => f.internal.activeCards.size === 2);
+    const created = f.requests.filter(r => r.kind === 'create');
+    assert.match(JSON.stringify(created[0]), /PROMPT_A/);
+    assert.doesNotMatch(JSON.stringify(created[0]), /PROMPT_B/);
+    assert.match(JSON.stringify(created[1]), /PROMPT_B/);
+    f.adapter.onStreamInput(chat, first.messageId, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, userPrompt: first,
+      goalStatus: { status: 'active', objective: 'GOAL_A' } }, stream);
+    await f.internal.flushCardUpdate(f.internal.resolveStreamKey(chat, stream));
+    f.adapter.onStreamInput(chat, second.messageId, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, userPrompt: second,
+      goalStatus: { status: 'complete', objective: 'GOAL_B' } }, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, userPrompt: first,
+      goalStatus: { status: 'active', objective: 'STALE_GOAL' } }, stream);
+    f.adapter.onStreamMetadata(chat, { concise: true, toolCallCount: 3 }, stream);
+    await Promise.all(f.internal.inputCardClosures.values());
+    const handoff = await f.adapter.takeRuntimeHandoff();
+    f.adapter.restoreRuntimeHandoff(handoff);
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'SECOND_FINAL' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'SECOND_FINAL', stream), true);
+    const finalA = f.requests.findLast(r => r.kind === 'update' && r.payload.path.card_id === 'card-1');
+    const finalB = f.requests.findLast(r => r.kind === 'update' && r.payload.path.card_id === 'card-2');
+    assert.match(JSON.stringify(finalA), /PROMPT_A/);
+    assert.doesNotMatch(JSON.stringify(finalA), /PROMPT_B|GOAL_B|SECOND_FINAL/);
+    assert.match(JSON.stringify(finalB), /PROMPT_B/);
+    assert.match(JSON.stringify(finalB), /GOAL_B/);
+    assert.doesNotMatch(JSON.stringify(finalB), /PROMPT_A|GOAL_A|STALE_GOAL/);
+  } finally { f.cleanup(); }
+});
+
 for (const concise of [true, false]) {
   it(`reserves cards before native consumption and routes replies by input ID (concise=${concise})`, { timeout: 5_000 }, async () => {
     const f = fixture(0);

@@ -125,6 +125,14 @@
 - 更新日志 `/home/tiger/.codelark/logs/hot-update-20261028-151806.log`，运行日志 `/home/tiger/.codelark/logs/bridge.log`。权限自动检测仍只是已讨论的改进方案，未包含在本次部署。
 # 默认 Concise 展示
 
+## 每卡 Prompt 与 Goal
+
+- concise 主卡携带对应用户 prompt；收到消息时预建卡并固定原文，后续输入、心跳和过时历史不能覆盖归属。Mirror 与 SDK 的运行和结束卡共用元信息，长 prompt/goal 复用折叠组件保留全文。
+- goal 显示实际目标及状态，支持清除；自动续跑与 relay 不补造用户 prompt。兼容 Codex 原生 goal 事件以及当前工具返回的结构化 goal 结果，结果需匹配本 rollout 的线程身份。
+- 341 项定向测试、typecheck/build 通过；完整回归 2177 通过、0 失败、6 跳过。新独立测试应用真实 CardKit 的 8 个阶段由用户身份完整回读，覆盖排队 A/B、冻结旧卡、goal 更新和清除、长文本；临时验收群已解散。
+- 真实模型公开 relay 验收通过：同卡显示 Goal Active 到 Complete，结束变灰、保留最终答复，无伪造用户 prompt。证据 `work/new-app/concise-model/evidence.json`。此项是模型/relay 验证，A/B 是受控 Mirror + 真实 CardKit，不冒充新增真人 WebSocket 验收。
+- 2026-10-29 23:10 执行 `bash scripts/hot-update-bridge.sh --skip-tests`，无 pull，复用同批已通过完整回归；正式 Bridge 更新为 3059109，WS connected，原生 pane 479418、会话和其他 Bridge 不变。单独恢复工作台 UI 后 4781 HTTP200。更新日志 `/home/tiger/.codelark/logs/hot-update-20261029-231007.log`，Bridge 日志 `/home/tiger/.codelark/logs/bridge.log`；当前群用户身份回读已确认 concise_goal 可见。新输入卡使用新展示，未批量回填升级前历史卡片。
+
 ## 工具详情按需查看
 
 - 用户选择独立详情卡：主卡灰色工具计数旁提供入口，第一次点击才回复详情，翻页/刷新复用同一张卡。

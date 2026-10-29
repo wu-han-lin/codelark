@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BridgeMessage } from '../../../domain/message.js';
 import {
+  extractThreadIdFromRolloutName,
   loadArchivedThreadIds,
   moveSessionFileToArchive,
 } from './archive-store.js';
@@ -478,7 +479,7 @@ export function readCodexSessionMirrorRecordStreamByFilePath(filePath: string): 
     return [];
   }
 
-  return parseCodexMirrorRecordText(content, '', true, null, []).records;
+  return parseCodexMirrorRecordText(content, '', true, null, [], extractThreadIdFromRolloutName(path.basename(filePath))).records;
 }
 
 export function readCodexSessionMirrorRecordDeltaByFilePath(
@@ -503,7 +504,8 @@ export function readCodexSessionMirrorRecordDeltaByFilePath(
     };
   }
 
-  const parsed = parseCodexMirrorRecordText(content, trailingText, false, currentTurnId, currentSpecialCallIds);
+  const parsed = parseCodexMirrorRecordText(content, trailingText, false, currentTurnId, currentSpecialCallIds,
+    extractThreadIdFromRolloutName(path.basename(filePath)));
   return {
     records: parsed.records,
     nextOffset: Math.max(startOffset, endOffset),

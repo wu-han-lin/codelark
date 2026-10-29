@@ -368,7 +368,9 @@ export async function runInteractiveMessage(
   text = withInputReceipt(text || (attachments?.length ? DEFAULT_ATTACHMENT_PROMPT : ''), msg);
   const inputId = readInputReceipt(text).messageId;
   if (inputId && inputId === humanInputMessageId(msg)) {
-    adapter.onInputAccepted?.(msg.address.chatId, inputId, { concise });
+    adapter.onInputAccepted?.(msg.address.chatId, inputId, {
+      concise, userPrompt: { messageId: inputId, text: msg.text || DEFAULT_ATTACHMENT_PROMPT },
+    });
     if (useInteractiveStreamUi) adapter.onStreamInput?.(msg.address.chatId, inputId, streamKey);
   }
   deps.registerBridgeTurn?.({

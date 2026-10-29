@@ -942,6 +942,25 @@ describe('buildStreamingHistoryElements', () => {
 });
 
 describe('buildFinalCardJson', () => {
+  it('retains long concise prompts and goals in expandable context without exposing intermediate history', () => {
+    const prompt = '用户输入完整内容\n'.repeat(130);
+    const goal = '需要完整保留的目标\n'.repeat(50);
+    const metadata = { concise: true, userPrompt: { text: prompt }, goalStatus: { status: 'active', objective: goal } };
+    const card = JSON.parse(buildFinalCardJson('FINAL', [], [], null, 'completed', [], 'c', metadata));
+    for (const id of ['concise_user_prompt', 'concise_goal']) {
+      const panel = card.body.elements.find((e: any) => e.element_id === id);
+      assert.equal(panel.tag, 'collapsible_panel');
+      assert.equal(panel.expanded, false);
+    }
+    assert.ok(JSON.stringify(card).includes(JSON.stringify(prompt.trim()).slice(1, -1)));
+    assert.ok(JSON.stringify(card).includes(JSON.stringify(goal.trim()).slice(1, -1)));
+    assertFeishuElementIdsAreValid(card);
+    const cleared = JSON.parse(buildFinalCardJson('FINAL', [], [], null, 'completed', [], 'c', {
+      ...metadata, goalStatus: { status: 'cleared', objective: '' },
+    }));
+    assert.ok(!cleared.body.elements.some((e: any) => e.element_id === 'concise_goal'));
+  });
+
   it('keeps history-only tool panels when terminal response text is empty', () => {
     const cardJson = buildFinalCardJson(
       '',

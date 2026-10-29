@@ -1,6 +1,20 @@
 import type { StreamingHistoryItem, HistoryForkSource } from '../../domain/progress.js';
+import type { StructuredStreamingUiMetadata } from '../../channels/contracts.js';
 
 export { conciseProgressHistory } from '../../shared/progress/concise.js';
+
+export function conciseContextMetadata(state: {
+  historyItems: StreamingHistoryItem[];
+  goalStatus?: StructuredStreamingUiMetadata['goalStatus'];
+}): Pick<StructuredStreamingUiMetadata, 'userPrompt' | 'goalStatus'> {
+  const user = state.historyItems.findLast(item => item.type === 'markdown' && item.role === 'user');
+  return {
+    userPrompt: user?.type === 'markdown'
+      ? { text: user.content, ...(user.inputMessageId ? { messageId: user.inputMessageId } : {}) }
+      : null,
+    goalStatus: state.goalStatus ? { ...state.goalStatus } : null,
+  };
+}
 
 export function conciseHistory(text: string, forkSource?: HistoryForkSource): StreamingHistoryItem[] {
   return [{ type: 'markdown', role: 'assistant', content: text, ...(forkSource ? { forkSource } : {}) }];

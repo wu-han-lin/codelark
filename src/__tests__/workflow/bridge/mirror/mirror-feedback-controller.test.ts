@@ -110,7 +110,8 @@ describe('concise mirror delivery', () => {
     assert.match(finalCard, /工具调用 · 2/);
     assert.match(finalCard, /Context 3k/);
     assert.match(finalCard, /model:gpt-6-astra/);
-    assert.doesNotMatch(finalCard, /PRIVATE_|拼命工作|历史记录|collapsible_panel/);
+    assert.match(finalCard, /PRIVATE_PROMPT/);
+    assert.doesNotMatch(finalCard, /PRIVATE_PROGRESS|PRIVATE_THOUGHT|PRIVATE_COMMAND|PRIVATE_OUTPUT|拼命工作|历史记录|collapsible_panel/);
   });
 
   it('keeps non-Feishu mirror delivery in full mode', () => {
@@ -136,15 +137,47 @@ describe('concise mirror delivery', () => {
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
   });
 
-  it('retains user input boundaries in concise metadata while hiding their text', () => {
+  it('retains the latest prompt and its receipt independently of hidden history', () => {
     const { adapter, consume } = setup();
     consume({ type: 'task_started', turnId: 'steered-turn' }, { role: 'user', content: 'FIRST_HIDDEN' });
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
     consume({ role: 'commentary', content: 'hidden progress' }, { role: 'user', content: 'SECOND_HIDDEN' });
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 2);
+    assert.deepEqual(adapter.metadata.at(-1)?.metadata.userPrompt, { text: 'SECOND_HIDDEN' });
     consume({ type: 'tool_started', toolId: 't', toolName: 'read' });
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 2);
     assert.doesNotMatch(JSON.stringify(adapter.histories), /FIRST_HIDDEN|SECOND_HIDDEN/);
+  });
+
+  it('keeps goal updates and the latest input at finalization without leaking an older prompt', async () => {
+    const { adapter, controller, subscription, consume } = setup();
+    consume({ type: 'task_started' },
+      { role: 'user', content: 'FIRST\n<codelark_input message_id="om_first" />' },
+      { type: 'goal_status', goalStatus: 'active', goalObjective: 'Finish the task' });
+    assert.deepEqual(adapter.metadata.at(-1)?.metadata.goalStatus, { status: 'active', objective: 'Finish the task' });
+    consume({ role: 'user', content: 'SECOND\n<codelark_input message_id="om_second" />' },
+      { type: 'goal_status', goalStatus: 'complete', goalObjective: 'Finish the task' });
+    const turns = consume({ type: 'task_complete', content: 'DONE' });
+    await controller.deliverMirrorTurns(subscription, turns);
+    const metadata = adapter.metadata.at(-1)!.metadata;
+    assert.deepEqual(metadata.userPrompt, { messageId: 'om_second', text: 'SECOND' });
+    assert.deepEqual(metadata.goalStatus, { status: 'complete', objective: 'Finish the task' });
+    const card = buildFinalCardJson('DONE', [], [], null, 'completed', [], 'c', metadata);
+    assert.match(card, /SECOND/);
+    assert.match(card, /Goal Complete/);
+    assert.doesNotMatch(card, /FIRST|codelark_input/);
+  });
+
+  it('shows an automatic goal without inventing a user prompt and clears it on a new unrelated turn', async () => {
+    const { adapter, controller, subscription, consume } = setup();
+    consume({ type: 'task_started' }, { type: 'goal_status', goalStatus: 'active', goalObjective: 'AUTO_GOAL' },
+      { role: 'commentary', content: 'hidden' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.userPrompt, null);
+    assert.equal(adapter.metadata.at(-1)?.metadata.goalStatus?.objective, 'AUTO_GOAL');
+    await controller.deliverMirrorTurns(subscription, consume({ type: 'task_complete', content: 'PROGRESS' }));
+    consume({ type: 'task_started' }, { role: 'user', content: 'NEW_HUMAN' });
+    assert.equal(adapter.metadata.at(-1)?.metadata.goalStatus, null);
+    assert.equal(adapter.metadata.at(-1)?.metadata.userPrompt?.text, 'NEW_HUMAN');
   });
 
   it('pins mode for the current turn and restores full events on the next turn after off', async () => {

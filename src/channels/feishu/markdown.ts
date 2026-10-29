@@ -126,6 +126,23 @@ export function buildMetadataTagElements(
   }];
 }
 
+export function buildConciseContextElements(metadata: StructuredStreamingUiMetadata): Array<Record<string, unknown>> {
+  if (!metadata.concise) return [];
+  const elements: Array<Record<string, unknown>> = [];
+  if (metadata.userPrompt?.text.trim()) {
+    const prompt = buildHistoryItemElement({ type: 'markdown', role: 'user', content: metadata.userPrompt.text }, 'concise_user_prompt');
+    if (prompt) elements.push(prompt);
+  }
+  if (metadata.goalStatus && metadata.goalStatus.status !== 'cleared') {
+    const status = metadata.goalStatus.status.replace(/[_-]+/g, ' ').trim().replace(/\b\w/g, char => char.toUpperCase());
+    elements.push({
+      ...buildMirrorGoalElement({ label: status ? `Goal ${status}` : 'Goal', objective: metadata.goalStatus.objective.trim() }),
+      element_id: 'concise_goal',
+    });
+  }
+  return elements;
+}
+
 export function buildCardTitleHeader(
   metadata: StructuredStreamingUiMetadata = {},
   options: { tagElementPrefix?: string } = {},
@@ -1763,6 +1780,8 @@ export function buildFinalCardJson(
   }
 
   elements.push(...buildMetadataTagElements(metadata));
+
+  elements.push(...buildConciseContextElements(metadata));
 
   if (metadata.concise && metadata.toolCallCount !== undefined) {
     const summary = { tag: 'markdown', content: `<font color='grey'>${conciseProgressText(metadata.toolCallCount)}</font>`,

@@ -610,7 +610,8 @@ describe('feishu adapter card e2e', () => {
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'PRIVATE_PROMPT', 'concise-prompt'));
       assert.equal(model.lastError, null);
       assert.equal(calls.filter(call => call.kind === 'card-create').length, 1);
-      assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_/);
+      assert.match(JSON.stringify(calls), /PRIVATE_PROMPT/);
+      assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_PREFACE|PRIVATE_THINKING|PRIVATE_PATH|PRIVATE_OUTPUT/);
       assert.doesNotMatch(JSON.stringify(calls.filter(call => call.kind === 'card-create')), /Thinking|思考中|处理中/);
       assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式\)/);
       assert.doesNotMatch(JSON.stringify(calls), /拼命工作中|已经调用/);
@@ -625,6 +626,7 @@ describe('feishu adapter card e2e', () => {
       assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.content === 'FINAL_ANSWER'));
       assert.equal(findCardElementsByTag(card, 'collapsible_panel').length, 0);
       assert.equal(card.header.template, 'grey');
+      assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.element_id === 'concise_user_prompt' && item.content.includes('PRIVATE_PROMPT')));
       assert.match(JSON.stringify(card), /已结束/);
       assert.match(JSON.stringify(card), /耗时/);
       assert.doesNotMatch(JSON.stringify(card), /已运行/);
@@ -642,7 +644,7 @@ describe('feishu adapter card e2e', () => {
       assert.equal(summary?.text_size, 'notation');
       assert.match(summary?.content || '', /^<font color='grey'>/);
       assert.match(JSON.stringify(card), /codex/);
-      assert.doesNotMatch(JSON.stringify(card), /拼命工作中|PRIVATE_/);
+      assert.doesNotMatch(JSON.stringify(card), /拼命工作中|PRIVATE_PREFACE|PRIVATE_THINKING|PRIVATE_PATH|PRIVATE_OUTPUT/);
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
       _testOnly.resetStateForTests();

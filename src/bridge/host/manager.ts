@@ -420,7 +420,9 @@ function tmuxSelectionUpdateExitProbeDelayMs(): number {
 
 function acceptInputCard(adapter: BaseChannelAdapter, msg: InboundMessage, prompt: string, sessionId: string): void {
   const id = readInputReceipt(prompt).messageId;
-  if (id && id === humanInputMessageId(msg)) adapter.onInputAccepted?.(msg.address.chatId, id, { concise: sessionUsesConcise(sessionId) });
+  if (id && id === humanInputMessageId(msg)) adapter.onInputAccepted?.(msg.address.chatId, id, {
+    concise: sessionUsesConcise(sessionId), userPrompt: msg.text.trim() ? { messageId: id, text: msg.text } : null,
+  });
 }
 
 function addInboundGetReaction(
