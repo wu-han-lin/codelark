@@ -615,6 +615,7 @@ describe('feishu adapter card e2e', () => {
       assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式\)/);
       assert.doesNotMatch(JSON.stringify(calls), /拼命工作中|已经调用/);
       const initial = JSON.parse(calls.find(call => call.kind === 'card-create')!.payload.data.data);
+      assert.equal(initial.header.template, 'blue');
       const initialSummary = findCardElementsByTag(initial, 'markdown').find(item => item.content.includes('工具调用 ·'));
       assert.equal(initialSummary?.text_size, 'notation');
       assert.match(initialSummary?.content || '', /^<font color='grey'>/);
@@ -623,7 +624,10 @@ describe('feishu adapter card e2e', () => {
       const card = JSON.parse(last.payload.data.card.data);
       assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.content === 'FINAL_ANSWER'));
       assert.equal(findCardElementsByTag(card, 'collapsible_panel').length, 0);
-      assert.match(JSON.stringify(card), /已运行/);
+      assert.equal(card.header.template, 'grey');
+      assert.match(JSON.stringify(card), /已结束/);
+      assert.match(JSON.stringify(card), /耗时/);
+      assert.doesNotMatch(JSON.stringify(card), /已运行/);
       assert.match(JSON.stringify(card), /工具调用 · 1 \(concise模式\)/);
       const detailButton = findCardElementsByTag(card, 'button').find(item => item.text.content === '查看详情');
       assert.ok(detailButton);

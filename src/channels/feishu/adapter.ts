@@ -4404,7 +4404,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const statusText = joinFooterParts([
       '已续接到下一条',
       formatFooterClockTime(nowMs),
-      `已运行 ${formatFooterDuration(nowMs - state.startTime)}`,
+      `耗时 ${formatFooterDuration(nowMs - state.startTime)}`,
       resolveTerminalLastResponse(state),
       resolveTerminalContextUsage(state),
       resolveTerminalLastIo(state),
@@ -4456,7 +4456,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         renderedTools,
         state.actionRows,
         state.chatId,
-        state.metadata,
+        { ...state.metadata, template: 'grey' },
         renderedHistoryItems,
       );
       if (state.historyDriven) {
@@ -5342,7 +5342,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
       // Step 2: Build and apply final card
       const statusLabels: Record<string, string> = {
-        completed: '',
+        completed: '已结束',
         interrupted: '⚠️ 已停止',
         error: extractTerminalErrorStatus(state.pendingStatusText) || '❌ 异常',
       };
@@ -5351,7 +5351,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       const footer = {
         status: statusLabels[status] ?? status,
         currentTime: formatFooterClockTime(finalizedAtMs),
-        elapsed: `已运行 ${formatFooterDuration(elapsedMs)}`,
+        elapsed: `耗时 ${formatFooterDuration(elapsedMs)}`,
         lastResponse: resolveTerminalLastResponse(state),
         context: resolveTerminalContextUsage(state),
         lastIo: resolveTerminalLastIo(state),
@@ -5429,12 +5429,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
         const fallbackFinalizedAtMs = Date.now();
         const footerText = joinFooterParts([
           status === 'completed'
-            ? ''
+            ? '已结束'
             : status === 'error'
               ? extractTerminalErrorStatus(state.pendingStatusText) || '❌ 异常'
               : '⚠️ 已停止',
           formatFooterClockTime(fallbackFinalizedAtMs),
-          `已运行 ${formatFooterDuration(fallbackFinalizedAtMs - state.startTime)}`,
+          `耗时 ${formatFooterDuration(fallbackFinalizedAtMs - state.startTime)}`,
           resolveTerminalLastResponse(state),
           resolveTerminalContextUsage(state),
           resolveTerminalLastIo(state),

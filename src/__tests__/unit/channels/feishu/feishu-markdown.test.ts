@@ -1074,7 +1074,7 @@ describe('buildFinalCardJson', () => {
 
     const parsed = JSON.parse(cardJson) as any;
     assert.equal(parsed.header.title.content, '当前线程');
-    assert.equal(parsed.header.template, 'blue');
+    assert.equal(parsed.header.template, 'grey');
     assert.equal(parsed.header.text_tag_list[0].text.content, 'bridge_id:abc12345');
     assert.equal(parsed.header.text_tag_list[0].color, 'blue');
     assert.equal(parsed.header.text_tag_list[1].text.content, 'sdk');

@@ -1846,7 +1846,9 @@ export function buildFinalCardJson(
     elements.push(...actionElements);
   }
 
-  const header = buildCardTitleHeader(metadata);
+  const header = buildCardTitleHeader(terminalStatus === 'completed'
+    ? { ...metadata, template: 'grey' }
+    : metadata);
   return JSON.stringify({
     schema: '2.0',
     config: { wide_screen_mode: true },
