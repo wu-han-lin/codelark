@@ -2730,12 +2730,61 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!state) return;
       state.closingStream = true;
       if (state.throttleTimer) clearTimeout(state.throttleTimer);
+      if (!previous.startsWith('input:') && this.streamingCardLacksProgress(state)) {
+        await (this.inputCardCreates.get(next) || this.cardCreatePromises.get(next));
+        if (this.activeCards.has(next) && await this.withdrawPlaceholderCard(state)) {
+          if (this.activeCards.get(previous) === state) this.activeCards.delete(previous);
+          return;
+        }
+      }
       await this.finalizeRolloverSourceCard(previous, state);
       if (this.activeCards.get(previous) === state) this.activeCards.delete(previous);
     })();
     this.inputCardClosures.set(previous, closing);
     void closing.catch(error => console.error('[feishu-adapter] Input card boundary close failed:', error))
       .finally(() => this.inputCardClosures.delete(previous));
+  }
+
+  private cardTextLacksProgress(text: string | null): boolean {
+    const plain = (text || '').replace(/<[^>]+>/g, ' ').split(/\s+/).join(' ').trim();
+    if (!plain || plain === 'Thinking...' || plain === '💭 Thinking...') return true;
+    return plain === '工具调用 · 0' || plain === '工具调用 · 0 (concise模式)';
+  }
+
+  /** A stream card opened before its input arrives has no answer of its own. */
+  private streamingCardLacksProgress(state: FeishuCardState): boolean {
+    if (state.toolCalls.length > 0 || state.taskItems.length > 0 || state.continuationIndex > 1) return false;
+    if (state.metadata.userPrompt?.text?.trim()) return false;
+    const goal = state.metadata.goalStatus;
+    if (goal?.objective?.trim() && goal.status !== 'cleared') return false;
+    for (const item of [...state.historyItems, ...state.injectedHistoryItems]) {
+      if (item.type !== 'markdown') return false;
+      if (item.variant === 'concise_progress') {
+        if (!this.cardTextLacksProgress(item.content)) return false;
+        continue;
+      }
+      if (item.content.trim()) return false;
+    }
+    return this.cardTextLacksProgress(state.pendingText) && this.cardTextLacksProgress(state.renderedText);
+  }
+
+  private async withdrawPlaceholderCard(state: FeishuCardState): Promise<boolean> {
+    const remove = this.restClient?.im?.message?.delete;
+    if (typeof remove !== 'function') return false;
+    try {
+      const result = await this.withFeishuRequestTimeout(state.messageId, 'im.message.delete', () => remove({
+        path: { message_id: state.messageId },
+      }));
+      assertFeishuApiOk(result, 'im.message.delete');
+      console.log('[feishu-adapter] Withdrew empty card after input handoff:', {
+        cardId: state.cardId,
+        messageId: state.messageId,
+      });
+      return true;
+    } catch (error) {
+      console.warn('[feishu-adapter] Empty handoff card could not be withdrawn:', error instanceof Error ? error.message : error);
+      return false;
+    }
   }
 
   private previewLogValue(value: unknown, maxLength = 240): string {
@@ -3893,6 +3942,16 @@ export class FeishuAdapter extends BaseChannelAdapter {
       const cardId = createResp?.data?.card_id;
       if (!cardId) {
         console.warn('[feishu-adapter] Card create returned no card_id');
+        return false;
+      }
+
+      // Native history can bind this stream to a precreated input card while CardKit
+      // creation is still awaiting. Sending now would place an empty card after it.
+      if (this.inputStreamAliases.has(cardKey)) {
+        console.log('[feishu-adapter] Skipping streaming card delivery after input handoff:', {
+          streamKey: cardKey,
+          cardId,
+        });
         return false;
       }
 

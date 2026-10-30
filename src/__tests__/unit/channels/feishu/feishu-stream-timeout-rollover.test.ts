@@ -197,7 +197,99 @@ it('waits for an old in-flight flush before freezing without sending the new ans
     for (const request of f.requests.filter(r => r.payload.path?.card_id === 'card-1')) {
       assert.doesNotMatch(JSON.stringify(request), /NEW FINAL/);
     }
-  } finally { release.resolve(); f.cleanup(); }
+ } finally { release.resolve(); f.cleanup(); }
+});
+it('withdraws an empty mirror card when a precreated input card takes over the turn', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const deleted = [];
+  f.internal.restClient.im.message.delete = async (payload) => {
+    deleted.push(payload.path.message_id);
+    return { code: 0 };
+  };
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true }, stream);
+    f.adapter.onMirrorStreamStart(chat, stream);
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-1');
+    f.adapter.onStreamInput(chat, 'om_live', stream);
+    await Promise.all(f.internal.inputCardClosures.values());
+    assert.deepEqual(deleted, ['message-1']);
+    assert.equal(f.requests.some(request => JSON.stringify(request).includes('已续接到下一条')), false);
+    assert.equal(await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream), 'message-2');
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'LIVE_ANSWER' }], stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'LIVE_ANSWER', stream), true);
+    const finalCard = f.requests.findLast(request => request.kind === 'update');
+    assert.equal(finalCard.payload.path.card_id, 'card-2');
+    assert.match(finalCard.payload.data.card.data, /LIVE_ANSWER/);
+  } finally { f.cleanup(); }
+});
+
+it('does not deliver a mirror card handed to an input card before the message is sent', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const gate = deferred();
+  const entered = deferred();
+  const create = f.internal.restClient.cardkit.v1.card.create;
+  const send = f.internal.restClient.im.message.create;
+  let calls = 0;
+  let sent = 0;
+  f.internal.restClient.im.message.create = async (...args) => {
+    sent += 1;
+    return send(...args);
+  };
+  f.internal.restClient.cardkit.v1.card.create = async (payload) => {
+    calls += 1;
+    if (calls === 1) {
+      entered.resolve();
+      await gate.promise;
+    }
+    return create(payload);
+  };
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true }, stream);
+    f.adapter.onMirrorStreamStart(chat, stream);
+    await entered.promise;
+    f.adapter.onStreamInput(chat, 'om_early', stream);
+    gate.resolve();
+    const live = await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    await Promise.all(f.internal.inputCardClosures.values());
+    assert.equal(sent, 1);
+    assert.equal(live, 'message-2');
+    assert.equal(f.requests.some(request => JSON.stringify(request).includes('已续接到下一条')), false);
+  } finally { gate.resolve(); f.cleanup(); }
+});
+
+it('keeps a mirror card that already shows an answer when the next input takes over', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const deleted = [];
+  f.internal.restClient.im.message.delete = async (payload) => {
+    deleted.push(payload.path.message_id);
+    return { code: 0 };
+  };
+  try {
+    f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'VISIBLE_PROGRESS' }], stream);
+    await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    f.adapter.onStreamInput(chat, 'om_next', stream);
+    await Promise.all(f.internal.inputCardClosures.values());
+    assert.deepEqual(deleted, []);
+    assert.ok(f.requests.some(request => JSON.stringify(request).includes('已续接到下一条')));
+    assert.ok(f.requests.some(request => request.payload.path?.card_id === 'card-1' && JSON.stringify(request).includes('VISIBLE_PROGRESS')));
+  } finally { f.cleanup(); }
+});
+
+it('still labels an empty mirror card continued when withdrawing it fails', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  f.internal.restClient.im.message.delete = async () => ({ code: 999, msg: 'denied' });
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true }, stream);
+    f.adapter.onMirrorStreamStart(chat, stream);
+    await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    f.adapter.onStreamInput(chat, 'om_denied', stream);
+    await Promise.all(f.internal.inputCardClosures.values());
+    assert.ok(f.requests.some(request => JSON.stringify(request).includes('已续接到下一条')));
+  } finally { f.cleanup(); }
 });
 
 function deferred() {

@@ -133,6 +133,8 @@
 - 真实模型公开 relay 验收通过：同卡显示 Goal Active 到 Complete，结束变灰、保留最终答复，无伪造用户 prompt。证据 `work/new-app/concise-model/evidence.json`。此项是模型/relay 验证，A/B 是受控 Mirror + 真实 CardKit，不冒充新增真人 WebSocket 验收。
 - 2026-10-29 23:10 执行 `bash scripts/hot-update-bridge.sh --skip-tests`，无 pull，复用同批已通过完整回归；正式 Bridge 更新为 3059109，WS connected，原生 pane 479418、会话和其他 Bridge 不变。单独恢复工作台 UI 后 4781 HTTP200。更新日志 `/home/tiger/.codelark/logs/hot-update-20261029-231007.log`，Bridge 日志 `/home/tiger/.codelark/logs/bridge.log`；当前群用户身份回读已确认 concise_goal 可见。新输入卡使用新展示，未批量回填升级前历史卡片。
 
+- 空的 mirror 占位卡不再标成“已续接到下一条”。输入卡已经接管时，没有 prompt、goal、工具或正文的占位消息会被撤回；已有正文的旧卡仍保留续接标记。
+
 ## 工具详情按需查看
 
 - 用户选择独立详情卡：主卡灰色工具计数旁提供入口，第一次点击才回复详情，翻页/刷新复用同一张卡。
