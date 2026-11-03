@@ -58,6 +58,7 @@ function cloneStreamingHistoryItems(items: StreamingHistoryItem[]): StreamingHis
 
 function historyItemsForAppend(state: Pick<UnifiedTurnProgressState, 'historyItems'>): StreamingHistoryItem[] {
   const items = cloneStreamingHistoryItems(state.historyItems);
+  for (const item of items) if (item.type === 'markdown' && item.streaming) item.streaming = false;
   state.historyItems = items;
   return items;
 }
@@ -110,9 +111,10 @@ function appendOrExtendHistoryModelSnapshotText(
     && last.role === 'assistant'
   ) {
     last.content = `${last.content}${normalized}`;
+    last.streaming = true;
     return;
   }
-  items.push({ type: 'markdown', role: 'assistant', content: normalized });
+  items.push({ type: 'markdown', role: 'assistant', content: normalized, streaming: true });
 }
 
 function mergeToolCallInfo(previous: ToolCallInfo | undefined, next: ToolCallInfo): ToolCallInfo {
@@ -233,9 +235,13 @@ export function applyUnifiedTurnHistoryTools(
       knownToolPanel.set(tool.id, panel);
     }
   }
-  const panelForNewTools = currentHistoryToolPanel(items);
   for (const tool of tools) {
-    const targetPanel = knownToolPanel.get(tool.id) || panelForNewTools;
+    let targetPanel = knownToolPanel.get(tool.id);
+    if (!targetPanel) {
+      // A new call ends the preceding commentary; a late result does not.
+      for (const item of items) if (item.type === 'markdown' && item.streaming) item.streaming = false;
+      targetPanel = currentHistoryToolPanel(items);
+    }
     const existingIndex = targetPanel.tools.findIndex((item) => item.id === tool.id);
     if (existingIndex >= 0) {
       targetPanel.tools[existingIndex] = mergeToolCallInfo(targetPanel.tools[existingIndex], tool);

@@ -105,8 +105,7 @@ function isIgnoredMirrorLineKind(line: SessionMessageLine | SessionEventLine | T
 
 function isGoalInternalContextText(text: string): boolean {
   const normalized = text.trim();
-  return normalized.startsWith('<codex_internal_context source="goal">')
-    || normalized.startsWith('<codex_internal_context source=\'goal\'>');
+  return /^<codex_internal_context\b[^>]*\bsource\s*=\s*["'](?:goal|user_goal)["'][^>]*>/i.test(normalized);
 }
 
 function extractThreadGoal(payload: SessionEventLine['payload']): {

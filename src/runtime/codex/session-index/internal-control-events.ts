@@ -54,7 +54,7 @@ function isCodexGoalContextBlock(text: string): boolean {
   if (isFullXmlLikeBlock(trimmed, 'goal_context')) return true;
   if (!isFullXmlLikeBlock(trimmed, 'codex_internal_context')) return false;
   const openTag = trimmed.match(/^<codex_internal_context\b([^>]*)>/i)?.[1] || '';
-  return /\bsource\s*=\s*["']goal["']/i.test(openTag);
+  return /\bsource\s*=\s*["'](?:goal|user_goal)["']/i.test(openTag);
 }
 
 export function parseCodexInternalControlEvent(text: string): CodexInternalControlEvent | null {

@@ -16,6 +16,7 @@
 
 import crypto from 'crypto';
 import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
+import { CONCISE_CARD_BYTES, CONCISE_CARD_COMPONENTS, selectConciseWindow } from './concise-window.js';
 import { latestInputMessageId } from '../../shared/accepted-input.js';
 import { ToolDetailsStore, toolDetailsId } from '../../storage/tool-details.js';
 import { ToolDetailsController, TOOL_DETAILS_CALLBACK_PREFIX } from './tool-details.js';
@@ -133,6 +134,7 @@ const GROUP_AUTHORIZATION_IMAGE_FILE_NAME = 'codelark-group-authorization.png';
 
 /** State for an active CardKit v2 streaming card. */
 interface FeishuCardState {
+  conciseEvicted?: Set<string>;
   chatId: string;
   cardId: string;
   messageId: string;
@@ -372,6 +374,7 @@ interface StreamingCardRolloverOffsets {
 }
 
 interface StreamingCardInitialState {
+  conciseEvicted?: Set<string>;
   userMessageCount?: number;
   content: string;
   tasksText: string;
@@ -1370,6 +1373,7 @@ function buildStreamingCardRender(params: {
   historyTextOffset?: number;
   toolCallOffset?: number;
   maxComponents?: number;
+  conciseEvicted?: Set<string>;
 }): StreamingCardRenderResult {
   const historyItemOffset = Math.max(0, params.historyItemOffset || 0);
   const historyToolCallOffset = Math.max(0, params.historyToolCallOffset || 0);
@@ -1381,6 +1385,40 @@ function buildStreamingCardRender(params: {
       tools, params.actionRows, params.chatId, params.metadata, historyItems);
     return { body, componentCount: countFeishuCardComponents(body), historyItems, tools };
   };
+  if (params.metadata?.concise && params.historyItems) {
+    const history = params.historyItems;
+    const finalIndex = history.findIndex(item => item.type === 'markdown' && item.variant === 'final_response');
+    const final = finalIndex >= 0 ? history[finalIndex] : undefined;
+    // The answer was ordinary streaming text until completion. Re-select the
+    // terminal process window once after moving it into its reserved final slot.
+    if (final && params.conciseEvicted && !params.conciseEvicted.has('terminal')) {
+      params.conciseEvicted.clear();
+      params.conciseEvicted.add('terminal');
+    }
+    const fits = (items: StreamingHistoryItem[]) => {
+      const candidate = render(items);
+      return candidate.componentCount <= CONCISE_CARD_COMPONENTS - 2
+        && measureStreamingCardPayload(candidate.body).payloadBytes < CONCISE_CARD_BYTES - 256;
+    };
+    const fullFinalFits = !final || fits([final]);
+    const reservation: StreamingHistoryItem[] = !final ? [] : fullFinalFits ? [final]
+      : [{ ...final, ...(final.type === 'markdown' ? { content: Array.from(final.content).slice(0, 32).join('') } : {}) }];
+    const window = selectConciseWindow(
+      params.historyTextOffset ? [] : finalIndex >= 0 ? history.slice(0, finalIndex) : history,
+      items => fits([...items, ...reservation]), params.conciseEvicted,
+    );
+    if (params.conciseEvicted) for (const key of window.evicted) params.conciseEvicted.add(key);
+    if (!final || fullFinalFits) {
+      const visible = [...window.items, ...(final ? [final] : [])];
+      return { ...render(visible.length ? visible : conciseProgressHistory(params.metadata.toolCallCount ?? 0)), historyItemOffset,
+        historyToolCallOffset: 0, toolCallOffset, hasMore: false };
+    }
+    const page = buildHistoryPage(history, { historyItemOffset: finalIndex, historyToolCallOffset: 0,
+      historyTextOffset: params.historyTextOffset || 0 }, items => fits([...window.items, ...items]));
+    return { ...render([...window.items, ...page.items]), historyItemOffset,
+      historyToolCallOffset: 0, historyTextOffset: params.historyTextOffset || 0,
+      toolCallOffset, next: page.next, hasMore: page.hasMore };
+  }
   // 容量探测也遵守用户消息边界，不能把下一条输入计入当前卡片。
   if (params.historyItems) {
     const page = buildHistoryPage(params.historyItems, {
@@ -2782,7 +2820,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (state.metadata.userPrompt?.text?.trim()) return false;
     const goal = state.metadata.goalStatus;
     if (goal?.objective?.trim() && goal.status !== 'cleared') return false;
-    for (const item of [...state.historyItems, ...state.injectedHistoryItems]) {
+    for (const item of [...state.historyItems, ...state.injectedHistoryItems.map(entry => entry.item)]) {
       if (item.type !== 'markdown') return false;
       if (item.variant === 'concise_progress') {
         if (!this.cardTextLacksProgress(item.content)) return false;
@@ -3928,6 +3966,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         ? initialState.historyDriven ? initialState.historyItems : undefined
         : initialRenderedHistoryItems;
       const initialActionRows = initialState?.actionRows ?? actionRows;
+      const conciseEvicted = new Set(initialState?.conciseEvicted);
       const render = buildStreamingCardRender({
         content: initialContent,
         tasksText: initialTasksText,
@@ -3941,6 +3980,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         historyToolCallOffset: initialState?.historyToolCallOffset,
         historyTextOffset: initialState?.historyTextOffset,
         toolCallOffset: initialState?.toolCallOffset,
+        conciseEvicted,
       });
       const cardBody = render.body;
       const initialCardJson = JSON.stringify(cardBody);
@@ -4018,6 +4058,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         'success',
       );
       const state: FeishuCardState = {
+        conciseEvicted,
         userMessageCount: initialState?.userMessageCount ?? Math.min(1, initialMetadata?.userMessageCount ?? 0),
         chatId,
         cardId,
@@ -4264,6 +4305,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       historyTextOffset: state.historyTextOffset,
       toolCallOffset: state.toolCallOffset,
       maxComponents,
+      conciseEvicted: state.conciseEvicted ??= new Set(),
     });
   }
 
@@ -4371,6 +4413,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     const initialRevision = state.desiredRevision;
     const nextInitialState: StreamingCardInitialState = {
+      conciseEvicted: reason === 'user_message' ? undefined : state.conciseEvicted,
       userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 0) + 1 : state.userMessageCount,
       content,
       tasksText,
@@ -4718,6 +4761,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
     let fullRefreshReason: string | null = null;
     if (desiredRender.render.hasMore || state.historyTextOffset) {
       fullRefreshReason = 'history_page';
+    } else if (snapshot.metadata.concise && historySignature !== state.renderedHistorySignature
+      && desiredRender.render.historyItems?.some(item => item.type !== 'markdown' || item.variant !== 'concise_progress')) {
+      // Window eviction reuses positional element IDs. Replace the whole card so
+      // old nested tool elements cannot survive an interrupted incremental batch.
+      fullRefreshReason = 'concise_window_changed';
     } else if (state.shadowTrust !== 'trusted') {
       fullRefreshReason = `shadow_${state.shadowTrust}`;
     } else if (snapshot.actionSignature !== state.renderedActionSignature) {
@@ -6257,12 +6305,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const id = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
     const signature = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
     if (this.toolDetailsSignatures.get(id) === signature) return;
-    this.toolDetailsStore.saveSnapshot(id, { channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
+    const previous = this.toolDetailsStore.readSnapshot(id);
+    this.toolDetailsStore.saveSnapshot(id, { ...previous, channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
     this.toolDetailsSignatures.set(id, signature);
   }
 
   onStreamHistory(chatId: string, items: StreamingHistoryItem[], streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const fullHistory = items;
     const inputId = latestInputMessageId(items);
     if (inputId) {
       this.onStreamInput(chatId, inputId, streamKey);
@@ -6271,6 +6321,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
       items = items.slice(boundary);
     }
     const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const metadata = this.activeCards.get(cardKey)?.metadata || this.pendingStreamMetadata.get(cardKey);
+    if (metadata?.concise) {
+      const id = metadata.toolDetailsId || toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
+      const previous = this.toolDetailsStore.readSnapshot(id);
+      this.toolDetailsStore.saveSnapshot(id, { ...previous, channelType: this.channelType, chatId,
+        tools: previous?.tools || [], history: fullHistory.filter(item => item.type !== 'markdown' || item.variant !== 'final_response'),
+        status: 'running', updatedAt: Date.now() });
+    }
     if (!this.activeCards.has(cardKey)) {
       const pending = this.pendingCardCreateState(cardKey);
       pending.historyItems = items;
@@ -6378,6 +6436,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!this.toolDetailsStore.readSnapshot(id)) this.onStreamToolDetails(chatId, [], streamKey);
       metadata = { ...metadata, toolDetailsId: id,
         userMessageCount: metadata.userMessageCount ?? this.pendingStreamMetadata.get(this.resolveStreamKey(chatId, streamKey))?.userMessageCount };
+      const snapshot = this.toolDetailsStore.readSnapshot(id)!;
+      const key = this.resolveStreamKey(chatId, streamKey);
+      const existing = this.activeCards.get(key)?.metadata || this.pendingStreamMetadata.get(key);
+      const prompt = metadata.userPrompt === undefined ? existing?.userPrompt : metadata.userPrompt;
+      const goal = metadata.goalStatus === undefined ? existing?.goalStatus : metadata.goalStatus;
+      const context: StreamingHistoryItem[] = [];
+      if (prompt?.text) context.push({ type: 'markdown', role: 'user', content: prompt.text });
+      if (goal?.objective) context.push({ type: 'markdown', role: 'system', content: `Goal ${goal.status}\n${goal.objective}` });
+      this.toolDetailsStore.saveSnapshot(id, { ...snapshot, context, updatedAt: Date.now() });
       const messageId = this.activeCards.get(this.resolveStreamKey(chatId, streamKey))?.messageId;
       if (messageId) this.toolDetailsStore.bindMessage(id, messageId);
     }
@@ -8619,6 +8686,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 registerAdapterFactory('feishu', (instance) => new FeishuAdapter(instance));
 
 export const _testOnly = {
+  buildStreamingCardRender,
   buildWsClientOptions,
   buildHttpInstanceWithEnvProxy,
   countFeishuCardComponents,

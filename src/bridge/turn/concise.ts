@@ -3,6 +3,11 @@ import type { StructuredStreamingUiMetadata } from '../../channels/contracts.js'
 
 export { conciseProgressHistory } from '../../shared/progress/concise.js';
 
+export function conciseProcessHistory(history: StreamingHistoryItem[]): StreamingHistoryItem[] {
+  return history.filter(item => item.type !== 'markdown' || (item.role !== 'thinking' && item.variant !== 'concise_progress'))
+    .map(item => item.type === 'tool_panel' ? { ...item, tools: item.tools.map(tool => ({ ...tool, showOutput: true })) } : item);
+}
+
 export function conciseContextMetadata(state: {
   historyItems: StreamingHistoryItem[];
   goalStatus?: StructuredStreamingUiMetadata['goalStatus'];
@@ -16,8 +21,11 @@ export function conciseContextMetadata(state: {
   };
 }
 
-export function conciseHistory(text: string, forkSource?: HistoryForkSource): StreamingHistoryItem[] {
-  return [{ type: 'markdown', role: 'assistant', content: text, ...(forkSource ? { forkSource } : {}) }];
+export function conciseHistory(text: string, forkSource?: HistoryForkSource, history: StreamingHistoryItem[] = []): StreamingHistoryItem[] {
+  const items = conciseProcessHistory(history).map(item => item.type === 'markdown' ? { ...item, streaming: false } : item);
+  const last = items.at(-1);
+  if (last?.type === 'markdown' && last.role === 'assistant' && last.content.trim() === text.trim()) items.pop();
+  return [...items, { type: 'markdown', role: 'assistant', variant: 'final_response', content: text, ...(forkSource ? { forkSource } : {}) }];
 }
 
 export function conciseTerminalText(text: string, status: 'completed' | 'interrupted' | 'error'): string {

@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CODELARK_HOME } from '../configuration/paths.js';
-import type { ToolCallInfo } from '../domain/progress.js';
+import type { StreamingHistoryItem, ToolCallInfo } from '../domain/progress.js';
 
 export interface ToolDetailsSnapshot {
   channelType: string;
   chatId: string;
   tools: ToolCallInfo[];
+  history?: StreamingHistoryItem[];
+  context?: StreamingHistoryItem[];
   updatedAt: number;
   status: 'running' | 'completed' | 'interrupted' | 'error';
 }

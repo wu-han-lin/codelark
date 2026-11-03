@@ -3,10 +3,85 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { FeishuAdapter } from '../../../../channels/feishu/adapter.js';
 import { conciseProgressHistory } from '../../../../shared/progress/concise.js';
+import type { StreamingHistoryItem } from '../../../../domain/progress.js';
+import { conciseHistory } from '../../../../bridge/turn/concise.js';
 
 const chat = 'timeout-chat';
 const stream = 'timeout-stream';
 const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+it('overwrites one concise card across many atomic units and preserves eviction across handoff', { timeout: 20_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const history: StreamingHistoryItem[] = [];
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, title: 'Concise window' }, stream);
+    for (let index = 0; index < 30; index++) {
+      history.push({ type: 'markdown', role: 'assistant', elementId: `note_${index}`,
+        content: `COMMENTARY_${index}_END ` + '中文进展'.repeat(10) });
+      history.push({ type: 'tool_panel', tools: [{ id: `tool-${index}`, name: 'Bash', status: 'complete',
+        input: `echo TOOL_${index}_END`, output: '中文输出'.repeat(10), showOutput: true }] });
+      f.adapter.onStreamHistory(chat, history, stream);
+      if (index === 0) f.adapter.onMirrorStreamStart(chat, stream);
+      await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+      await f.internal.flushCardUpdate(stream);
+      assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
+    }
+    const evicted = new Set(f.state().conciseEvicted);
+    assert.ok(evicted.size > 0);
+    const running = JSON.parse(f.requests.findLast(r => r.kind === 'update')!.payload.data.card.data);
+    assert.match(JSON.stringify(running), /COMMENTARY_29_END/);
+    assert.match(JSON.stringify(running), /TOOL_29_END/);
+    assert.doesNotMatch(JSON.stringify(running), /COMMENTARY_0_END|TOOL_0_END/);
+    const handoff = await f.adapter.takeRuntimeHandoff();
+    f.adapter.restoreRuntimeHandoff(handoff);
+    assert.deepEqual(f.state().conciseEvicted, evicted);
+    const terminal = conciseHistory('WINDOW_FINAL', undefined, history);
+    f.adapter.onStreamHistory(chat, terminal, stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'WINDOW_FINAL', stream), true);
+    assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
+    const final = JSON.parse(f.requests.findLast(r => r.kind === 'update')!.payload.data.card.data);
+    const serialized = JSON.stringify(final);
+    assert.ok(Buffer.byteLength(serialized) <= 3000);
+    assert.match(serialized, /COMMENTARY_29_END/);
+    assert.match(serialized, /TOOL_29_END/);
+    assert.match(serialized, /WINDOW_FINAL/);
+    assert.doesNotMatch(serialized, /COMMENTARY_0_END|TOOL_0_END/);
+    assert.equal(final.header.template, 'grey');
+    for (const request of f.requests.filter(r => r.kind === 'create' || r.kind === 'update')) {
+      const body = request.kind === 'create' ? request.payload.data.data : request.payload.data.card.data;
+      assert.ok(Buffer.byteLength(body) <= 3000, `${request.kind} exceeded budget`);
+    }
+  } finally { f.cleanup(); }
+});
+
+it('delivers an oversized concise final answer across complete bounded terminal cards', { timeout: 20_000 }, async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  try {
+    f.adapter.onStreamMetadata(chat, { concise: true, title: 'Concise final' }, stream);
+    const process: StreamingHistoryItem[] = [{ type: 'markdown', role: 'assistant', content: 'LATEST_PROCESS' }];
+    f.adapter.onStreamHistory(chat, process, stream);
+    f.adapter.onMirrorStreamStart(chat, stream);
+    await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    const answer = Array.from({ length: 1200 }, (_, i) => `FINAL_ROW_${i}_END 中文答复`).join('\n');
+    f.adapter.onStreamHistory(chat, conciseHistory(answer, undefined, process), stream);
+    assert.equal(await f.adapter.onStreamEnd(chat, 'completed', answer, stream), true);
+    const cards = new Map<string, any>();
+    for (const request of f.requests.filter(r => r.kind === 'update')) {
+      const json = request.payload.data.card.data;
+      assert.ok(Buffer.byteLength(json) <= 3000);
+      cards.set(request.payload.path.card_id, JSON.parse(json));
+    }
+    assert.ok(cards.size > 1);
+    const delivered = [...cards.values()].map(card => JSON.stringify(card)).join('\n');
+    for (let index = 0; index < 1200; index++) {
+      assert.equal(delivered.split(`FINAL_ROW_${index}_END`).length - 1, 1, `row ${index} must occur exactly once`);
+    }
+    assert.match(delivered, /LATEST_PROCESS/);
+    for (const card of cards.values()) assert.equal(card.header.template, 'grey');
+  } finally { f.cleanup(); }
+});
 
 it('locks concise prompts through queued inputs, goal changes, stale snapshots and finalization', async () => {
   const f = fixture(0);
@@ -202,8 +277,8 @@ it('waits for an old in-flight flush before freezing without sending the new ans
 it('withdraws an empty mirror card when a precreated input card takes over the turn', async () => {
   const f = fixture(0);
   f.releaseContinuation.resolve();
-  const deleted = [];
-  f.internal.restClient.im.message.delete = async (payload) => {
+  const deleted: string[] = [];
+  f.internal.restClient.im.message.delete = async (payload: { path: { message_id: string } }) => {
     deleted.push(payload.path.message_id);
     return { code: 0 };
   };
@@ -219,6 +294,7 @@ it('withdraws an empty mirror card when a precreated input card takes over the t
     f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'LIVE_ANSWER' }], stream);
     assert.equal(await f.adapter.onStreamEnd(chat, 'completed', 'LIVE_ANSWER', stream), true);
     const finalCard = f.requests.findLast(request => request.kind === 'update');
+    assert.ok(finalCard);
     assert.equal(finalCard.payload.path.card_id, 'card-2');
     assert.match(finalCard.payload.data.card.data, /LIVE_ANSWER/);
   } finally { f.cleanup(); }
@@ -233,11 +309,11 @@ it('does not deliver a mirror card handed to an input card before the message is
   const send = f.internal.restClient.im.message.create;
   let calls = 0;
   let sent = 0;
-  f.internal.restClient.im.message.create = async (...args) => {
+  f.internal.restClient.im.message.create = async (...args: unknown[]) => {
     sent += 1;
     return send(...args);
   };
-  f.internal.restClient.cardkit.v1.card.create = async (payload) => {
+  f.internal.restClient.cardkit.v1.card.create = async (payload: unknown) => {
     calls += 1;
     if (calls === 1) {
       entered.resolve();
@@ -262,8 +338,8 @@ it('does not deliver a mirror card handed to an input card before the message is
 it('keeps a mirror card that already shows an answer when the next input takes over', async () => {
   const f = fixture(0);
   f.releaseContinuation.resolve();
-  const deleted = [];
-  f.internal.restClient.im.message.delete = async (payload) => {
+  const deleted: string[] = [];
+  f.internal.restClient.im.message.delete = async (payload: { path: { message_id: string } }) => {
     deleted.push(payload.path.message_id);
     return { code: 0 };
   };

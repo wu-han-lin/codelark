@@ -85,6 +85,30 @@ it('splits a very long tool output without dropping its end and keeps every page
   assert.equal(f.sent.length, 1);
 });
 
+it('preserves long process messages around tools in frozen, paginated details', async t => {
+  const f = fixture(t);
+  const snapshot = f.store.readSnapshot(f.id)!;
+  const text = Array.from({ length: 1000 }, (_, i) => `COMMENT_${i} 中文说明`).join('\n');
+  snapshot.history = [
+    { type: 'markdown', role: 'assistant', content: text },
+    { type: 'tool_panel', tools: snapshot.tools },
+    { type: 'markdown', role: 'assistant', content: 'AFTER_TOOL' },
+  ];
+  f.store.saveSnapshot(f.id, snapshot);
+  await f.open();
+  const cards = [f.sent[0].card];
+  for (let i = 1; f.store.readView(f.id)!.cursors.length > i; i++) {
+    assert.ok(i < 100);
+    await f.click(String(i));
+    cards.push(f.updated.at(-1).card);
+  }
+  const serialized = JSON.stringify(cards);
+  for (let i = 0; i < 1000; i++) assert.ok(serialized.includes(`COMMENT_${i}`));
+  assert.ok(serialized.indexOf('COMMENT_999') < serialized.indexOf('echo DETAILS'));
+  assert.ok(serialized.indexOf('echo DETAILS') < serialized.indexOf('AFTER_TOOL'));
+  for (const card of cards) assert.ok(Buffer.byteLength(JSON.stringify(card)) <= 18000);
+});
+
 it('rejects cross-chat, cross-app, unrelated source and forged page requests', async t => {
   const f = fixture(t);
   await assert.rejects(f.controller.handle(`clk-tools:${f.id}:open`, 'other', 'source'), /当前群/);

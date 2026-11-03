@@ -19,7 +19,7 @@ import type {
   MirrorTurnHooks,
 } from './turns.js';
 import type { BridgeMirrorSubscription } from './subscription-state.js';
-import { conciseContextMetadata, conciseHistory, conciseProgressHistory, conciseTerminalText } from '../turn/concise.js';
+import { conciseContextMetadata, conciseHistory, conciseProcessHistory, conciseTerminalText } from '../turn/concise.js';
 import { appendContextUsageCompactText } from '../../shared/progress/context-usage.js';
 import {
   stripOutboundArtifactBlocksForStreaming,
@@ -180,9 +180,10 @@ export function createMirrorFeedbackController(
     const target = createStreamTarget(subscription, turn, adapter);
     adapter.onStreamToolDetails?.(subscription.chatId, Array.from(turn.toolCalls.values()), turn.streamKey);
     adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
+      toolCallCount: turn.toolCalls.size,
       ...conciseContextMetadata(turn),
       userMessageCount: turn.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }, turn.streamKey);
-    pushStreamFeedbackHistory(target, conciseProgressHistory(turn.toolCalls.size));
+    pushStreamFeedbackHistory(target, conciseProcessHistory(turn.historyItems));
     pushMirrorStreamingStatus(subscription, turn);
   }
 
@@ -485,7 +486,7 @@ export function createMirrorFeedbackController(
       adapter.onStreamToolDetails?.(subscription.chatId, Array.from(pendingTurn.toolCalls.values()), pendingTurn.streamKey);
       adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
         toolCallCount: pendingTurn.toolCalls.size }, pendingTurn.streamKey);
-      adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseTerminalText('', status)), pendingTurn.streamKey);
+      adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseTerminalText('', status), undefined, pendingTurn.historyItems), pendingTurn.streamKey);
     }
     const streamedArtifactDelivery = streamingArtifacts.get(pendingTurn.streamKey);
     if (streamedArtifactDelivery) {
@@ -618,8 +619,7 @@ export function createMirrorFeedbackController(
           adapter.onStreamMetadata?.(subscription.chatId, { ...getMirrorStreamMetadata(subscription), concise: true,
             userPrompt: turn.userPrompt, goalStatus: turn.goalStatus ?? null,
             toolCallCount: turn.toolCallCount ?? 0 }, turn.streamKey);
-          // Replace the progress row, retaining the native boundary for reply-to-card forks.
-          adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseText, turn.forkSource), turn.streamKey);
+          adapter.onStreamHistory?.(subscription.chatId, conciseHistory(conciseText, turn.forkSource, turn.historyItems), turn.streamKey);
           adapter.onStreamText?.(subscription.chatId, conciseText, turn.streamKey);
         }
         const streamMessageId = await resolveStructuredStreamingUiMessageId({
