@@ -26,6 +26,7 @@ import fs from 'node:fs';
 import { hostname } from 'node:os';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { StructuredStreamDeliveryError } from '../delivery/stream-feedback-error.js';
@@ -644,6 +645,7 @@ function withHttpProxyOptions<D>(
   options: lark.HttpRequestOptions<D>,
   site: 'feishu' | 'lark',
   env: EnvLike,
+  onProxyConnect?: (response: { statusCode: number }) => void,
 ): lark.HttpRequestOptions<D> {
   const targetUrl = options.url?.startsWith('http')
     ? options.url
@@ -653,6 +655,7 @@ function withHttpProxyOptions<D>(
   if (!proxyUrl) return options;
 
   const agent = createProxyAgent(proxyUrl);
+  if (onProxyConnect) agent.on('proxyConnect', onProxyConnect);
   return {
     ...options,
     // Axios otherwise applies its own env proxy resolution on top of the agent.
@@ -667,26 +670,48 @@ function buildHttpInstanceWithEnvProxy(
   env: EnvLike = process.env,
   baseHttpInstance: lark.HttpInstance = lark.defaultHttpInstance,
 ): lark.HttpInstance {
-  const withProxy = <D>(options: lark.HttpRequestOptions<D>): lark.HttpRequestOptions<D> =>
-    withHttpProxyOptions(options, site, env);
+  const withProxyRetry = async <D, T>(
+    options: lark.HttpRequestOptions<D>,
+    send: (options: lark.HttpRequestOptions<D>) => Promise<T>,
+  ): Promise<T> => {
+    // Upload streams may already be consumed into the client's socket buffer.
+    const body = options.data as { pipe?: unknown; [Symbol.asyncIterator]?: unknown } | undefined;
+    const replayable = typeof body?.pipe !== 'function' && typeof body?.[Symbol.asyncIterator] !== 'function';
+    for (let attempt = 0; ; attempt += 1) {
+      let connectStatus: number | undefined;
+      const proxied = withHttpProxyOptions(options, site, env, (response) => {
+        connectStatus = response.statusCode;
+      });
+      try {
+        return await send(proxied);
+      } catch (error) {
+        // A rejected CONNECT has not sent the API request, including POST bodies.
+        // An origin 530 after CONNECT 200 must never replay a mutation.
+        if (connectStatus !== 530 || !replayable || attempt >= 4) throw error;
+        const delayMs = 250 * 2 ** attempt;
+        console.warn(`[feishu-adapter] Proxy CONNECT 530; retry ${attempt + 1}/4 in ${delayMs}ms`);
+        await delay(delayMs);
+      }
+    }
+  };
 
   return {
     request: (options: lark.HttpRequestOptions<unknown>) =>
-      baseHttpInstance.request(withProxy(options)),
+      withProxyRetry(options, (proxied) => baseHttpInstance.request(proxied)),
     get: (url: string, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.get(url, withProxy({ ...options, url, method: options.method || 'GET' })),
+      withProxyRetry({ ...options, url, method: options.method || 'GET' }, (proxied) => baseHttpInstance.get(url, proxied)),
     delete: (url: string, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.delete(url, withProxy({ ...options, url, method: options.method || 'DELETE' })),
+      withProxyRetry({ ...options, url, method: options.method || 'DELETE' }, (proxied) => baseHttpInstance.delete(url, proxied)),
     head: (url: string, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.head(url, withProxy({ ...options, url, method: options.method || 'HEAD' })),
+      withProxyRetry({ ...options, url, method: options.method || 'HEAD' }, (proxied) => baseHttpInstance.head(url, proxied)),
     options: (url: string, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.options(url, withProxy({ ...options, url, method: options.method || 'OPTIONS' })),
+      withProxyRetry({ ...options, url, method: options.method || 'OPTIONS' }, (proxied) => baseHttpInstance.options(url, proxied)),
     post: (url: string, data?: unknown, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.post(url, data, withProxy({ ...options, url, data, method: options.method || 'POST' })),
+      withProxyRetry({ ...options, url, data, method: options.method || 'POST' }, (proxied) => baseHttpInstance.post(url, data, proxied)),
     put: (url: string, data?: unknown, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.put(url, data, withProxy({ ...options, url, data, method: options.method || 'PUT' })),
+      withProxyRetry({ ...options, url, data, method: options.method || 'PUT' }, (proxied) => baseHttpInstance.put(url, data, proxied)),
     patch: (url: string, data?: unknown, options: lark.HttpRequestOptions<unknown> = {}) =>
-      baseHttpInstance.patch(url, data, withProxy({ ...options, url, data, method: options.method || 'PATCH' })),
+      withProxyRetry({ ...options, url, data, method: options.method || 'PATCH' }, (proxied) => baseHttpInstance.patch(url, data, proxied)),
   } as lark.HttpInstance;
 }
 

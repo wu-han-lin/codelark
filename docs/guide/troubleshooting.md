@@ -35,6 +35,12 @@ codelark status
 ~/.codelark/logs/
 ```
 
+## 创建群聊或消息请求返回 HTTP 530
+
+若响应为 `530 Origin DNS Error`，先检查环境中的 HTTPS 代理；这不等同于飞书权限不足。用相同代理运行 `curl -v https://open.feishu.cn/open-apis/bot/v3/info/`：若 CONNECT 本身返回 530，则 HTTPS 隧道尚未建立，请求未到达飞书。未携带 token 时，正常连通后的飞书鉴权错误只用于证明网络已通。
+
+CodeLark 对明确发生于代理 CONNECT 阶段的 530 最多重试 4 次，间隔为 250、500、1000、2000 毫秒，并保留请求参数。日志包含 `Proxy CONNECT 530; retry`。源站 530、其他错误及不可重放的上传流不会触发此重试；重试耗尽仍返回原错误。持续失败需要修复代理 DNS 或出口链路，不能靠增加重试掩盖。
+
 ## 收不到消息
 
 **现象**：bot 在线，但不会回复消息。
