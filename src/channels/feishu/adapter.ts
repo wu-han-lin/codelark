@@ -16,6 +16,8 @@
 
 import crypto from 'crypto';
 import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
+import { CONCISE_CARD_BYTES, CONCISE_CARD_COMPONENTS, CONCISE_UPDATE_RESERVE_BYTES,
+  CONCISE_UPDATE_RESERVE_COMPONENTS, selectConciseWindow } from './concise-window.js';
 import { latestInputMessageId } from '../../shared/accepted-input.js';
 import { ToolDetailsStore, toolDetailsId } from '../../storage/tool-details.js';
 import { ToolDetailsController, TOOL_DETAILS_CALLBACK_PREFIX } from './tool-details.js';
@@ -133,6 +135,7 @@ const GROUP_AUTHORIZATION_IMAGE_FILE_NAME = 'codelark-group-authorization.png';
 
 /** State for an active CardKit v2 streaming card. */
 interface FeishuCardState {
+  conciseEvicted?: Set<string>;
   chatId: string;
   cardId: string;
   messageId: string;
@@ -372,6 +375,7 @@ interface StreamingCardRolloverOffsets {
 }
 
 interface StreamingCardInitialState {
+  conciseEvicted?: Set<string>;
   userMessageCount?: number;
   content: string;
   tasksText: string;
@@ -1270,10 +1274,19 @@ function measureStreamingCardPayload(body: Record<string, unknown>): StreamingCa
   };
 }
 
-function describeStreamingCardPayloadPressure(payload: StreamingCardPayloadStats): string | null {
-  if (payload.payloadBytes >= STREAMING_CARD_PAYLOAD_BYTES_LIMIT) return 'payload_bytes';
-  if (payload.payloadChars >= STREAMING_CARD_PAYLOAD_CHARS_LIMIT) return 'payload_chars';
-  if (payload.markdownCount >= STREAMING_CARD_MARKDOWN_COUNT_LIMIT) return 'markdown_count';
+function streamingCardLimits(metadata?: StructuredStreamingUiMetadata) {
+  return metadata?.concise
+    ? { components: CONCISE_CARD_COMPONENTS, bytes: CONCISE_CARD_BYTES,
+      chars: CONCISE_CARD_BYTES, markdown: CONCISE_CARD_COMPONENTS }
+    : { components: STREAMING_CARD_COMPONENT_LIMIT, bytes: STREAMING_CARD_PAYLOAD_BYTES_LIMIT,
+      chars: STREAMING_CARD_PAYLOAD_CHARS_LIMIT, markdown: STREAMING_CARD_MARKDOWN_COUNT_LIMIT };
+}
+
+function describeStreamingCardPayloadPressure(payload: StreamingCardPayloadStats, metadata?: StructuredStreamingUiMetadata): string | null {
+  const limits = streamingCardLimits(metadata);
+  if (payload.payloadBytes >= limits.bytes) return 'payload_bytes';
+  if (payload.payloadChars >= limits.chars) return 'payload_chars';
+  if (payload.markdownCount >= limits.markdown) return 'markdown_count';
   return null;
 }
 
@@ -1370,17 +1383,52 @@ function buildStreamingCardRender(params: {
   historyTextOffset?: number;
   toolCallOffset?: number;
   maxComponents?: number;
+  conciseEvicted?: Set<string>;
 }): StreamingCardRenderResult {
   const historyItemOffset = Math.max(0, params.historyItemOffset || 0);
   const historyToolCallOffset = Math.max(0, params.historyToolCallOffset || 0);
   let toolCallOffset = Math.max(0, params.toolCallOffset || 0);
-  const maxComponents = Math.max(1, params.maxComponents || STREAMING_CARD_COMPONENT_LIMIT);
+  const maxComponents = Math.max(1, params.maxComponents || streamingCardLimits(params.metadata).components);
 
   const render = (historyItems: StreamingHistoryItem[] | undefined, tools = params.tools.slice(toolCallOffset)) => {
     const body = buildStreamingCardBody(params.content, params.tasksText, params.statusText,
       tools, params.actionRows, params.chatId, params.metadata, historyItems);
     return { body, componentCount: countFeishuCardComponents(body), historyItems, tools };
   };
+  if (params.metadata?.concise && params.historyItems) {
+    const history = params.historyItems;
+    const finalIndex = history.findIndex(item => item.type === 'markdown' && item.variant === 'final_response');
+    const final = finalIndex >= 0 ? history[finalIndex] : undefined;
+    // The answer was ordinary streaming text until completion. Re-select the
+    // terminal process window once after moving it into its reserved final slot.
+    if (final && params.conciseEvicted && !params.conciseEvicted.has('terminal')) {
+      params.conciseEvicted.clear();
+      params.conciseEvicted.add('terminal');
+    }
+    const fits = (items: StreamingHistoryItem[]) => {
+      const candidate = render(items);
+      return candidate.componentCount <= CONCISE_CARD_COMPONENTS - CONCISE_UPDATE_RESERVE_COMPONENTS
+        && measureStreamingCardPayload(candidate.body).payloadBytes < CONCISE_CARD_BYTES - CONCISE_UPDATE_RESERVE_BYTES;
+    };
+    const fullFinalFits = !final || fits([final]);
+    const reservation: StreamingHistoryItem[] = !final ? [] : fullFinalFits ? [final]
+      : [{ ...final, ...(final.type === 'markdown' ? { content: Array.from(final.content).slice(0, 32).join('') } : {}) }];
+    const window = selectConciseWindow(
+      params.historyTextOffset ? [] : finalIndex >= 0 ? history.slice(0, finalIndex) : history,
+      items => fits([...items, ...reservation]), params.conciseEvicted,
+    );
+    if (params.conciseEvicted) for (const key of window.evicted) params.conciseEvicted.add(key);
+    if (!final || fullFinalFits) {
+      const visible = [...window.items, ...(final ? [final] : [])];
+      return { ...render(visible.length ? visible : conciseProgressHistory(params.metadata.toolCallCount ?? 0)), historyItemOffset,
+        historyToolCallOffset: 0, toolCallOffset, hasMore: false };
+    }
+    const page = buildHistoryPage(history, { historyItemOffset: finalIndex, historyToolCallOffset: 0,
+      historyTextOffset: params.historyTextOffset || 0 }, items => fits([...window.items, ...items]));
+    return { ...render([...window.items, ...page.items]), historyItemOffset,
+      historyToolCallOffset: 0, historyTextOffset: params.historyTextOffset || 0,
+      toolCallOffset, next: page.next, hasMore: page.hasMore };
+  }
   // 容量探测也遵守用户消息边界，不能把下一条输入计入当前卡片。
   if (params.historyItems) {
     const page = buildHistoryPage(params.historyItems, {
@@ -3928,6 +3976,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         ? initialState.historyDriven ? initialState.historyItems : undefined
         : initialRenderedHistoryItems;
       const initialActionRows = initialState?.actionRows ?? actionRows;
+      const conciseEvicted = new Set(initialState?.conciseEvicted);
       const render = buildStreamingCardRender({
         content: initialContent,
         tasksText: initialTasksText,
@@ -3941,6 +3990,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         historyToolCallOffset: initialState?.historyToolCallOffset,
         historyTextOffset: initialState?.historyTextOffset,
         toolCallOffset: initialState?.toolCallOffset,
+        conciseEvicted,
       });
       const cardBody = render.body;
       const initialCardJson = JSON.stringify(cardBody);
@@ -4018,6 +4068,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         'success',
       );
       const state: FeishuCardState = {
+        conciseEvicted,
         userMessageCount: initialState?.userMessageCount ?? Math.min(1, initialMetadata?.userMessageCount ?? 0),
         chatId,
         cardId,
@@ -4248,7 +4299,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     statusText: string,
     actionRows: FeishuCardActionButton[][],
     metadata: StructuredStreamingUiMetadata,
-    maxComponents = STREAMING_CARD_COMPONENT_LIMIT,
+    maxComponents = streamingCardLimits(metadata).components,
   ): StreamingCardRenderResult {
     return buildStreamingCardRender({
       content,
@@ -4264,6 +4315,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       historyTextOffset: state.historyTextOffset,
       toolCallOffset: state.toolCallOffset,
       maxComponents,
+      conciseEvicted: state.conciseEvicted ??= new Set(),
     });
   }
 
@@ -4292,10 +4344,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
       Number.MAX_SAFE_INTEGER,
     );
     const payload = measureStreamingCardPayload(fullRender.body);
-    const payloadReason = describeStreamingCardPayloadPressure(payload);
-    if (!state.renderedPageHasMore && fullRender.componentCount < STREAMING_CARD_COMPONENT_LIMIT && !payloadReason) return null;
+    const limits = streamingCardLimits(metadata);
+    const payloadReason = describeStreamingCardPayloadPressure(payload, metadata);
+    if (!state.renderedPageHasMore && fullRender.componentCount < limits.components && !payloadReason) return null;
 
-    const reason = fullRender.componentCount >= STREAMING_CARD_COMPONENT_LIMIT
+    const reason = fullRender.componentCount >= limits.components
       ? 'component_count'
       : payloadReason!;
     if (state.historyDriven && state.historyItems.length > 0) {
@@ -4371,6 +4424,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     const initialRevision = state.desiredRevision;
     const nextInitialState: StreamingCardInitialState = {
+      conciseEvicted: reason === 'user_message' ? undefined : state.conciseEvicted,
       userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 0) + 1 : state.userMessageCount,
       content,
       tasksText,
@@ -4562,7 +4616,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
       staticCard.config = { wide_screen_mode: true };
       const staticCardJson = JSON.stringify(staticCard);
-      if (describeStreamingCardPayloadPressure(measureStreamingCardPayload(staticCard))) {
+      if (describeStreamingCardPayloadPressure(measureStreamingCardPayload(staticCard), state.metadata)) {
         throw new Error('Rollover source card exceeds payload budget');
       }
 
@@ -4718,6 +4772,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
     let fullRefreshReason: string | null = null;
     if (desiredRender.render.hasMore || state.historyTextOffset) {
       fullRefreshReason = 'history_page';
+    } else if (snapshot.metadata.concise && historySignature !== state.renderedHistorySignature
+      && desiredRender.render.historyItems?.some(item => item.type !== 'markdown' || item.variant !== 'concise_progress')) {
+      // Window eviction reuses positional element IDs. Replace the whole card so
+      // old nested tool elements cannot survive an interrupted incremental batch.
+      fullRefreshReason = 'concise_window_changed';
     } else if (state.shadowTrust !== 'trusted') {
       fullRefreshReason = `shadow_${state.shadowTrust}`;
     } else if (snapshot.actionSignature !== state.renderedActionSignature) {
@@ -4866,6 +4925,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (!cardkit?.cardElement?.content) return;
 
     const snapshot = this.snapshotStreamingDesiredState(state);
+    const limits = streamingCardLimits(snapshot.metadata);
     const rolloverOffsets = this.shouldRolloverStreamingCard(
       state,
       snapshot.rawContent,
@@ -4883,10 +4943,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
         payload_bytes: rolloverOffsets.payload?.payloadBytes,
         payload_chars: rolloverOffsets.payload?.payloadChars,
         markdown_count: rolloverOffsets.payload?.markdownCount,
-        limit: STREAMING_CARD_COMPONENT_LIMIT,
-        payload_bytes_limit: STREAMING_CARD_PAYLOAD_BYTES_LIMIT,
-        payload_chars_limit: STREAMING_CARD_PAYLOAD_CHARS_LIMIT,
-        markdown_count_limit: STREAMING_CARD_MARKDOWN_COUNT_LIMIT,
+        limit: limits.components,
+        payload_bytes_limit: limits.bytes,
+        payload_chars_limit: limits.chars,
+        markdown_count_limit: limits.markdown,
       });
       await this.rolloverStreamingCard(
         streamKey,
@@ -4911,12 +4971,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
       Number.MAX_SAFE_INTEGER,
     );
     const observedComponentCount = Math.max(state.renderedComponentCount, projectedRender.componentCount);
-    if (observedComponentCount >= STREAMING_CARD_COMPONENT_LIMIT - 10) {
+    if (observedComponentCount >= limits.components - 10) {
       console.log('[feishu-adapter] Streaming card component count approaching rollover threshold:', {
         streamKey,
         cardId: state.cardId,
         componentCount: observedComponentCount,
-        limit: STREAMING_CARD_COMPONENT_LIMIT,
+        limit: limits.components,
       });
     }
 
@@ -4976,17 +5036,18 @@ export class FeishuAdapter extends BaseChannelAdapter {
     plan: StreamingBatchUpdatePlan,
   ): Promise<void> {
     const updates = plan.actions;
+    const componentLimit = streamingCardLimits(plan.snapshot.metadata).components;
     const projectedComponentCount = updates.reduce(
       (count, update) => count + countStreamingUpdateComponentDelta(update),
       state.renderedComponentCount,
     );
-    if (projectedComponentCount >= STREAMING_CARD_COMPONENT_LIMIT) {
+    if (projectedComponentCount >= componentLimit) {
       console.log('[feishu-adapter] Streaming card component threshold reached; opening continuation card:', {
         streamKey,
         cardId: state.cardId,
         currentComponentCount: state.renderedComponentCount,
         projectedComponentCount,
-        limit: STREAMING_CARD_COMPONENT_LIMIT,
+        limit: componentLimit,
       });
       const reset = await this.resetSaturatedStreamingCard(
         streamKey,
@@ -5004,7 +5065,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         cardId: state.cardId,
         currentComponentCount: state.renderedComponentCount,
         projectedComponentCount,
-        limit: STREAMING_CARD_COMPONENT_LIMIT,
+        limit: componentLimit,
       });
       return;
     }
@@ -5465,8 +5526,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
         footer, status, state.actionRows, state.chatId, state.metadata, finalRender.historyItems);
       const finalBody = JSON.parse(finalCardJson);
       const finalComponentCount = countFeishuCardComponents(finalBody);
-      if (finalComponentCount > STREAMING_CARD_COMPONENT_LIMIT
-        || describeStreamingCardPayloadPressure(measureStreamingCardPayload(finalBody))) {
+      if (finalComponentCount > streamingCardLimits(state.metadata).components
+        || describeStreamingCardPayloadPressure(measureStreamingCardPayload(finalBody), state.metadata)) {
         throw new Error('Final card exceeds payload budget');
       }
       state.perf.finalPayloadBytes = Buffer.byteLength(finalCardJson, 'utf8');
@@ -5614,13 +5675,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
       element_id: 'stream_done',
     };
     const projectedComponentCount = state.renderedComponentCount + countFeishuCardComponents(element);
-    if (projectedComponentCount >= STREAMING_CARD_COMPONENT_LIMIT) {
+    const componentLimit = streamingCardLimits(state.metadata).components;
+    if (projectedComponentCount >= componentLimit) {
       console.warn('[feishu-adapter] Final status append skipped because it would exceed the component limit:', {
         streamKey,
         cardId: state.cardId,
         currentComponentCount: state.renderedComponentCount,
         projectedComponentCount,
-        limit: STREAMING_CARD_COMPONENT_LIMIT,
+        limit: componentLimit,
       });
       return false;
     }
@@ -6257,12 +6319,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const id = toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
     const signature = createHash('sha256').update(JSON.stringify(tools)).digest('hex');
     if (this.toolDetailsSignatures.get(id) === signature) return;
-    this.toolDetailsStore.saveSnapshot(id, { channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
+    const previous = this.toolDetailsStore.readSnapshot(id);
+    this.toolDetailsStore.saveSnapshot(id, { ...previous, channelType: this.channelType, chatId, tools, status: 'running', updatedAt: Date.now() });
     this.toolDetailsSignatures.set(id, signature);
   }
 
   onStreamHistory(chatId: string, items: StreamingHistoryItem[], streamKey?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
+    const fullHistory = items;
     const inputId = latestInputMessageId(items);
     if (inputId) {
       this.onStreamInput(chatId, inputId, streamKey);
@@ -6271,6 +6335,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
       items = items.slice(boundary);
     }
     const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const metadata = this.activeCards.get(cardKey)?.metadata || this.pendingStreamMetadata.get(cardKey);
+    if (metadata?.concise) {
+      const id = metadata.toolDetailsId || toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId);
+      const previous = this.toolDetailsStore.readSnapshot(id);
+      this.toolDetailsStore.saveSnapshot(id, { ...previous, channelType: this.channelType, chatId,
+        tools: previous?.tools || [], history: fullHistory.filter(item => item.type !== 'markdown' || item.variant !== 'final_response'),
+        status: 'running', updatedAt: Date.now() });
+    }
     if (!this.activeCards.has(cardKey)) {
       const pending = this.pendingCardCreateState(cardKey);
       pending.historyItems = items;
@@ -6378,6 +6450,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!this.toolDetailsStore.readSnapshot(id)) this.onStreamToolDetails(chatId, [], streamKey);
       metadata = { ...metadata, toolDetailsId: id,
         userMessageCount: metadata.userMessageCount ?? this.pendingStreamMetadata.get(this.resolveStreamKey(chatId, streamKey))?.userMessageCount };
+      const snapshot = this.toolDetailsStore.readSnapshot(id)!;
+      const key = this.resolveStreamKey(chatId, streamKey);
+      const existing = this.activeCards.get(key)?.metadata || this.pendingStreamMetadata.get(key);
+      const prompt = metadata.userPrompt === undefined ? existing?.userPrompt : metadata.userPrompt;
+      const goal = metadata.goalStatus === undefined ? existing?.goalStatus : metadata.goalStatus;
+      const context: StreamingHistoryItem[] = [];
+      if (prompt?.text) context.push({ type: 'markdown', role: 'user', content: prompt.text });
+      if (goal?.objective) context.push({ type: 'markdown', role: 'system', content: `Goal ${goal.status}\n${goal.objective}` });
+      this.toolDetailsStore.saveSnapshot(id, { ...snapshot, context, updatedAt: Date.now() });
       const messageId = this.activeCards.get(this.resolveStreamKey(chatId, streamKey))?.messageId;
       if (messageId) this.toolDetailsStore.bindMessage(id, messageId);
     }
@@ -8619,6 +8700,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 registerAdapterFactory('feishu', (instance) => new FeishuAdapter(instance));
 
 export const _testOnly = {
+  buildStreamingCardRender,
   buildWsClientOptions,
   buildHttpInstanceWithEnvProxy,
   countFeishuCardComponents,

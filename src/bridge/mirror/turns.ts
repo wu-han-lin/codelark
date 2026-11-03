@@ -2,7 +2,7 @@ import type { ContextUsageInfo } from '../../shared/progress/context-usage.js';
 import { latestInputMessageId, readInputReceipt } from '../../shared/accepted-input.js';
 import { conciseContextMetadata } from '../turn/concise.js';
 import type { StructuredStreamingUiMetadata } from '../../channels/contracts.js';
-import type { HistoryForkSource, RuntimeNoticeInfo, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
+import type { HistoryForkSource, RuntimeNoticeInfo, StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
@@ -57,6 +57,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 }
 
 export interface FinalizedBridgeMirrorTurn {
+  historyItems?: StreamingHistoryItem[];
   userPrompt?: StructuredStreamingUiMetadata['userPrompt'];
   concise?: boolean;
   toolCallCount?: number;
@@ -385,6 +386,7 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
       userPrompt: conciseContextMetadata(pendingTurn).userPrompt,
       toolCallCount: pendingTurn.toolCalls.size,
       toolDetails: Array.from(pendingTurn.toolCalls.values()),
+      historyItems: pendingTurn.historyItems,
       finalText: preferredText?.trim() || pendingTurn.finalAssistantText || '',
       forkSource: pendingTurn.historyItems.findLast((item) => item.forkSource)?.forkSource,
     } : {}),

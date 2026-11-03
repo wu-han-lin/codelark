@@ -40,6 +40,21 @@ flowchart LR
 
 ## 生命周期
 
+### Concise 过程窗口
+
+默认 concise 由 bridge 传递完整的过程说明和工具历史；真实 reasoning 项不进入展示。`concise-window.ts` 仅选择展示副本，原始历史、详情快照和 fork 检查点不因淘汰改变。
+
+- 用完整卡片 JSON 的 UTF-8 字节数和组件数判定预算。concise采用[飞书CardKit上限](https://open.feishu.cn/document/cardkit-v1/card/update)：30 KB / 200个元素或组件，按30,000字节保守计量。过程和最终正文选择时额外预留2,048字节、8个组件供终态及控制信息增长；prompt/goal、标签、按钮、状态栏按实际渲染计入预算。prompt和goal各最多4,096字节预览，全文保留在详情。完整模式和详情仍用原安全阈值，没有额外行数、调用数或高度限制。
+- concise的运行中容量判断、续卡冻结、终态校验统一使用上述预算，不能仍按完整模式的18KB阈值误判长回复。最终正文不截断，超单卡容量时完整续卡。
+- prompt/goal 各自过大时使用约 300 字节的标记预览，为过程留空间；完整内容保存在详情快照。
+- 每条说明和每次工具调用是独立单元。最旧已结束单元先移出；运行单元和最新单元保留，超大单元缩成明确标记的预览，过量并发汇总。
+- 运行中保存已淘汰单元 key，结果缩短和重试不让旧内容复活；适配器 handoff 保留此状态。完成时将流式答复移入最终答复区，重新选择一次最近过程窗口，防止流式答复曾挤出的最后一次工具在终态永久消失；后续终态重试不重复重置。新真人输入使用自己的卡片与窗口。
+- 窗口内容变化走整卡覆盖，避免复用位置 element ID 时留下旧工具子元素；仍使用既有 flush 队列、revision、sequence、节流及超时重试。状态栏独立更新不要求重写内容。
+- 最终回复带 `final_response` 标记，优先预留空间。答复自身超过单卡预算时使用历史分页游标完整续卡；过程累积本身不续卡。
+- 详情存储兼容旧 tools-only 快照；新快照包含有序过程及 prompt/goal，阅读视图冻结并按容量翻页。
+
+平台依据：[发送消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)、[创建卡片](https://open.feishu.cn/document/cardkit-v1/card/create)、[流式更新](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview)。接口字段允许的最大字符串长度不等于整卡可用预算；实际采用比平台限制更保守的本地阈值。
+
 ### 首屏创建
 
 入口是 `FeishuAdapter.createStreamingCard()`，实际创建在 `_doCreateStreamingCard()`。
