@@ -506,7 +506,7 @@ describe('interactive-turn runner', () => {
     });
   });
 
-  it('concise SDK turns retain commentary and tools alongside the answer and permissions', async () => {
+  it('concise SDK turns hide progress text, count tools, retain permissions and replace progress with the answer', async () => {
     const simulator = new ScriptedSessionSimulator('concise-sdk');
     setSessionConfigToml(simulator.sessionId(), { session: { concise: true } });
     simulator.adapter.streamEndResult = true;
@@ -522,13 +522,9 @@ describe('interactive-turn runner', () => {
           onToolEvent?.('one', 'Bash', 'complete', { output: 'PRIVATE_OUTPUT' });
           assert.deepEqual(simulator.adapter.streamMetadata.at(-1)!.userPrompt,
             { messageId: 'om_concise_sdk_1', text: 'PRIVATE_USER' });
-          const history = JSON.stringify(simulator.adapter.streamedHistories.at(-1));
-          assert.match(history, /PRIVATE_COMMENTARY/);
-          assert.match(history, /PRIVATE_TOOL/);
-          assert.match(history, /PRIVATE_OUTPUT/);
-          assert.ok(history.indexOf('PRIVATE_COMMENTARY') < history.indexOf('PRIVATE_TOOL'));
+          assert.match(JSON.stringify(simulator.adapter.streamedHistories.at(-1)), /工具调用 · 1 \(concise模式\)/);
           assert.doesNotMatch(JSON.stringify([simulator.adapter.streamedHistories, simulator.adapter.streamedTexts,
-            simulator.adapter.streamedTools, simulator.adapter.streamedStatuses]), /PRIVATE_THOUGHT/);
+            simulator.adapter.streamedTools, simulator.adapter.streamedStatuses]), /PRIVATE_/);
         },
         async ({ onPermissionRequest }) => { await onPermissionRequest?.({ permissionRequestId: 'concise-permission', toolName: 'Bash', toolInput: {} }); },
       ],
@@ -536,11 +532,7 @@ describe('interactive-turn runner', () => {
     await _testOnlyWaitForDeliveryQueuesForTests(simulator.adapter);
     assert.equal(simulator.forwardedPermissions.length, 1);
     assert.equal(simulator.adapter.streamEnds.at(-1)!.text, 'FINAL_SDK');
-    const finalHistory = simulator.adapter.streamedHistories.at(-1)!;
-    assert.deepEqual(finalHistory.at(-1), { type: 'markdown', role: 'assistant', variant: 'final_response', content: 'FINAL_SDK' });
-    assert.match(JSON.stringify(finalHistory), /PRIVATE_COMMENTARY/);
-    assert.match(JSON.stringify(finalHistory), /PRIVATE_OUTPUT/);
-    assert.doesNotMatch(JSON.stringify(finalHistory), /PRIVATE_THOUGHT/);
+    assert.deepEqual(simulator.adapter.streamedHistories.at(-1), [{ type: 'markdown', role: 'assistant', content: 'FINAL_SDK' }]);
     assert.equal(simulator.adapter.streamMetadata.at(-1)!.concise, true);
     assert.equal(simulator.adapter.streamMetadata.at(-1)!.toolCallCount, 1);
     assert.deepEqual(simulator.adapter.streamMetadata.at(-1)!.userPrompt,

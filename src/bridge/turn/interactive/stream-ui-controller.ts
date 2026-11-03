@@ -18,7 +18,7 @@ import {
 } from '../../../channels/delivery/stream-feedback.js';
 import type { StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../../domain/index.js';
 import { appendContextUsageCompactText } from '../../../shared/progress/context-usage.js';
-import { conciseContextMetadata, conciseHistory, conciseProcessHistory, conciseTerminalText } from '../concise.js';
+import { conciseContextMetadata, conciseHistory, conciseProgressHistory, conciseTerminalText } from '../concise.js';
 import {
   buildStreamRuntimeStatus,
   formatStreamRuntimeStatus,
@@ -158,10 +158,9 @@ export function createInteractiveStreamUiController(
     bindInput();
     params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
     baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
-      toolCallCount: params.streamState.toolCalls.size,
       ...conciseContextMetadata(params.streamState),
       userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length });
-    baseFeedback.pushHistory(conciseProcessHistory(params.streamState.historyItems));
+    baseFeedback.pushHistory(conciseProgressHistory(params.streamState.toolCalls.size));
   };
   let hasStructuredContent = false;
   const feedback: InteractiveStreamFeedback = {
@@ -324,7 +323,7 @@ export function createInteractiveStreamUiController(
           params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
           baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
             ...conciseContextMetadata(params.streamState), toolCallCount: params.streamState.toolCalls.size });
-          baseFeedback.pushHistory(conciseHistory(finalText, undefined, params.streamState.historyItems));
+          baseFeedback.pushHistory(conciseHistory(finalText));
           baseFeedback.pushText(finalText);
         }
         params.taskState.streamFinalized = await feedback.finalize(

@@ -583,7 +583,7 @@ describe('feishu adapter card e2e', () => {
     });
   });
 
-  it('defaults to one concise card retaining commentary, tools and the final answer', async () => {
+  it('defaults to one concise card and replaces progress with only the final answer', async () => {
     resetBridgeTestState({ cleanCodexHome: true });
     _testOnly.resetStateForTests();
     createConfigService({ migrate: false, env: {} }).set(
@@ -611,7 +611,7 @@ describe('feishu adapter card e2e', () => {
       assert.equal(model.lastError, null);
       assert.equal(calls.filter(call => call.kind === 'card-create').length, 1);
       assert.match(JSON.stringify(calls), /PRIVATE_PROMPT/);
-      assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_THINKING/);
+      assert.doesNotMatch(JSON.stringify(calls), /PRIVATE_PREFACE|PRIVATE_THINKING|PRIVATE_PATH|PRIVATE_OUTPUT/);
       assert.doesNotMatch(JSON.stringify(calls.filter(call => call.kind === 'card-create')), /Thinking|思考中|处理中/);
       assert.match(JSON.stringify(calls), /工具调用 · 1 \(concise模式\)/);
       assert.doesNotMatch(JSON.stringify(calls), /拼命工作中|已经调用/);
@@ -624,11 +624,7 @@ describe('feishu adapter card e2e', () => {
       assert.ok(last);
       const card = JSON.parse(last.payload.data.card.data);
       assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.content === 'FINAL_ANSWER'));
-      const rendered = JSON.stringify(card);
-      assert.ok(Buffer.byteLength(rendered) <= 3000);
-      assert.match(rendered, /PRIVATE_PATH/);
-      if (findCardElementsByTag(card, 'collapsible_panel').length === 0) assert.match(rendered, /预览已截断/);
-      assert.ok(rendered.indexOf('PRIVATE_PATH') < rendered.indexOf('FINAL_ANSWER'));
+      assert.equal(findCardElementsByTag(card, 'collapsible_panel').length, 0);
       assert.equal(card.header.template, 'grey');
       assert.ok(findCardElementsByTag(card, 'markdown').some(item => item.element_id === 'concise_user_prompt' && item.content.includes('PRIVATE_PROMPT')));
       assert.match(JSON.stringify(card), /已结束/);
@@ -643,14 +639,12 @@ describe('feishu adapter card e2e', () => {
       assert.equal(details?.status, 'completed');
       assert.equal(details?.tools.length, 1);
       assert.match(JSON.stringify(details?.tools), /PRIVATE_OUTPUT/);
-      assert.match(JSON.stringify(details?.history), /PRIVATE_PREFACE/);
-      assert.match(JSON.stringify(details?.history), /PRIVATE_OUTPUT/);
       assert.equal(new ToolDetailsStore().readView(detailId), null, 'no detail card before a click');
       const summary = findCardElementsByTag(card, 'markdown').find(item => item.content.includes('工具调用 · 1'));
       assert.equal(summary?.text_size, 'notation');
       assert.match(summary?.content || '', /^<font color='grey'>/);
       assert.match(JSON.stringify(card), /codex/);
-      assert.doesNotMatch(JSON.stringify(card), /拼命工作中|PRIVATE_THINKING/);
+      assert.doesNotMatch(JSON.stringify(card), /拼命工作中|PRIVATE_PREFACE|PRIVATE_THINKING|PRIVATE_PATH|PRIVATE_OUTPUT/);
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
       _testOnly.resetStateForTests();

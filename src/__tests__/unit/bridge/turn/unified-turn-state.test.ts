@@ -6,7 +6,6 @@ import {
   applyUnifiedTurnGoalStatus,
   applyUnifiedTurnHistoryModelText,
   applyUnifiedTurnHistoryModelTextSnapshot,
-  applyUnifiedTurnHistoryTools,
   applyUnifiedTurnHistorySystemText,
   applyUnifiedTurnHistoryMarkdown,
   applyUnifiedTurnHistoryUserText,
@@ -23,22 +22,6 @@ import { withInputReceipt, readInputReceipt, latestInputMessageId } from '../../
 import { buildHistoryPage } from '../../../../channels/feishu/streaming-history-page.js';
 
 describe('unified-turn-state', () => {
-  it('ends commentary at a new call but preserves streaming text when an earlier result arrives', () => {
-    const state = createUnifiedTurnProgressState(1000);
-    applyUnifiedTurnHistoryModelTextSnapshot(state, 'PLAN');
-    applyUnifiedTurnHistoryTools(state, [{ id: 'first', name: 'Bash', status: 'running' }]);
-    const plan = state.historyItems[0];
-    assert.ok(plan.type === 'markdown');
-    assert.equal(plan.streaming, false);
-    applyUnifiedTurnHistoryModelTextSnapshot(state, 'PLANLATEST');
-    const before = state.historyItems.length;
-    applyUnifiedTurnHistoryTools(state, [{ id: 'first', name: 'Bash', status: 'complete', output: 'done' }]);
-    assert.equal(state.historyItems.length, before, 'late completion must not append an empty panel');
-    const latest = state.historyItems.at(-1);
-    assert.ok(latest?.type === 'markdown');
-    assert.equal(latest.content, 'LATEST');
-    assert.equal(latest.streaming, true);
-  });
   it('retains input IDs through replay, deduplicates IDs but not identical human prompts', () => {
     const state = createUnifiedTurnProgressState(1000);
     const msg = { messageId: 'om_first', text: 'same prompt', timestamp: 0,

@@ -1,5 +1,14 @@
 # 开发进度
 
+## 回滚固定窗口 concise（2026-11-04）
+
+- 用户反馈3KB固定窗口影响长回复，明确要求恢复上一版concise。回滚a939dac的功能代码、测试和说明，保留其父版本e88d141中的代理530重试、输入分卡及prompt/goal展示。
+- 恢复仅最终答复正文与工具计数/详情入口的concise，以及原有长回复容量与续卡机制。保留该提交夹带的空卡交接类型修正（injectedHistoryItems解包及测试标注），除此之外src/docs与e88d141一致。
+- 全量2187通过/0失败/6跳过；保留类型修正后27项定向测试及typecheck通过，构建成功。dev-debug已更新为1059184，UI1059880、HTTP200。
+- dev-debug真实CardKit及用户身份回读：6489字节最终答复单卡完整送达；82889字节/1500行最终答复6张续卡逐行恰好一次，灰色终态正确，临时群已解散。证据work/concise-revert-live.json。
+- 00:45:51正式回滚完成，Bridge PID1061091，39个原生进程及29个session/runtime/群绑定保持、其他实例未变；WS connected、UI4781 HTTP200。用户身份回读当前新卡确认旧concise计数展示，固定3KB窗口已移除。
+- dev与正式均使用bash scripts/hot-update-bridge.sh --skip-tests，无pull；全量及后续定向测试已完成。日志分别为~/.codelark-dev-debug/logs/hot-update-20261104-004440.log和~/.codelark/logs/hot-update-20261104-004548.log，各home下logs/bridge.log记录运行。回滚本地提交，未push/merge。
+
 ## 代理 CONNECT 530 重试已发布（2026-11-03）
 
 - cdc2661为可重放的飞书HTTP请求增加有限退避重试，仅当代理CONNECT明确返回530时触发；保持原请求及uuid，不重放源站错误和上传流。
@@ -7,28 +16,6 @@
 - dev PID693318、生产PID696132，工作台和飞书连接正常；36个原生Codex进程、全部runtime/群绑定及非目标Bridge保持。默认Bridge更新后44次消息/CardKit请求全部成功。
 - 两应用真实建群、读取成功，dev测试群已解散。生产测试群oc_0f8d89149f22799a524905f7b9157074清理受阻：应用cli_aa1034b07878dcdd的tenant身份缺少im:chat:delete，HTTP400/code99991672，待开通后清理。
 - 生产热更新日志~/.codelark/logs/hot-update-20261103-155009.log，运行日志~/.codelark/logs/bridge.log；完整备份与验收记录deployment/{dev,production}。
-
-## Concise 固定容量过程窗口（2026-11-04，已发布）
-
-- 00:28真人验收通过：用户测试a/b的WebSocket事件明确来自dev-debug应用，两条分别于约1.86s/1.76s建卡。B在A运行中到达，A封口为灰色续接卡，最终“收到测试b。”仅在B卡；用户身份回读确认A及此前模型完成卡未被覆盖。证据work/concise-human-verified.json。
-- 00:31正式Bridge已用bash scripts/hot-update-bridge.sh --skip-tests更新（未pull，同批完整回归已通过），新PID1035043。当前原生进程3417918保持，29个session/runtime及群绑定保持，其他三个Bridge未变；飞书WS connected、工作台4781 HTTP200。日志~/.codelark/logs/hot-update-20261104-003120.log及~/.codelark/logs/bridge.log。
-- 正式群新卡om_x100b61948837b8a0df297057f2b9f04已用用户身份回读，工具/过程随窗口覆盖、出站最大2743字节。本次真人验收群已解散并回读dissolved；证据work/concise-production-card.json、concise-production-verified.json及concise-human-cleanup.json。本地提交，无push/merge。
-- 发布核对边界：全局ps快照40个codex进程中39个保持，另PID1028518退出，发布前未保存该PID命令/归属，不能断言全部40个均保持或归因于发布。已单独确认当前原生进程、29个绑定及所有现存绑定tmux的Codex进程未重启。
-
-- 2026-11-04 00:25最新状态（下方为此前阶段记录）：本地功能提交已基于e88d141保留cdc2661代理重试修复。完整回归2208项，2202通过/0失败/6跳过，typecheck/build通过；未push/merge。
-- 真实3k CardKit及用户身份完整卡片回读通过：窗口淘汰、详情全文、超大预览、200并发工具汇总、600行最终答复完整分布于11张续卡、超过十分钟原卡恢复与灰色终态。证据work/concise-live-f40cd808，最大出站2743字节，耗时617747ms，测试群已解散。
-- 受控Mirror输入加真实CardKit另验收精简/完整各5种来源，共10场景30张卡，确认两条被接受输入分别预建卡、重复ID去重、最终答复归属最新消费输入，旧卡冻结；测试群已解散。证据work/concise-live-boundaries.log。此项不冒充真人WebSocket测试。
-- dev-debug于00:15使用bash scripts/hot-update-bridge.sh --skip-tests更新，未pull，同批完整回归已通过；Bridge PID1024232，UI PID1025402，端口4783恢复。日志~/.codelark-dev-debug/logs/hot-update-20261104-001503.log及logs/bridge.log。
-- 新部署真实模型6次工具调用通过，单卡15次刷新零失败，最大2741字节、终态2595字节；用户身份回读确认最后过程/工具及完整最终答复，灰色且显示已结束。证据work/concise-model-final-card.json。
-- 当前正式Bridge尚未更新。真人连续输入待用户在[验收群](https://applink.feishu.cn/client/chat/open?openChatId=oc_4b8017463b83835e55ba64bb76b84ff9)发送；最新用户身份消息列表尚无真人输入。保留该群直到此项完成，再清理并推进正式发布。
-
-此前阶段记录：
-
-- 默认展示过程说明和工具，保留最终答复；按用户查看样例后的确认，concise整卡3,000字节/26组件，完整单元淘汰、运行项保护、超大预览与并发汇总。详情保留完整过程并分页；不改模型上下文或 fork。
-- 已覆盖 SDK/Mirror 过程保留、工具晚到、旧内容不复活、窗口 handoff、超长中文、终态续卡、用户输入分卡和 goal/user_goal 分类。第一轮完整回归仅两项旧 final-only 断言失败，已更新；定向 113 项及新增卡片/状态 41 项通过，后续修改需完整复跑。
-- dev-debug 首轮真实回读发现增量批次留下旧工具，已将窗口变化改为整卡覆盖。第二轮窗口、详情全文回看、灰色终态真实回读通过，跨十分钟恢复仍在运行，尚未宣称完整验收或部署。证据保存在 work/concise-live-*；失败轮测试群已清理。
-- 当前正式 Bridge 仍使用此前构建；本功能未提交或发布。后续完成全量回归、真实超大最终答复及运行中追加输入、dev-debug 部署验证后再更新当前 Bridge。
-- 2026-11-04：3k最终实现完整回归2202项，2196通过/0失败/6跳过；typecheck通过。小预算暴露流式答复挤出最后工具的问题，终态将最终答复独立后一次重选最近过程，之后重试保持窗口。真实3k窗口/详情/超大工具/并发汇总/完整长答复续卡已回读通过，十分钟恢复待收尾。部署前发现现行Bridge来自e88d141代理修复基线，需保留该修复后再发布。
 
 ## 飞书代理故障恢复（2026-11-03）
 

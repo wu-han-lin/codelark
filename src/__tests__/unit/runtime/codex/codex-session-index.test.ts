@@ -2489,7 +2489,7 @@ describe('readCodexSessionMirrorRecordStreamByFilePath', () => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  for (const source of ['goal', 'user_goal']) it(`turns Codex goal updates into mirror status and hides ${source} context`, () => {
+  it('turns Codex goal updates into mirror goal status and hides goal context user messages', () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-codex-mirror-'));
     const filePath = path.join(tempRoot, 'rollout.jsonl');
     fs.writeFileSync(
@@ -2503,7 +2503,7 @@ describe('readCodexSessionMirrorRecordStreamByFilePath', () => {
             role: 'user',
             content: [{
               type: 'input_text',
-              text: `<codex_internal_context source="${source}">\nlong internal context\n</codex_internal_context>`,
+              text: '<codex_internal_context source="goal">\nlong internal context\n</codex_internal_context>',
             }],
           },
         }),

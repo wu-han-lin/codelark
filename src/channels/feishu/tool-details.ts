@@ -23,11 +23,11 @@ export function renderToolDetailsPage(id: string, view: ToolDetailsView): Record
   const build = (items: StreamingHistoryItem[], hasMore: boolean) => ({
     schema: '2.0',
     config: { wide_screen_mode: true, enable_forward_interaction: false },
-    header: { title: { tag: 'plain_text', content: `过程详情 · 第 ${view.page + 1} 页` }, template: 'grey' },
+    header: { title: { tag: 'plain_text', content: `工具详情 · 第 ${view.page + 1} 页` }, template: 'grey' },
     body: { elements: [
       { tag: 'markdown', content: `<font color='grey'>工具调用 · ${view.snapshot.tools.length} · ${view.snapshot.status === 'running' ? '执行中' : view.snapshot.status === 'completed' ? '已完成' : view.snapshot.status === 'error' ? '执行异常' : '已中断'} · ${new Date(view.snapshot.updatedAt).toISOString()}</font>` },
       ...(items.length ? content(items)
-        : [{ tag: 'markdown', content: '暂无过程记录' }]),
+        : [{ tag: 'markdown', content: '暂无工具调用' }]),
       ...buildCardActionElements([[
         { text: '上一页', callbackData: callback(String(Math.max(0, view.page - 1))), disabled: view.page === 0 },
         { text: '下一页', callbackData: callback(String(view.page + 1)), disabled: !hasMore },
@@ -35,19 +35,13 @@ export function renderToolDetailsPage(id: string, view: ToolDetailsView): Record
       ]]),
     ] },
   });
-  const fullTool = (tool: (typeof view.snapshot.tools)[number]) => ({
+  const history: StreamingHistoryItem[] = [{ type: 'tool_panel', tools: view.snapshot.tools.map(tool => ({
     ...tool,
     // Runtime adapters may retain a decoded full result alongside a clipped JSON summary.
     output: tool.detail && 'output' in tool.detail && typeof tool.detail.output === 'string'
       ? tool.detail.output : tool.output,
     showOutput: true,
-  });
-  const processHistory: StreamingHistoryItem[] = view.snapshot.history
-    ? view.snapshot.history.map(item => item.type === 'tool_panel' ? { ...item, tools: item.tools.map(fullTool) } : item)
-    : [{ type: 'tool_panel', tools: view.snapshot.tools.map(fullTool) }];
-  const context = (view.snapshot.context || []).filter(item => item.type !== 'markdown'
-    || !processHistory.some(previous => previous.type === 'markdown' && previous.role === item.role && previous.content === item.content));
-  const history = [...context, ...processHistory];
+  })) }];
   const cursor = view.cursors[view.page];
   if (!cursor) throw new Error('工具详情页码无效，请刷新');
   const page = buildHistoryPage(history, cursor, items => {

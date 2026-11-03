@@ -80,7 +80,7 @@ describe('concise mirror delivery', () => {
     await controller.deliverMirrorTurns(subscription, turns);
   });
 
-  it('preserves commentary and tools in order, counts IDs once, and retains the final fork boundary', async () => {
+  it('keeps one progress row, counts IDs once, hides all intermediate content, and retains the final fork boundary', async () => {
     const { adapter, controller, subscription, consume } = setup();
     consume({ type: 'task_started', turnId: 't1' }, { role: 'user', content: 'PRIVATE_PROMPT' },
       { role: 'commentary', content: 'PRIVATE_PROGRESS' },
@@ -93,11 +93,8 @@ describe('concise mirror delivery', () => {
     assert.equal(adapter.tools.length, 0);
     assert.equal(adapter.tasks.length, 0);
     assert.equal(adapter.texts.length, 0);
-    assert.equal(adapter.metadata.at(-1)?.metadata.toolCallCount, 2);
-    const progress = JSON.stringify(adapter.histories.at(-1));
-    assert.ok(progress.indexOf('PRIVATE_PROGRESS') < progress.indexOf('PRIVATE_COMMAND'));
-    assert.match(progress, /PRIVATE_OUTPUT/);
-    assert.doesNotMatch(progress, /PRIVATE_THOUGHT/);
+    assert.match(JSON.stringify(adapter.histories.at(-1)), /工具调用 · 2 \(concise模式\)/);
+    assert.doesNotMatch(JSON.stringify([adapter.histories, adapter.statuses]), /PRIVATE_/);
     assert.match(adapter.statuses.at(-1)!, /Context 84k.*↑84k/);
     assert.match(JSON.stringify(adapter.metadata.at(-1)), /codex.*effort:high.*model:gpt-6-astra/);
     const turns = consume({ role: 'assistant', content: 'FINAL_ONLY' }, { type: 'task_complete', content: 'FINAL_ONLY' });
@@ -106,7 +103,7 @@ describe('concise mirror delivery', () => {
     assert.equal(turns[0]!.forkSource!.signature, turns[0]!.signature);
     assert.deepEqual(await controller.deliverMirrorTurns(subscription, turns), { deliveredCount: 1 });
     assert.equal(adapter.streamEnds.at(-1)!.text, 'FINAL_ONLY');
-    assert.deepEqual(adapter.histories.at(-1)?.at(-1), { type: 'markdown', role: 'assistant', variant: 'final_response', content: 'FINAL_ONLY', forkSource: turns[0]!.forkSource });
+    assert.deepEqual(adapter.histories.at(-1), [{ type: 'markdown', role: 'assistant', content: 'FINAL_ONLY', forkSource: turns[0]!.forkSource }]);
     const finalCard = buildFinalCardJson('FINAL_ONLY', [], [], { status: 'done', elapsed: '2s', context: 'Context 3k' },
       'completed', [], 'c', adapter.metadata.at(-1)!.metadata, adapter.histories.at(-1));
     assert.match(finalCard, /FINAL_ONLY/);
@@ -114,10 +111,7 @@ describe('concise mirror delivery', () => {
     assert.match(finalCard, /Context 3k/);
     assert.match(finalCard, /model:gpt-6-astra/);
     assert.match(finalCard, /PRIVATE_PROMPT/);
-    assert.match(finalCard, /PRIVATE_PROGRESS/);
-    assert.match(finalCard, /PRIVATE_COMMAND/);
-    assert.match(finalCard, /PRIVATE_OUTPUT/);
-    assert.doesNotMatch(finalCard, /PRIVATE_THOUGHT|拼命工作|历史记录/);
+    assert.doesNotMatch(finalCard, /PRIVATE_PROGRESS|PRIVATE_THOUGHT|PRIVATE_COMMAND|PRIVATE_OUTPUT|拼命工作|历史记录|collapsible_panel/);
   });
 
   it('keeps non-Feishu mirror delivery in full mode', () => {
@@ -143,7 +137,7 @@ describe('concise mirror delivery', () => {
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
   });
 
-  it('retains the latest prompt and receipt alongside complete process history', () => {
+  it('retains the latest prompt and its receipt independently of hidden history', () => {
     const { adapter, consume } = setup();
     consume({ type: 'task_started', turnId: 'steered-turn' }, { role: 'user', content: 'FIRST_HIDDEN' });
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 1);
@@ -152,7 +146,7 @@ describe('concise mirror delivery', () => {
     assert.deepEqual(adapter.metadata.at(-1)?.metadata.userPrompt, { text: 'SECOND_HIDDEN' });
     consume({ type: 'tool_started', toolId: 't', toolName: 'read' });
     assert.equal(adapter.metadata.at(-1)?.metadata.userMessageCount, 2);
-    assert.match(JSON.stringify(adapter.histories.at(-1)), /FIRST_HIDDEN.*hidden progress.*SECOND_HIDDEN/);
+    assert.doesNotMatch(JSON.stringify(adapter.histories), /FIRST_HIDDEN|SECOND_HIDDEN/);
   });
 
   it('keeps goal updates and the latest input at finalization without leaking an older prompt', async () => {
@@ -192,8 +186,7 @@ describe('concise mirror delivery', () => {
     setEnabled(false);
     consume({ role: 'commentary', content: 'HIDDEN' });
     await controller.deliverMirrorTurns(subscription, consume({ type: 'task_complete', content: 'done' }));
-    assert.match(JSON.stringify(adapter.histories), /HIDDEN/);
-    assert.equal(adapter.metadata.at(-1)?.metadata.concise, true);
+    assert.doesNotMatch(JSON.stringify(adapter.histories), /HIDDEN/);
     consume({ type: 'task_started', turnId: 'two' }, { role: 'commentary', content: 'VISIBLE' },
       { type: 'tool_started', toolId: 'c', toolName: 'read' });
     assert.match(JSON.stringify(adapter.histories), /VISIBLE/);

@@ -942,19 +942,18 @@ describe('buildStreamingHistoryElements', () => {
 });
 
 describe('buildFinalCardJson', () => {
-  it('marks long concise context previews and leaves room for process content', () => {
+  it('retains long concise prompts and goals in expandable context without exposing intermediate history', () => {
     const prompt = '用户输入完整内容\n'.repeat(130);
     const goal = '需要完整保留的目标\n'.repeat(50);
     const metadata = { concise: true, userPrompt: { text: prompt }, goalStatus: { status: 'active', objective: goal } };
     const card = JSON.parse(buildFinalCardJson('FINAL', [], [], null, 'completed', [], 'c', metadata));
     for (const id of ['concise_user_prompt', 'concise_goal']) {
       const panel = card.body.elements.find((e: any) => e.element_id === id);
-      assert.ok(panel);
-      assert.match(JSON.stringify(panel), /预览已截断/);
+      assert.equal(panel.tag, 'collapsible_panel');
+      assert.equal(panel.expanded, false);
     }
-    assert.ok(Buffer.byteLength(JSON.stringify(card)) < 3000);
-    assert.ok(JSON.stringify(card).includes('FINAL'));
-    assert.doesNotMatch(JSON.stringify(card), new RegExp(prompt.trim().replace(/\n/g, '\\n')));
+    assert.ok(JSON.stringify(card).includes(JSON.stringify(prompt.trim()).slice(1, -1)));
+    assert.ok(JSON.stringify(card).includes(JSON.stringify(goal.trim()).slice(1, -1)));
     assertFeishuElementIdsAreValid(card);
     const cleared = JSON.parse(buildFinalCardJson('FINAL', [], [], null, 'completed', [], 'c', {
       ...metadata, goalStatus: { status: 'cleared', objective: '' },

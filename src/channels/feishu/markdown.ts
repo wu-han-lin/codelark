@@ -11,7 +11,6 @@ import type {
 import type { StructuredStreamingUiMetadata } from '../contracts.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
 import { conciseProgressText } from '../../shared/progress/concise.js';
-import { CONCISE_CONTEXT_BYTES } from './concise-window.js';
 import { formatStreamTagLabel } from '../../shared/streaming-metadata.js';
 import {
   buildToolProgressBlocks,
@@ -129,28 +128,15 @@ export function buildMetadataTagElements(
 
 export function buildConciseContextElements(metadata: StructuredStreamingUiMetadata): Array<Record<string, unknown>> {
   if (!metadata.concise) return [];
-  // Reserve room for progress; complete context stays in the details snapshot.
-  const contextPreview = (text: string): string => {
-    if (Buffer.byteLength(JSON.stringify(text), 'utf8') <= CONCISE_CONTEXT_BYTES) return text;
-    const chars = Array.from(text);
-    let low = 0;
-    let high = chars.length;
-    while (low < high) {
-      const middle = Math.ceil((low + high) / 2);
-      if (Buffer.byteLength(JSON.stringify(chars.slice(0, middle).join('')), 'utf8') <= CONCISE_CONTEXT_BYTES - 100) low = middle;
-      else high = middle - 1;
-    }
-    return chars.slice(0, low).join('') + '\n[预览已截断，完整内容见详情]';
-  };
   const elements: Array<Record<string, unknown>> = [];
   if (metadata.userPrompt?.text.trim()) {
-    const prompt = buildHistoryItemElement({ type: 'markdown', role: 'user', content: contextPreview(metadata.userPrompt.text) }, 'concise_user_prompt');
+    const prompt = buildHistoryItemElement({ type: 'markdown', role: 'user', content: metadata.userPrompt.text }, 'concise_user_prompt');
     if (prompt) elements.push(prompt);
   }
   if (metadata.goalStatus && metadata.goalStatus.status !== 'cleared') {
     const status = metadata.goalStatus.status.replace(/[_-]+/g, ' ').trim().replace(/\b\w/g, char => char.toUpperCase());
     elements.push({
-      ...buildMirrorGoalElement({ label: status ? `Goal ${status}` : 'Goal', objective: contextPreview(metadata.goalStatus.objective.trim()) }),
+      ...buildMirrorGoalElement({ label: status ? `Goal ${status}` : 'Goal', objective: metadata.goalStatus.objective.trim() }),
       element_id: 'concise_goal',
     });
   }
@@ -1771,8 +1757,6 @@ export function buildFinalCardJson(
   let renderedHistoryItems = historyItems
     ? withoutDuplicateTerminalContext(historyItems, finalContextLine)
     : undefined;
-  if (metadata.concise) renderedHistoryItems = renderedHistoryItems?.filter(item => item.type !== 'markdown'
-    || (item.role !== 'user' && item.role !== 'thinking'));
 
   // History-driven cards normally render their structured items instead of
   // `text`. Terminal diagnostics, however, are supplied via `text` and used
