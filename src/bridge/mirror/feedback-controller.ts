@@ -20,6 +20,7 @@ import type {
 } from './turns.js';
 import type { BridgeMirrorSubscription } from './subscription-state.js';
 import { conciseContextMetadata, conciseHistory, conciseProcessHistory, conciseTerminalText } from '../turn/concise.js';
+import { syncGroupActivityName } from '../turn/group-activity-name.js';
 import { appendContextUsageCompactText } from '../../shared/progress/context-usage.js';
 import {
   stripOutboundArtifactBlocksForStreaming,
@@ -510,6 +511,14 @@ export function createMirrorFeedbackController(
     const terminalStatus = await deps.resolveFinalizedTurnStatus?.(subscription, turn, context) ?? turn.status;
     turn.status = terminalStatus;
     const adapter = deps.getAdapter(subscription.channelType);
+    if (adapter && (terminalStatus === 'interrupted' || terminalStatus === 'error')) {
+      await syncGroupActivityName(adapter, {
+        id: subscription.bindingId,
+        bridgeSessionId: subscription.sessionId,
+        channelType: subscription.channelType,
+        chatId: subscription.chatId,
+      }, 'clear');
+    }
     if (!adapter || !adapter.isRunning()) {
       streamingArtifacts.delete(turn.streamKey);
       return;
@@ -762,6 +771,15 @@ export function createMirrorFeedbackController(
     hooks: {
       onTurnStarted: (subscription, turnState) => {
         usesConcise(subscription, turnState);
+        const runningAdapter = deps.getAdapter(subscription.channelType);
+        if (runningAdapter) {
+          void syncGroupActivityName(runningAdapter, {
+            id: subscription.bindingId,
+            bridgeSessionId: subscription.sessionId,
+            channelType: subscription.channelType,
+            chatId: subscription.chatId,
+          }, 'running');
+        }
         deps.onMirrorTurnStarted?.(subscription, turnState);
         // task_started precedes its input in native histories. Start on the first
         // input/progress event so a normal turn does not create an extra zero-input card.

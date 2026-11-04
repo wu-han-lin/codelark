@@ -3497,13 +3497,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
     };
   }
 
-  async renameGroupChat(chatId: string, name: string): Promise<GroupChatInfo> {
+  async renameGroupChat(chatId: string, name: string, options?: { exact?: boolean }): Promise<GroupChatInfo> {
     const configError = this.validateConfig();
     if (configError) throw new Error(configError);
 
     const requestedName = name.trim();
     if (!requestedName) throw new Error('Group name is required.');
-    const groupName = this.formatBotPrefixedGroupName(requestedName);
+    const groupName = options?.exact ? requestedName : this.formatBotPrefixedGroupName(requestedName);
 
     const restClient = this.restClient || new lark.Client({
       appId: this.appId,

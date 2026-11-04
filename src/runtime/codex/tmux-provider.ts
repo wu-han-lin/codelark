@@ -796,6 +796,9 @@ export function buildCodexTuiEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Re
   // Codex's background plugin sync must not compete with the TUI for /dev/tty.
   // Existing credential helpers can still authenticate without a terminal.
   env.GIT_TERMINAL_PROMPT = '0';
+  // Codex refuses to start the interactive TUI when TERM is dumb. A bridge
+  // launched from a non-interactive shell must still be able to open the TUI.
+  if (!env.TERM || env.TERM === 'dumb') env.TERM = 'xterm-256color';
   return env;
 }
 

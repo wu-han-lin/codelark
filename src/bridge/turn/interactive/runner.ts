@@ -65,6 +65,7 @@ import {
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
 import { sessionUsesConcise } from '../../session/concise.js';
+import { syncGroupActivityName } from '../group-activity-name.js';
 import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../../shared/accepted-input.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
@@ -295,6 +296,7 @@ export async function runInteractiveMessage(
   });
   const runtimeSettings = deps.resolveInteractiveTurnRuntimeSettings(adapter.provider);
   const concise = adapter.provider === 'feishu' && !msg.address.cloudDocument && sessionUsesConcise(binding.bridgeSessionId);
+  await syncGroupActivityName(adapter, binding, 'running');
   const activeRuntime = getSessionActiveRuntime(initialSession) || 'codex';
   const isClaudeMirrorTurn = activeRuntime === 'claude' && resolveEffectiveClaudeProvider(initialSession, binding) !== 'sdk';
   const isProtocolTurn = activeRuntime === 'codex' && Boolean(initialSession?.runtime?.codex?.appServerEndpoint);
@@ -601,7 +603,9 @@ export async function runInteractiveMessage(
           Boolean(deliveryOptions?.skipTextWhenCardFinalized) && cardFinalized
         ),
       });
-      if (result.ok && ownsCompletion) {
+      if (status !== 'completed') {
+        await syncGroupActivityName(adapter, binding, 'clear');
+      } else if (result.ok && ownsCompletion) {
         await deps.onTurnCompleted?.(binding, streamKey, completionMessageId || ('messageId' in result ? result.messageId : undefined));
       }
       return result;

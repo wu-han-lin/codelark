@@ -606,7 +606,7 @@ describe('feishu-adapter structured streaming regions', () => {
         chat: {
           update: async (payload: Record<string, any>) => {
             updatePayloads.push(payload);
-            return { code: 0, msg: 'success', data: { chat_id: 'oc_chat', name: '[BotName]新群名' } };
+            return { code: 0, msg: 'success', data: { chat_id: 'oc_chat', name: payload.data.name } };
           },
         },
       },
@@ -619,6 +619,11 @@ describe('feishu-adapter structured streaming regions', () => {
     assert.deepEqual(updatePayloads[0].path, { chat_id: 'oc_chat' });
     assert.deepEqual(updatePayloads[0].params, { user_id_type: 'open_id' });
     assert.deepEqual(updatePayloads[0].data, { name: '[BotName]新群名' });
+
+    updatePayloads.length = 0;
+    const exact = await adapter.renameGroupChat('oc_chat', '[BotName][running]新群名', { exact: true });
+    assert.equal(exact.name, '[BotName][running]新群名');
+    assert.deepEqual(updatePayloads[0].data, { name: '[BotName][running]新群名' });
   });
 
   it('turns first mentioned cloud document comments into an internal doc chat creation event', async () => {

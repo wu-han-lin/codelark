@@ -30,7 +30,7 @@ export function hasTuiEnterContinueFooter(text: string): boolean {
   return normalizeTerminalScreenText(text)
     .split('\n')
     .some((line) => /(?:^|\b)(?:Press\s+)?Enter\s+to\s+continue\b/i.test(line)
-      || /^\s*enter\s+continue\s*·\s*esc\s+back\s*$/i.test(line));
+      || /^\s*enter\s+continue\s*·\s*esc\s+(?:back|skip)\s*$/i.test(line));
 }
 
 export function hasTuiEnterActionFooter(text: string, options: { requireEscapeForConfirm?: boolean } = {}): boolean {

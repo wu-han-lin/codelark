@@ -583,7 +583,7 @@ describe('feishu adapter card e2e', () => {
     });
   });
 
-  it('defaults to one concise card retaining commentary, tools and the final answer', async () => {
+  it('keeps commentary, tools and the final answer on one card when concise is on', async () => {
     resetBridgeTestState({ cleanCodexHome: true });
     _testOnly.resetStateForTests();
     createConfigService({ migrate: false, env: {} }).set(
@@ -606,6 +606,7 @@ describe('feishu adapter card e2e', () => {
     const address = { channelType: 'feishu', chatId: 'chat-concise-card' } as const;
     try {
       await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear concise-card ${workDir}`, 'concise-clear'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/concise on', 'concise-on'));
       calls.length = 0;
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'PRIVATE_PROMPT', 'concise-prompt'));
       assert.equal(model.lastError, null);

@@ -7,6 +7,7 @@ import {
   LEGACY_CONFIG_JSON_PATH as CONFIG_JSON_PATH,
 } from '../../../configuration/migrations/legacy/paths.js';
 import { initBridgeContext } from '../../../bridge/host/context.js';
+import { resetGroupActivityNamesForTests } from '../../../bridge/turn/group-activity-name.js';
 import { BaseChannelAdapter } from '../../../channels/contracts.js';
 import type { CreateGroupChatOptions, CreatedGroupChat } from '../../../channels/contracts.js';
 import type { ChannelAddress, InboundMessage, OutboundMessage, PermissionGateway, SendResult } from '../../../domain/index.js';
@@ -72,6 +73,7 @@ function cleanKimiRuntimeHome(): void {
 }
 
 export function resetBridgeTestState(options: ResetBridgeTestStateOptions = {}): void {
+  resetGroupActivityNamesForTests();
   fs.rmSync(BRIDGE_TEST_DATA_DIR, { recursive: true, force: true });
   fs.rmSync(path.join(CODELARK_HOME, 'config.toml'), { force: true });
   fs.rmSync(path.join(CODELARK_HOME, 'config'), { recursive: true, force: true });
@@ -158,6 +160,8 @@ export class RecordingAdapter extends BaseChannelAdapter {
   readonly sent: OutboundMessage[] = [];
   readonly createdGroups: CreatedGroupChat[] = [];
   readonly renamedGroups: Array<{ chatId: string; name: string }> = [];
+  readonly renameOptions: Array<{ exact?: boolean } | undefined> = [];
+  readonly groupNames = new Map<string, string>();
 
   constructor(options: { channelType?: string; provider?: string } = {}) {
     super();
@@ -187,9 +191,15 @@ export class RecordingAdapter extends BaseChannelAdapter {
     return group;
   }
 
-  async renameGroupChat(chatId: string, name: string): Promise<CreatedGroupChat> {
-    const renamed = { chatId, name };
-    this.renamedGroups.push(renamed);
+  async getGroupChatInfo(chatId: string): Promise<CreatedGroupChat | null> {
+    const name = this.groupNames.get(chatId);
+    return name ? { chatId, chatKind: 'group', name } : null;
+  }
+
+  async renameGroupChat(chatId: string, name: string, options?: { exact?: boolean }): Promise<CreatedGroupChat> {
+    this.renamedGroups.push({ chatId, name });
+    this.renameOptions.push(options);
+    this.groupNames.set(chatId, name);
     return { chatId, chatKind: 'group', name };
   }
 }

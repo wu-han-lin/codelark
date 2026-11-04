@@ -42,7 +42,7 @@ flowchart LR
 
 ### Concise 过程窗口
 
-默认 concise 由 bridge 传递完整的过程说明和工具历史；真实 reasoning 项不进入展示。`concise-window.ts` 仅选择展示副本，原始历史、详情快照和 fork 检查点不因淘汰改变。
+concise 默认关闭。开启后由 bridge 传递完整的过程说明和工具历史；真实 reasoning 项不进入展示。`concise-window.ts` 仅选择展示副本，原始历史、详情快照和 fork 检查点不因淘汰改变。
 
 - 用完整卡片 JSON 的 UTF-8 字节数和组件数判定预算。concise采用[飞书CardKit上限](https://open.feishu.cn/document/cardkit-v1/card/update)：30 KB / 200个元素或组件，按30,000字节保守计量。过程和最终正文选择时额外预留2,048字节、8个组件供终态及控制信息增长；prompt/goal、标签、按钮、状态栏按实际渲染计入预算。prompt和goal各最多4,096字节预览，全文保留在详情。完整模式和详情仍用原安全阈值，没有额外行数、调用数或高度限制。
 - concise的运行中容量判断、续卡冻结、终态校验统一使用上述预算，不能仍按完整模式的18KB阈值误判长回复。最终正文不截断，超单卡容量时完整续卡。

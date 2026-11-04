@@ -1,5 +1,17 @@
 # 开发进度
 
+## 群名运行状态与 concise 默认关闭（2026-11-05，dev-debug 首轮验收未完成）
+
+- Bridge 在飞书群回合开始时把群名写成 `[codelark][running]任务`，完成提醒成功 @ 任务 owner 后改成 `[codelark][done]任务`，停止或失败只去掉状态标记。bot 前缀保持在前；没有前缀的群先补当前 bot 名称。Agent 不维护。单聊和云文档不改名。
+- 未设置的 concise 默认关闭；显式 on/off 仍按会话保存，并被 `/new`、`/clear`、`/fork` 继承。
+- 全量 2218 项：2205 通过、7 失败、6 跳过。这 7 个失败都是 local-e2e 在 `TERM=dumb` 下 Codex TUI 拒绝启动，与群名逻辑无关。同一代码用 `TERM=xterm-256color` 重跑 local-e2e：15 通过、0 失败、6 跳过。typecheck 通过。
+- dev-debug 已用 `bash scripts/hot-update-bridge.sh --skip-tests` 更新，未 pull。Bridge PID 3595077，应用 `cli_aa361b62033adbe8`，WebSocket connected；工作台 PID 3622182，4783 HTTP 200。正式 Bridge PID 2951757、Air PID 3423804、dev-v2 PID 3423819 未动。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-010303.log`。
+- 验收群 `oc_2318abe0daffe49ace69b6c5f3686a2a` 已由用户身份创建，bot 已在群内。当前用户令牌没有 `im:message.send_as_user`，不能代发触发消息。
+- 06:55 用户在该群发送「好」。用户身份回读群名仍是 `clk-activity-1105`，bot 回复「Codex tmux 启动失败」。原因是热更新工人继承了 `TERM=dumb`，Codex 拒绝启动 TUI，回合没有开始，所以没有走到群名改写。这条不是验收通过。正式 Bridge 仍不更新。
+- `buildCodexTuiEnv` 在 `TERM` 为空或 `dumb` 时改为 `xterm-256color`。dev-debug 已于 07:41 重新热更新，未 pull，`--skip-tests`。当时 Bridge PID 4147359，工作台 PID 4153634。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-074059.log`。
+- 用户确认状态标记放在 bot 前缀后面，例如 `[codelark][running]`、`[codelark][done]`。定向测试通过，typecheck 通过。dev-debug 于 07:51 按新顺序热更新，Bridge PID 60146，工作台 PID 65211。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-075150.log`。
+- 07:43 旧顺序那轮成功：用户身份读到 `@吴翰林 已完成`，群名被改成 `[done]clk-activity-1105`。07:57 再发「hi」时 Codex 0.165 停在 `enter continue · esc skip` 更新菜单，旧识别规则不认这个页脚，启动超时后清掉 tmux，群名没有再改。已把该页脚视为更新选择。定向 6 项通过，typecheck 通过。dev-debug 于 08:02 热更新，未 pull，`--skip-tests`。Bridge PID 146020，应用 `cli_aa361b62033adbe8`，WebSocket connected，TERM=`xterm-256color`；工作台 PID 167599，4783 HTTP 200。正式 Bridge PID 2951757、Air PID 3423804、dev-v2 PID 3423819 未重启。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-080202.log`。正式 Bridge 仍不更新。
+
 ## Cursor 子目录启动兼容（2026-11-04，已发布）
 
 - codelark-dev-cursor实际已登录并执行模型任务，但chat元数据按cwd存放，transcript按Git根存放，旧查找逻辑误报JSONL超时。补齐最近Git根候选路径，兼容worktree的.git文件和旧cwd路径，保持实际工作目录及会话身份不变。

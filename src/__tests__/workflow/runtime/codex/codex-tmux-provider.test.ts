@@ -197,6 +197,13 @@ describe('codex-tmux-provider', () => {
     assert.equal(env.LARKSUITE_CLI_CONFIG_DIR, undefined);
     assert.equal(env.CODEX_API_KEY, undefined);
     assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+    assert.equal(env.TERM, 'xterm-256color');
+  });
+
+  it('keeps an explicit TUI-capable TERM and replaces dumb', () => {
+    assert.equal(buildCodexTuiEnv({ TERM: 'dumb', HOME: '/Users/tester' }).TERM, 'xterm-256color');
+    assert.equal(buildCodexTuiEnv({ TERM: '', HOME: '/Users/tester' }).TERM, 'xterm-256color');
+    assert.equal(buildCodexTuiEnv({ TERM: 'tmux-256color', HOME: '/Users/tester' }).TERM, 'tmux-256color');
   });
 
   it('removes the deprecated CodeLark lark-cli shim from inherited PATH', () => {
@@ -325,6 +332,30 @@ describe('codex-tmux-provider', () => {
     ]);
     assert.doesNotMatch(prompt.summary, /Update available/);
     assert.match(prompt.summary, /Skip until next version/);
+  });
+
+  it('parses the Codex 0.165 update prompt with enter continue and esc skip', () => {
+    const screen = [
+      'Update available · 0.162.1 → 0.165.0',
+      'Release notes: https://github.com/openai/codex/releases/latest',
+      '› 1. Update now (runs `npm install -g @openai/codex`)',
+      '  2. Skip',
+      '  3. Skip until next version',
+      '',
+      'enter continue · esc skip',
+    ].join('\n');
+
+    const prompt = parseCodexTuiSelectionPrompt(screen);
+    assert.ok(prompt);
+    assert.equal(prompt.kind, 'update');
+    assert.equal(prompt.selectedIndex, 0);
+    assert.deepEqual(prompt.options.map((option) => option.choice), [
+      'update_now',
+      'skip',
+      'skip_until_next_version',
+    ]);
+    assert.equal(hasCodexTuiInputPrompt(screen), false);
+    assert.equal(parseCodexTuiSelectionPrompt(screen.replace('enter continue · esc skip', 'notes mention enter continue · esc skip')), null);
   });
 
   it('parses Codex update prompts that use the continue footer', () => {

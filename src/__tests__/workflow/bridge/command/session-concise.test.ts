@@ -20,16 +20,16 @@ async function command(adapter: RecordingAdapter, chatId: string, text: string) 
   return adapter.sent.at(-1)!.text;
 }
 
-it('defaults on, accepts on/off/status, persists per session, and rejects malformed arguments', async () => {
+it('defaults off, accepts on/off/status, persists per session, and rejects malformed arguments', async () => {
   initBridgeTestContext();
   const a = router.createBinding(address('a'), CODELARK_HOME);
   const b = router.createBinding(address('b'), CODELARK_HOME);
   const adapter = new RecordingAdapter();
   assert.equal(isKnownBridgeCommand('/concise'), true);
-  assert.equal(sessionUsesConcise(a.bridgeSessionId), true);
+  assert.equal(sessionUsesConcise(a.bridgeSessionId), false);
   assert.match(await command(adapter, 'a', '/concise off'), /off/);
   assert.equal(sessionUsesConcise(a.bridgeSessionId), false);
-  assert.equal(sessionUsesConcise(b.bridgeSessionId), true);
+  assert.equal(sessionUsesConcise(b.bridgeSessionId), false);
   assert.match(await command(adapter, 'a', '/concise status'), /off/);
   assert.match(await command(adapter, 'a', '/concise invalid'), /未更新/);
   assert.equal(sessionUsesConcise(a.bridgeSessionId), false);
@@ -49,4 +49,15 @@ for (const action of ['new', 'clear']) it(`${action} inherits explicit concise o
   const chatId = action === 'clear' ? 'source' : adapter.createdGroups[0]!.chatId;
   const store = initBridgeTestContext();
   assert.equal(sessionUsesConcise(store.getChannelChat('feishu', chatId)!.bridgeSessionId), false);
+});
+
+for (const action of ['new', 'clear']) it(`${action} inherits explicit concise on`, async () => {
+  initBridgeTestContext();
+  router.createBinding(address('source'), CODELARK_HOME);
+  const adapter = new RecordingAdapter();
+  await command(adapter, 'source', '/concise on');
+  await command(adapter, 'source', `/${action} concise-child`);
+  const chatId = action === 'clear' ? 'source' : adapter.createdGroups[0]!.chatId;
+  const store = initBridgeTestContext();
+  assert.equal(sessionUsesConcise(store.getChannelChat('feishu', chatId)!.bridgeSessionId), true);
 });

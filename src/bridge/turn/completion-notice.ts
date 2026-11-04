@@ -3,6 +3,7 @@ import type { BaseChannelAdapter } from '../../channels/contracts.js';
 import { deliver } from '../../channels/delivery/deliver.js';
 import type { ChannelChat } from '../../domain/index.js';
 import { getBridgeContext } from '../context.js';
+import { syncGroupActivityName } from './group-activity-name.js';
 
 /** Read the latest sender at completion, including input received while the agent was running. */
 export async function notifyTurnCompleted(
@@ -30,5 +31,7 @@ export async function notifyTurnCompleted(
   }, { sessionId: binding.bridgeSessionId, dedupKey: key });
   if (!result.ok) {
     console.error('[bridge] Completion mention failed:', { bindingId: binding.id, streamKey, error: result.error });
+    return;
   }
+  await syncGroupActivityName(adapter, binding, 'done');
 }
