@@ -219,11 +219,21 @@ export function getCursorChatsRoot(cwd?: string): string {
 
 export function getCursorTranscriptCandidates(sessionId: string, cwd: string): string[] {
   const encoded = encodeCursorConversationId(sessionId);
-  const root = path.join(cursorDataRoot(), 'projects', cursorWorkspaceSlug(cwd), 'agent-transcripts');
-  return [
-    path.join(root, encoded, `${encoded}.jsonl`),
-    path.join(root, `${encoded}.jsonl`),
-  ];
+  const workspace = canonicalExistingPath(cwd);
+  const roots = [workspace];
+  // CLI chats are keyed by cwd, but transcripts use the enclosing Git workspace.
+  // A worktree's .git is a file; stop at the nearest marker in either form.
+  for (let dir = workspace; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) {
+      if (dir !== workspace) roots.push(dir);
+      break;
+    }
+    if (path.dirname(dir) === dir) break;
+  }
+  return roots.flatMap((directory) => {
+    const root = path.join(cursorDataRoot(), 'projects', cursorWorkspaceSlug(directory), 'agent-transcripts');
+    return [path.join(root, encoded, `${encoded}.jsonl`), path.join(root, `${encoded}.jsonl`)];
+  });
 }
 
 function readCursorSessionMeta(sessionDir: string): CursorSessionMeta | null {

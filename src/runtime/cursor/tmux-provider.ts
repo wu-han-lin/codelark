@@ -80,15 +80,24 @@ function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
 }
 
 function cursorCommandEnvironmentPrefix(env: NodeJS.ProcessEnv): string {
+  const proxyKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
+  const proxies = proxyKeys.some((key) => env[key] !== undefined || env[key.toLowerCase()] !== undefined)
+    ? proxyKeys.flatMap((key) => [
+      [key, env[key] ?? env[key.toLowerCase()] ?? ''],
+      [key.toLowerCase(), env[key.toLowerCase()] ?? env[key] ?? ''],
+    ])
+    : [];
+  // A long-lived tmux server may retain an obsolete proxy. Pass both spellings,
+  // including empty values, so native Cursor uses this Bridge's network settings.
   const values = [
     ['CURSOR_CONFIG_DIR', env.CURSOR_CONFIG_DIR],
     ['CURSOR_DATA_DIR', env.CURSOR_DATA_DIR],
     ['CURSOR_API_KEY', env.CURSOR_API_KEY],
     ['CURSOR_AUTH_TOKEN', env.CURSOR_AUTH_TOKEN],
-  ]
-    .filter((entry): entry is [string, string] => Boolean(entry[1]))
+  ].filter((entry): entry is [string, string] => Boolean(entry[1]));
+  const assignments = [...values, ...proxies]
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
-  return values.length > 0 ? `${values.join(' ')} ` : '';
+  return assignments.length > 0 ? `${assignments.join(' ')} ` : '';
 }
 
 export function buildCursorTmuxLaunchCommand(
@@ -219,12 +228,19 @@ async function waitForCursorInputReady(
   const startedAt = Date.now();
   let lastProgressAt = startedAt;
   let lastScreen = '';
+  let readySince: number | undefined;
   while (Date.now() - startedAt <= timeoutMs) {
     const capture = await tmuxCore.capturePane(targetPane, 160);
     lastScreen = capture.screen;
     assertCursorPaneAlive(lastScreen);
-    if (isCursorInputReadyScreen(lastScreen)) return;
     const now = Date.now();
+    if (isCursorInputReadyScreen(lastScreen)) {
+      // Resumed history can paint the editor before the TUI finishes mounting it.
+      readySince ??= now;
+      if (now - readySince >= Math.min(1_000, timeoutMs / 2)) return;
+    } else {
+      readySince = undefined;
+    }
     if (onProgress && now - lastProgressAt >= INPUT_READY_PROGRESS_INTERVAL_MS) {
       lastProgressAt = now;
       onProgress(now - startedAt);
@@ -265,9 +281,10 @@ async function waitForCursorInputSubmitted(
   while (Date.now() - startedAt <= timeoutMs) {
     const capture = await tmuxCore.capturePane(targetPane, 160);
     assertCursorPaneAlive(capture.screen);
-    if (!isCursorInputDraftScreen(capture.screen)) return;
+    const hasDraft = isCursorInputDraftScreen(capture.screen);
+    if (isCursorInputReadyScreen(capture.screen) && !hasDraft) return;
     const now = Date.now();
-    if (now - lastRetryAt >= INPUT_SUBMISSION_RETRY_INTERVAL_MS) {
+    if (hasDraft && now - lastRetryAt >= INPUT_SUBMISSION_RETRY_INTERVAL_MS) {
       await tmuxCore.sendActions(targetPane, [{ type: 'key', key: 'Enter' }]);
       lastRetryAt = now;
     }

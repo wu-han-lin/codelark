@@ -38,6 +38,12 @@ Cursor tmux 是生产支持的 runtime，不是 UI 占位。真实官方 `agent`
 
 ## 用户配置入口
 
+Cursor CLI 从 Git 子目录启动时，chat 元数据仍按实际 cwd 索引，transcript 可能保存在最近的 Git 仓库根目录对应的 `agent-transcripts` 下。CodeLark 同时查找这两种位置，兼容普通仓库和 `.git` 为文件的 worktree，保持会话执行目录不变。
+
+Bridge 配置了代理环境变量时，Cursor CLI 启动命令会显式传入 HTTP(S)/ALL/NO_PROXY 的大小写变量，避免复用长驻 tmux server 的旧代理设置；不修改 tmux 全局环境或其他会话。
+
+若 Cursor 原生终端也出现 `WritableIterable is closed`，可在隔离配置中验证 `cli-config.json` 的 `network.useHttp1ForAgent: true`。本机代理环境已用该设置通过新建、续聊和重启恢复；通过 `CURSOR_CONFIG_DIR` 为 Bridge 指定专用配置并共享原聊天目录，可避免改动全局 Cursor 网络设置。此项是本机部署配置，不是 CodeLark 对所有用户强制降级 HTTP/1，也不会把原生错误当作成功。
+
 - `/runtime codex|claude|kimi|cursor|zcode`：切换当前会话使用的运行时。
 - `/provider` 或 `/p`：查看或切换当前运行时的提供方。
 - `/model`：查看或切换当前会话模型。

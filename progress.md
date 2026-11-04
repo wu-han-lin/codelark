@@ -1,5 +1,15 @@
 # 开发进度
 
+## Cursor 子目录启动兼容（2026-11-04，已发布）
+
+- codelark-dev-cursor实际已登录并执行模型任务，但chat元数据按cwd存放，transcript按Git根存放，旧查找逻辑误报JSONL超时。补齐最近Git根候选路径，兼容worktree的.git文件和旧cwd路径，保持实际工作目录及会话身份不变。
+- 显式传递Bridge代理环境，避免继承旧tmux代理；等待输入框稳定后发送，提交确认须看到输入框，避免重绘时误报已接收。
+- Cursor定向31/31、全量2207通过/0失败/6跳过，typecheck/build通过。代理环境下原生CLI的WritableIterable is closed通过专用配置network.useHttp1ForAgent=true解决；不强制修改所有用户/全局配置，原hooks、策略及聊天目录共享。
+- dev-debug标准热更新PID2917065/UI200；全新群真实Grok新建、续聊、停止本测试独占tmux后恢复同chat三轮完成，用户身份回读答复逐字正确、灰色终态、flushFailures=0。证据work/cursor-first.json、cursor-second.json、cursor-resume.json。旧异常chat仍有原生JSONL额外文本，明确记录失败未作为验收证据；该原生历史问题不宣称已修复。
+- 正式Bridge于23:42更新为PID2951757，35个原有runtime/群绑定、当前Codex PID3417918和其他Bridge保持，WS/UI200正常；使用bash scripts/hot-update-bridge.sh --skip-tests（同批全量已通过，无pull），日志~/.codelark/logs/hot-update-20261104-234239.log及~/.codelark/logs/bridge.log。
+- 原codelark-dev-cursor群通过公开/t接回native69f2c8ad（新Bridge ID b6b8e2c0），恢复群名，实际Cursor PID2953151使用专用HTTP/1配置。用户身份回读最终卡om_x100b6181786064a4dd6275fe3bf9113，正文精确为“Cursor连接已恢复”，零flush错误；用户后续真人消息已进入同chat，正在进行其新任务，未打断。证据work/cursor-original-verified.json。
+- 两个本任务测试群均以创建它们的bot身份解散，并由user身份回读dissolved，专属测试tmux已停止；全局Cursor网络设置保持原值，临时隔离登录配置已删除。启动入口~/.codelark/run.sh及~/.codelark-dev-debug/run.sh保留专用配置与当前部署路径。代码仅本地提交，未push/merge。
+
 ## Concise 原生容量窗口（2026-11-04，已发布）
 
 - 用户在回滚3KB版本后，要求恢复过程窗口并扩大到飞书消息卡原生容量，给goal等信息留足空间。官方CardKit update/create Markdown原文确认30KB、JSON2.0最多200元素/组件。

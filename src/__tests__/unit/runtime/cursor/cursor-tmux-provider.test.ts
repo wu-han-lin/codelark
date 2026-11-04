@@ -94,6 +94,47 @@ describe('Cursor tmux provider helpers', () => {
     return transcript;
   }
 
+  for (const gitMarker of ['directory', 'worktree-file']) {
+    it(`discovers a subdirectory chat whose transcript is at its Git root (${gitMarker})`, () => {
+      const repository = path.join(root, 'repository');
+      const cwd = path.join(repository, 'packages', 'app');
+      fs.mkdirSync(cwd, { recursive: true });
+      if (gitMarker === 'directory') fs.mkdirSync(path.join(repository, '.git'));
+      else fs.writeFileSync(path.join(repository, '.git'), 'gitdir: /unused/worktrees/fixture\n');
+      const sessionId = 'nested-chat';
+      const local = writeCursorSession({ sessionId, cwd });
+      const atRoot = path.join(dataRoot, 'projects', cursorWorkspaceSlug(repository),
+        'agent-transcripts', sessionId, `${sessionId}.jsonl`);
+      fs.mkdirSync(path.dirname(atRoot), { recursive: true });
+      fs.renameSync(local, atRoot);
+      const found = findCursorSessionFileById(sessionId, cwd);
+      assert.equal(found?.filePath, atRoot);
+      assert.equal(found?.cwd, cwd, 'discovery must not change the execution directory');
+      const source = createCursorMirrorJsonlSource();
+      assert.equal(source.findByThreadId(sessionId, cwd)?.filePath, atRoot);
+      assert.ok(getCursorTranscriptCandidates(sessionId, cwd).includes(atRoot));
+      assert.equal(listCursorSessionFileSummaries(cwd)[0]?.filePath, atRoot);
+      assert.ok(parseCursorTranscriptRecords(fs.readFileSync(found!.filePath!, 'utf8'))
+        .some(record => record.type === 'task_complete'));
+      fs.writeFileSync(local, '');
+      assert.equal(findCursorSessionFileById(sessionId, cwd)?.filePath, local,
+        'existing cwd transcripts keep priority');
+    });
+  }
+
+  it('stops transcript lookup at the nearest nested repository', () => {
+    const outer = path.join(root, 'outer');
+    const inner = path.join(outer, 'inner');
+    const cwd = path.join(inner, 'src');
+    fs.mkdirSync(path.join(outer, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(inner, '.git'), { recursive: true });
+    fs.mkdirSync(cwd);
+    const candidates = getCursorTranscriptCandidates('chat', cwd);
+    assert.equal(candidates.length, 4);
+    assert.ok(candidates.some(file => file.includes(`${cursorWorkspaceSlug(inner)}/agent-transcripts/`)));
+    assert.ok(candidates.every(file => !file.includes(`${cursorWorkspaceSlug(outer)}/agent-transcripts/`)));
+  });
+
   it('builds a stable provider-owned tmux name and shell launch command', () => {
     assert.equal(cursorTmuxSessionName('bridge-123'), 'clk-cursor-bridge-123');
     assert.equal(
@@ -103,6 +144,22 @@ describe('Cursor tmux provider helpers', () => {
       }),
       "CURSOR_CONFIG_DIR='/tmp/cursor config' '/opt/cursor agent' --resume chat-id --trust",
     );
+  });
+
+  it('overrides stale tmux proxy settings with the Bridge environment', () => {
+    const command = buildCursorTmuxLaunchCommand('agent', ['--trust'], {
+      platform: 'linux', env: { HTTPS_PROXY: 'http://healthy:8118', NO_PROXY: 'localhost,127.0.0.1' },
+    });
+    assert.equal(typeof command, 'string');
+    assert.match(command as string, /HTTPS_PROXY=http:\/\/healthy:8118 https_proxy=http:\/\/healthy:8118/);
+    assert.match(command as string, /HTTP_PROXY='' http_proxy=''/);
+    assert.match(command as string, /ALL_PROXY='' all_proxy=''/);
+    assert.match(command as string, /NO_PROXY=localhost,127\.0\.0\.1 no_proxy=localhost,127\.0\.0\.1/);
+    const explicit = buildCursorTmuxLaunchCommand('agent', [], {
+      platform: 'linux', env: { HTTP_PROXY: 'http://upper:8118', http_proxy: '', https_proxy: 'http://lower:8118' },
+    });
+    assert.match(explicit as string, /HTTP_PROXY=http:\/\/upper:8118 http_proxy=''/);
+    assert.match(explicit as string, /HTTPS_PROXY=http:\/\/lower:8118 https_proxy=http:\/\/lower:8118/);
   });
 
   it('merges model-specific reasoning effort into Cursor parameterized model syntax', () => {
@@ -925,7 +982,7 @@ describe('Cursor tmux provider helpers', () => {
     }
   });
 
-  it('retries Enter when Cursor leaves the injected prompt in its input editor', async () => {
+  it('waits through a redraw and retries Enter only when the injected draft is visible', async () => {
     const cwd = path.join(root, 'submit-retry-workspace');
     fs.mkdirSync(cwd, { recursive: true });
     const sessionId = '44444444-4444-4444-8444-444444444444';
@@ -942,15 +999,22 @@ describe('Cursor tmux provider helpers', () => {
     let prompt = '';
     let submitted = false;
     let retryEnterCalls = 0;
+    let redrawSeen = false;
     core.hasSession = async () => ({ exists: true, command: 'tmux has-session' });
     core.killSession = async () => 'tmux kill-session';
     core.ensureDetachedSession = async () => ({ existed: false, commands: ['tmux new-session'] });
-    core.capturePane = async () => ({
-      screen: submitted || !prompt
+    core.capturePane = async () => {
+      if (prompt && !submitted && !redrawSeen) {
+        redrawSeen = true;
+        return { screen: '', command: 'tmux capture-pane' };
+      }
+      return {
+        screen: submitted || !prompt
         ? '→ Plan, search, build anything\n\nCodex 5.3 Medium'
         : `→ ${prompt}\n\nCodex 5.3 Medium`,
-      command: 'tmux capture-pane',
-    });
+        command: 'tmux capture-pane',
+      };
+    };
     core.ensureExtendedKeys = async () => 'tmux set-option extended-keys on';
     core.injectPromptIntoPane = async (_target: string, value: string) => {
       prompt = value;
@@ -1084,10 +1148,13 @@ describe('Cursor tmux provider helpers', () => {
     }
   });
 
-  it('launches one managed TUI, discovers one fixed chat, and reuses both across turns', async () => {
-    const cwd = path.join(root, 'workspace');
+  it('launches from a Git subdirectory, discovers its root transcript, and reuses the chat across turns', async () => {
+    const repository = path.join(root, 'repository');
+    const cwd = path.join(repository, 'workspace');
     fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(repository, '.git'));
     const sessionId = '33333333-3333-4333-8333-333333333333';
+    const transcript = getCursorTranscriptCandidates(sessionId, repository)[0]!;
     const core = tmuxCore as unknown as Record<string, unknown>;
     const originals = {
       hasSession: core.hasSession,
@@ -1116,9 +1183,10 @@ describe('Cursor tmux provider helpers', () => {
         { type: 'turn_ended', status: 'success' },
       ];
       if (injected.length === 1) {
-        writeCursorSession({ sessionId, cwd, lines });
+        const local = writeCursorSession({ sessionId, cwd, lines });
+        fs.mkdirSync(path.dirname(transcript), { recursive: true });
+        fs.renameSync(local, transcript);
       } else {
-        const transcript = getCursorTranscriptCandidates(sessionId, cwd)[0]!;
         fs.appendFileSync(transcript, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
       }
       return { commands: ['tmux load-buffer', 'tmux paste-buffer', 'tmux send-keys Enter'] };
