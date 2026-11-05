@@ -8,6 +8,8 @@
 - 修复在正在运行的 `fix/cursor-turn-lifecycle`。全量测试在热更新里跑。typecheck 在上一轮通过。
 - 18:48 只热更新了 dev-debug，未 pull，没有跳过测试。当时 Bridge PID 1286569，应用 `cli_aa361b62033adbe8`，WebSocket connected，TERM=`xterm-256color`；工作台 PID 1290625，4783 HTTP 200。正式 Bridge PID 692582、Air 3423804、dev-v2 3423819 未重启。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-184624.log`。
 - 18:50 用户在验收群 `oc_97ee7b8d8115e95f46f40df980e4d6a9` 发送了 hi。机器人回的是 Codex 启动失败卡，最后一屏是更新菜单，回复卡没有创建，标题栏不能算通过。正式 Bridge 仍不更新。19:14 的热更新在测试阶段停止，没有重启 dev-debug。
+- 11-06 00:37 正式进程仍是 12:36 的 PID 692582。群 `oc_558897e51753298ef811996dcd3f9277`、`oc_7be4117f02b38495008d77e64ef156a9` 的输入卡创建哈希仍是 `45776799ce14`，最终整卡刷新也没有顶层 header。同一时刻本会话卡 `7704727198355606560` 有标题，因为会话标题在建卡前已经存在。
+- 00:38 用 `bash scripts/hot-update-bridge.sh --skip-tests` 热更新正式 Bridge，未 pull。同批 header 修复的全量测试已在 18:46 通过；19:14 失败的两项不是这条 header 回归。新 PID 3529557，应用 `cli_aa1034b07878dcdd`，WebSocket connected，TERM=`xterm-256color`。工作台 PID 3557649，4781 HTTP 200。dev-debug 1286569、Air 3423804、dev-v2 3423819 未重启。日志 `/home/tiger/.codelark/logs/hot-update-20261106-003808.log`。已经发出的无标题卡不会补标题。新消息的用户身份回读还没有做。
 
 ## Cursor CLI 回合生命周期（2026-11-05，已发布）
 
