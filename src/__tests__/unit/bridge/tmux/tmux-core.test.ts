@@ -55,6 +55,26 @@ function createScriptedTmuxCore(binDir: string, source: string): TmuxCore {
 }
 
 describe('TmuxCore', () => {
+  it('pastes a multiline Cursor prompt atomically without editor newline keystrokes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-whole-paste-'));
+    const input = path.join(dir, 'input.txt');
+    const calls = path.join(dir, 'calls.jsonl');
+    const core = createScriptedTmuxCore(dir, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'load-buffer') fs.writeFileSync(${JSON.stringify(input)}, fs.readFileSync(0));
+`);
+    const prompt = `来源群聊：测试\n\n${'长文本'.repeat(3000)}\n<codelark_input message_id="om_paste" />`;
+    try {
+      await core.injectPromptIntoPane('cursor', prompt, { pasteWholePrompt: true });
+      assert.equal(fs.readFileSync(input, 'utf8'), prompt);
+      const commands: string[][] = fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.deepEqual(commands.map(args => args[0]), ['load-buffer', 'paste-buffer', 'send-keys']);
+      assert.ok(commands[1].includes('-p'));
+      assert.equal(commands[2].at(-1), 'Enter');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   it('uses server-side paste for Windows psmux', () => {
     assert.equal(usesPsmuxServerSidePaste('win32'), true);
     assert.equal(usesPsmuxServerSidePaste('linux'), false);

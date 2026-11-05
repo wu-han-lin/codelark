@@ -1,5 +1,15 @@
 # 开发进度
 
+## Cursor CLI 回合生命周期（2026-11-05，已发布）
+
+- 修复 CLI 追加输入误走 bypass 导致 busy；Desktop steer 保持原行为。
+- 按本次用户输入读取完整 JSONL 快照并去重，避免重写历史引起工具续卡刷屏、旧终态提前完成。
+- 兼容 2026.10.22 CLI 不输出 turn_ended：独立最终文本加稳定空闲编辑器确认终态。运行中不因 JSONL 静默误杀进程，观察超时保留 tmux。
+- 原群首轮恢复验收暴露输入阶段问题：逐行粘贴缺字且 Enter 未提交。改为底部真实编辑器识别和 Cursor 专用整块粘贴；30行中文在新建/重启恢复中的原生逐字回读通过，Working 动画也纳入运行检测。
+- 最终全量 2224 项：2218 通过、0 失败、6 跳过，typecheck/build通过；真实 Cursor 工具调用、长操作和重启恢复同一 chat 通过。测试需清除生产 CODELARK_CODEX_CLI_PATH，避免覆盖测试自带的 Codex stub。
+- 第二轮dev-debug PID680250，标准 --skip-tests、无 pull，日志 hot-update-20261105-123153.log。真实飞书两条输入均 completed，第二条排队95.1s，同native8855368f，无旧工具回放、0 flush failures，用户身份完整回读通过。
+- 正式Bridge已更新为PID692582/UI693337，36个原有runtime绑定保持不变；命令 `bash scripts/hot-update-bridge.sh --skip-tests`，未pull，更新日志 `/home/tiger/.codelark/logs/hot-update-20261105-123644.log`，运行日志 `/home/tiger/.codelark/logs/bridge.log`。原群69f2c8ad冷恢复验收通过，输入含完整来源头及换行，单张completed/grey卡，无旧工具回放，用户身份回读成功。两轮测试群均已核对并解散，证据保留在work。真实飞书输入使用公开CLI relay，本轮未代替用户做WS入站发送。改动本地提交，未push/merge。
+
 ## 群名运行状态与 concise 默认关闭（2026-11-05，dev-debug 首轮验收未完成）
 
 - Bridge 在飞书群回合开始时把群名写成 `[codelark][running]任务`，完成提醒成功 @ 任务 owner 后改成 `[codelark][done]任务`，停止或失败只去掉状态标记。bot 前缀保持在前；没有前缀的群先补当前 bot 名称。Agent 不维护。单聊和云文档不改名。

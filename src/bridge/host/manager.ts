@@ -3005,6 +3005,8 @@ function shouldRouteTerminalAppendInline(msg: InboundMessage): boolean {
   if (!session) return false;
   if (session.runtime?.codex?.appServerEndpoint) return getCodexAppServerSession(session.id)?.direct === true;
   const runtimeProvider = resolveEffectiveRuntimeProvider(session, binding);
+  // CLI turns own an SDK stream/session lock; only Desktop has native steer.
+  if (runtimeProvider.runtime === 'cursor' && resolveCursorTransport(session) !== 'desktop') return false;
   return runtimeProvider.provider === 'tmux' || (!hasAttachments && runtimeProvider.provider === 'pty');
 }
 

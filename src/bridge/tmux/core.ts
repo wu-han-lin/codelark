@@ -44,6 +44,8 @@ export interface TmuxSendActionsOptions {
   forcePasteLiterals?: boolean;
   /** Windows TUI editor key for newlines that ConPTY would otherwise turn into Enter. */
   pasteNewlineKey?: string;
+  /** Preserve multiline input as one bracketed paste for TUIs that support it. */
+  pasteWholePrompt?: boolean;
 }
 
 export interface TmuxEnsureSessionResult {
@@ -67,7 +69,7 @@ export interface TmuxCore {
   capturePane(target: string, lines: number): Promise<TmuxCapturePaneResult>;
   sendActions(target: string, actions: TmuxSendAction[], options?: TmuxSendActionsOptions): Promise<TmuxSendActionsResult>;
   sendInterrupt(target: string): Promise<string>;
-  injectPromptIntoPane(targetPane: string, prompt: string, options?: Pick<TmuxSendActionsOptions, 'pasteNewlineKey'>): Promise<TmuxSendActionsResult>;
+  injectPromptIntoPane(targetPane: string, prompt: string, options?: Pick<TmuxSendActionsOptions, 'pasteNewlineKey' | 'pasteWholePrompt'>): Promise<TmuxSendActionsResult>;
   /** Enable tmux's extended key protocol for TUIs that distinguish Enter from newline. */
   ensureExtendedKeys?(): Promise<string>;
   commandPreview(args: readonly string[]): string;
@@ -620,7 +622,7 @@ class TmuxCliCore implements TmuxCore {
     return result.commands[0] || this.command(['send-keys', '-t', target, 'C-c']);
   }
 
-  async injectPromptIntoPane(targetPane: string, prompt: string, options: Pick<TmuxSendActionsOptions, 'pasteNewlineKey'> = {}): Promise<TmuxSendActionsResult> {
+  async injectPromptIntoPane(targetPane: string, prompt: string, options: Pick<TmuxSendActionsOptions, 'pasteNewlineKey' | 'pasteWholePrompt'> = {}): Promise<TmuxSendActionsResult> {
     const commands: string[] = [];
     if (this.psmuxServerSidePaste) {
       commands.push(...(await this.sendPsmuxEditorInput(targetPane, prompt, options.pasteNewlineKey)));
@@ -629,6 +631,15 @@ class TmuxCliCore implements TmuxCore {
       return { commands };
     }
     const bufferName = `clk-prompt-${process.pid}-${Date.now()}`;
+    if (options.pasteWholePrompt) {
+      const loadArgs: TmuxArgv = ['load-buffer', '-b', bufferName, '-'];
+      await this.runTmux(loadArgs, prompt);
+      const pasteArgs: TmuxArgv = ['paste-buffer', '-d', '-p', '-b', bufferName, '-t', targetPane];
+      await this.runTmux(pasteArgs);
+      await sleep(PASTE_CHUNK_DELAY_MS);
+      const submit = await this.sendActions(targetPane, [{ type: 'key', key: 'Enter' }]);
+      return { commands: [this.command(loadArgs), this.command(pasteArgs), ...submit.commands] };
+    }
     const lines = prompt.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] || '';

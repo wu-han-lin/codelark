@@ -1,4 +1,5 @@
 import { prepareTextAttachmentPrompt } from '../local-attachments.js';
+import { readInputReceipt } from '../../shared/accepted-input.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +26,7 @@ import {
   findCursorSessionFileById,
   getCursorTranscriptCandidates,
   listCursorSessionFileSummaries,
-  readCursorSessionMirrorRecordDeltaByFilePath,
+  parseCursorTranscriptRecords,
   type CursorSessionFileSummary,
 } from './session-index.js';
 
@@ -39,6 +40,7 @@ const DEFAULT_OUTPUT_IDLE_TIMEOUT_MS = 120_000;
 
 class CursorInputReadinessTimeoutError extends Error {}
 class CursorInputSubmissionTimeoutError extends Error {}
+class CursorObservationTimeoutError extends Error {}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,10 +142,10 @@ export function cursorAuthenticationScreenError(screen: string): string | null {
 export function isCursorInputReadyScreen(screen: string): boolean {
   const normalized = normalizeScreen(screen);
   if (cursorAuthenticationScreenError(normalized)) return false;
-  const hasPrompt = /(?:^|\n)\s*[>›❯→]\s*/u.test(normalized);
-  const hasMode = /(?:^|\s)(?:Agent|Ask|Plan)(?:\s|$)/u.test(normalized);
-  const hasContext = /(?:^|\s)Context(?:\s|$)/u.test(normalized);
-  return hasPrompt || (hasMode && hasContext);
+  // Restored messages and shell output may contain prompt-like arrows. Wait
+  // for the empty editor or its placeholder immediately above the footer.
+  return normalized.split('\n').map(line => line.trim()).filter(Boolean).slice(-6)
+    .some(line => /^[>›❯→]\s*(?:(?:Plan, search, build anything|Add a follow-up|Ask anything)[.!]?)?\s*(?:ctrl\+c\s+to\s+stop)?$/iu.test(line));
 }
 
 export function isCursorInputDraftScreen(screen: string): boolean {
@@ -155,6 +157,12 @@ export function isCursorInputDraftScreen(screen: string): boolean {
     .trim() || '';
   if (!promptText) return false;
   return !/^(?:Plan, search, build anything|Add a follow-up|Ask anything)[.!]?$/i.test(promptText);
+}
+
+export function isCursorRunningScreen(screen: string): boolean {
+  const normalized = normalizeScreen(screen);
+  return /ctrl\+c\s+to\s+stop/i.test(normalized)
+    || /^\s*[\u2800-\u28ff]+\s+(?:Working|Thinking|Running)\b/imu.test(normalized);
 }
 
 function assertCursorPaneAlive(screen: string): void {
@@ -540,6 +548,8 @@ async function pollCursorTranscript(
   context: CursorTurnContext,
   targetPane: string,
   abortSignal: AbortSignal | undefined,
+  prompt: string,
+  baselineUserSignatures: Set<string>,
 ): Promise<void> {
   const pollIntervalMs = positiveIntEnv(
     'CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS',
@@ -552,43 +562,77 @@ async function pollCursorTranscript(
     1_000,
   );
   let lastActivityAt = Date.now();
+  let lastSnapshot = '';
+  let finalTextSeen = false;
+  let idleFinalSince = 0;
+  const receiptId = readInputReceipt(prompt).messageId;
   while (!context.terminalSeen) {
     assertRuntimeTmuxInputOwner('cursor', context.sessionName);
     if (abortSignal?.aborted) throw new Error('Cursor Agent request was aborted.');
     if (!context.sessionFilePath) throw new Error('Cursor transcript path was not resolved.');
-    let endOffset = context.nextOffset;
+    let snapshot: string;
     try {
-      endOffset = fs.statSync(context.sessionFilePath).size;
-    } catch {
-      // Preserve the cursor and retry transient replacement races.
+      snapshot = fs.readFileSync(context.sessionFilePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      // Atomic transcript replacement can briefly remove the file.
+      await sleep(pollIntervalMs);
+      continue;
     }
-    if (endOffset < context.nextOffset) {
-      context.nextOffset = 0;
-      context.trailingText = '';
+    if (snapshot !== lastSnapshot) {
+      lastSnapshot = snapshot;
+      finalTextSeen = false;
+      const records = parseCursorTranscriptRecords(snapshot, context.sessionStorePath);
+      // Cursor rewrites the entire file, including old turns and their terminal
+      // rows. A byte offset cannot identify this request after a rewrite.
+      const start = records.findIndex(record => record.role === 'user'
+        && !baselineUserSignatures.has(record.signature)
+        && (receiptId ? record.content.includes(`message_id="${receiptId}"`) : record.content.includes(prompt.trim())));
+      if (start >= 0) {
+        for (const record of records.slice(start)) {
+          const fresh = !context.emittedSignatures.has(record.signature);
+          enqueueCursorRecord(controller, context, record);
+          if (fresh) lastActivityAt = Date.now();
+          if (context.terminalSeen) break;
+        }
+        // Recent CLI versions omit turn_ended. Only a standalone assistant
+        // text row can be paired with a stable, idle native input editor.
+        const lines = snapshot.trimEnd().split('\n');
+        const lastLine = lines.at(-1);
+        let row: { role?: string; message?: { content?: Array<{ type?: string }> } } | undefined;
+        try { row = lastLine ? JSON.parse(lastLine) : undefined; } catch { /* Snapshot may end with a partial row. */ }
+        const blocks = row?.message?.content;
+        finalTextSeen = records.at(-1)?.role === 'assistant'
+          && row?.role === 'assistant' && Boolean(blocks?.length)
+          && blocks!.every(block => block.type === 'text');
+      }
     }
-    const previousOffset = context.nextOffset;
-    const delta = readCursorSessionMirrorRecordDeltaByFilePath(
-      context.sessionFilePath,
-      context.nextOffset,
-      endOffset,
-      context.trailingText,
-      context.nextTurnId,
-      context.nextSpecialCallIds,
-      context.sessionStorePath,
-    );
-    context.nextOffset = delta.nextOffset;
-    context.trailingText = delta.trailingText;
-    context.nextTurnId = delta.nextTurnId;
-    context.nextSpecialCallIds = delta.nextSpecialCallIds;
-    for (const record of delta.records) enqueueCursorRecord(controller, context, record);
-    if (context.nextOffset > previousOffset) lastActivityAt = Date.now();
     if (context.terminalSeen) break;
     const existence = await tmuxCore.hasSession(context.sessionName);
     if (!existence.exists) throw new Error('Cursor Agent exited before writing a terminal turn event.');
+    if (finalTextSeen) {
+      const capture = await tmuxCore.capturePane(targetPane, 40);
+      assertCursorPaneAlive(capture.screen);
+      const idle = isCursorInputReadyScreen(capture.screen)
+        && !isCursorInputDraftScreen(capture.screen) && !isCursorRunningScreen(capture.screen);
+      if (!idle) idleFinalSince = 0;
+      else if (!idleFinalSince) idleFinalSince = Date.now();
+      else if (Date.now() - idleFinalSince >= 1_000) {
+        enqueueCursorRecord(controller, context, {
+          signature: `cursor:idle-final:${context.sessionId}`, type: 'task_complete', content: '', timestamp: '',
+        });
+        break;
+      }
+    } else idleFinalSince = 0;
     if (Date.now() - lastActivityAt > idleTimeoutMs) {
       const capture = await tmuxCore.capturePane(targetPane, 160);
       assertCursorPaneAlive(capture.screen);
-      throw new Error(`Cursor Agent produced no transcript activity for ${idleTimeoutMs}ms.`);
+      if (isCursorRunningScreen(capture.screen) || idleFinalSince) {
+        lastActivityAt = Date.now();
+        controller.enqueue(sseEvent('status', { reasoning: 'Cursor 仍在运行，等待新的执行记录。' }));
+      } else {
+        throw new CursorObservationTimeoutError(`Cursor Agent produced no transcript activity for ${idleTimeoutMs}ms. 原生 tmux 已保留，可用 /tmux-screen 检查。`);
+      }
     }
     await sleep(pollIntervalMs);
   }
@@ -635,6 +679,11 @@ export function streamCursorTmuxTui(params: StreamChatParams): ReadableStream<st
           context.sessionFilePath = prepared.sessionFilePath;
           context.sessionStorePath = prepared.sessionStorePath;
           context.nextOffset = prepared.nextOffset;
+          const baselineUserSignatures = new Set(context.sessionFilePath
+            ? parseCursorTranscriptRecords(fs.readFileSync(context.sessionFilePath, 'utf8'))
+              .filter(record => record.role === 'user').map(record => record.signature)
+            : []);
+          const prompt = prepareTextAttachmentPrompt(params);
           if (context.sessionId) {
             controller.enqueue(sseEvent('status', {
               session_id: context.sessionId,
@@ -645,7 +694,7 @@ export function streamCursorTmuxTui(params: StreamChatParams): ReadableStream<st
             runtime: 'cursor',
             sessionName,
             send: async () => {
-              const result = await tmuxCore.injectPromptIntoPane(targetPane, prepareTextAttachmentPrompt(params));
+              const result = await tmuxCore.injectPromptIntoPane(targetPane, prompt, { pasteWholePrompt: true });
               await waitForCursorInputSubmitted(targetPane, (elapsedMs) => {
                 controller.enqueue(sseEvent('status', {
                   reasoning: `输入已写入 Cursor；工作区索引可能仍在进行，正在确认提交，已等待 ${Math.floor(elapsedMs / 1_000)}s。`,
@@ -665,12 +714,13 @@ export function streamCursorTmuxTui(params: StreamChatParams): ReadableStream<st
               ...(context.cwd ? { cwd: context.cwd } : {}),
             }));
           }
-          await pollCursorTranscript(controller, context, targetPane, params.abortController?.signal);
+          await pollCursorTranscript(controller, context, targetPane, params.abortController?.signal, prompt, baselineUserSignatures);
           controller.close();
         } catch (error) {
           failed = true;
           preserveTmuxAfterFailure = error instanceof CursorInputReadinessTimeoutError
-            || error instanceof CursorInputSubmissionTimeoutError;
+            || error instanceof CursorInputSubmissionTimeoutError
+            || error instanceof CursorObservationTimeoutError;
           const message = error instanceof Error ? error.message : String(error);
           transitionRuntimeTmuxInputState('cursor', sessionName, 'failed', 'Cursor tmux lifecycle failed', { error: message });
           console.error('[cursor-tmux] Error:', error instanceof Error ? error.stack || error.message : error);

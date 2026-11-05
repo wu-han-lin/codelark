@@ -26,6 +26,7 @@ import {
   ensureCursorTmuxInputSession,
   isCursorInputDraftScreen,
   isCursorInputReadyScreen,
+  isCursorRunningScreen,
   streamCursorTmuxTui,
   withCursorReasoningEffort,
 } from '../../../../runtime/cursor/tmux-provider.js';
@@ -196,9 +197,13 @@ describe('Cursor tmux provider helpers', () => {
       '/tmp/cursor-workspace',
     ].join('\n')), true);
     assert.equal(isCursorInputReadyScreen('loading Cursor Agent'), false);
+    assert.equal(isCursorInputReadyScreen('Agent\nContext 75%\n> restored shell command\nRestoring conversation'), false);
+    assert.equal(isCursorInputReadyScreen('→ Add a follow-up\n1\n2\n3\n4\n5\n6\nRestoring conversation'), false);
   });
 
   it('distinguishes a real running Cursor pane from an unsubmitted draft', () => {
+    assert.equal(isCursorRunningScreen(' ⠘⠣ Working\n→ Add a follow-up'), true);
+    assert.equal(isCursorRunningScreen('Working directory\n→ Add a follow-up'), false);
     const runningPane = [
       '  Read package.json and reply with exactly CURSOR_SUBMIT_REPRO_OK',
       '',
@@ -1147,6 +1152,74 @@ describe('Cursor tmux provider helpers', () => {
       else process.env.CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS = previousPoll;
     }
   });
+
+  for (const ending of ['success', 'native-idle', 'idle-timeout']) {
+    it(`ignores old turns after snapshot rewrites and preserves running work (${ending})`, { timeout: 10_000 }, async () => {
+      const cwd = path.join(root, `rewrite-${ending}`);
+      fs.mkdirSync(cwd, { recursive: true });
+      const sessionId = `rewrite-${ending}`;
+      const oldRows = [
+        { role: 'user', message: { content: [{ type: 'text', text: 'old request' }] } },
+        { role: 'assistant', message: { content: [{ type: 'tool_use', name: 'Shell', input: { command: 'OLD_TOOL' } }] } },
+        { role: 'assistant', message: { content: [{ type: 'text', text: 'OLD_ANSWER' }] } },
+        { type: 'turn_ended', status: 'success' },
+      ];
+      const transcript = writeCursorSession({ sessionId, cwd, lines: oldRows });
+      const core = tmuxCore as unknown as Record<string, unknown>;
+      const originals = Object.fromEntries(['hasSession', 'capturePane', 'injectPromptIntoPane', 'ensureExtendedKeys', 'killSession']
+        .map(key => [key, core[key]]));
+      const previousPoll = process.env.CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS;
+      const previousIdle = process.env.CODELARK_CURSOR_TMUX_OUTPUT_IDLE_TIMEOUT_MS;
+      process.env.CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS = '50';
+      process.env.CODELARK_CURSOR_TMUX_OUTPUT_IDLE_TIMEOUT_MS = '1000';
+      let running = false;
+      let kills = 0;
+      const timers: ReturnType<typeof setTimeout>[] = [];
+      const write = (rows: unknown[]) => fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      core.hasSession = async () => ({ exists: true, command: '' });
+      core.capturePane = async () => ({ screen: running ? '→ Add a follow-up     ctrl+c to stop' : 'Agent\nContext 0%\n› ', command: '' });
+      core.ensureExtendedKeys = async () => '';
+      core.killSession = async () => { kills++; return ''; };
+      core.injectPromptIntoPane = async (_target: string, prompt: string) => {
+        // The first snapshot is shorter and contains only historical output.
+        write(oldRows.slice(1));
+        running = true;
+        const user = { role: 'user', message: { content: [{ type: 'text', text: `<user_query>\n${prompt}\n</user_query>` }] } };
+        const tool = { role: 'assistant', message: { content: [{ type: 'tool_use', name: 'Shell', input: { command: 'NEW_TOOL' } }] } };
+        timers.push(setTimeout(() => write([...oldRows, user, tool]), 500));
+        // Same-size rewrites and a > idle-timeout tool must not end the turn.
+        timers.push(setTimeout(() => write([...oldRows, user, tool]), 1700));
+        timers.push(setTimeout(() => {
+          running = false;
+          if (ending !== 'idle-timeout') write([...oldRows, user, tool,
+            { role: 'assistant', message: { content: [{ type: 'text', text: 'NEW_ANSWER' }] } },
+            ...(ending === 'success' ? [{ type: 'turn_ended', status: 'success' }] : [])]);
+        }, 2400));
+        return { commands: [] };
+      };
+      try {
+        let wire = '';
+        const reader = streamCursorTmuxTui({ prompt: 'new request\n<codelark_input message_id="om_rewrite" />',
+          sessionId: `bridge-${sessionId}`, cursorSessionId: sessionId, runtime: 'cursor', workingDirectory: cwd }).getReader();
+        while (true) { const next = await reader.read(); if (next.done) break; wire += next.value; }
+        assert.doesNotMatch(wire, /OLD_TOOL|OLD_ANSWER/);
+        const events = wire.trim().split('\n').map(line => JSON.parse(line.slice(6)));
+        assert.equal(events.filter(event => event.type === 'tool_use').length, 1);
+        assert.match(wire, /Cursor 仍在运行/);
+        assert.equal(events.at(-1).type, ending !== 'idle-timeout' ? 'result' : 'error');
+        if (ending !== 'idle-timeout') assert.match(wire, /NEW_ANSWER/);
+        else assert.match(wire, /原生 tmux 已保留/);
+        assert.equal(kills, 0);
+      } finally {
+        timers.forEach(clearTimeout);
+        Object.assign(core, originals);
+        if (previousPoll === undefined) delete process.env.CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS;
+        else process.env.CODELARK_CURSOR_TMUX_POLL_INTERVAL_MS = previousPoll;
+        if (previousIdle === undefined) delete process.env.CODELARK_CURSOR_TMUX_OUTPUT_IDLE_TIMEOUT_MS;
+        else process.env.CODELARK_CURSOR_TMUX_OUTPUT_IDLE_TIMEOUT_MS = previousIdle;
+      }
+    });
+  }
 
   it('launches from a Git subdirectory, discovers its root transcript, and reuses the chat across turns', async () => {
     const repository = path.join(root, 'repository');
