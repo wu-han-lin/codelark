@@ -1,5 +1,14 @@
 # 开发进度
 
+## 流式卡片偶发丢失 header（2026-11-05，修在正在运行的分支上）
+
+- 正式 Bridge 18:24 群 `oc_fb5e7c8820e139085cb9e00e100d2f1a`（`[codelark][running]agentic-midtrain-summary`）的回复卡没有标题栏，也没有 `codex` / `effort` / `model` 标签。对照卡是 `[codelark]tbs-tts` 那种蓝条加 `bridge_id`、`mirror`。
+- 正在跑的 dev-debug（PID 680250）和正式 Bridge（PID 692582）都是 `codelark-cursor-followup` 的 `fix/cursor-turn-lifecycle`。输入回执卡创建时没有顶层 header；带 header 的 mirror 卡因为输入交接被丢弃，旧逻辑发现输入卡已存在就直接返回，标题没有抄过来。
+- 重复的 `onInputAccepted` 会把后到的 title 或 tags 补上并整卡刷新。空调用不覆盖已有标题。用户 prompt 仍锁在原卡上。
+- 修复在正在运行的 `fix/cursor-turn-lifecycle`。全量测试在热更新里跑。typecheck 在上一轮通过。
+- 18:48 只热更新了 dev-debug，未 pull，没有跳过测试。当时 Bridge PID 1286569，应用 `cli_aa361b62033adbe8`，WebSocket connected，TERM=`xterm-256color`；工作台 PID 1290625，4783 HTTP 200。正式 Bridge PID 692582、Air 3423804、dev-v2 3423819 未重启。日志 `~/.codelark-dev-debug/logs/hot-update-20261105-184624.log`。
+- 18:50 用户在验收群 `oc_97ee7b8d8115e95f46f40df980e4d6a9` 发送了 hi。机器人回的是 Codex 启动失败卡，最后一屏是更新菜单，回复卡没有创建，标题栏不能算通过。正式 Bridge 仍不更新。19:14 的热更新在测试阶段停止，没有重启 dev-debug。
+
 ## Cursor CLI 回合生命周期（2026-11-05，已发布）
 
 - 修复 CLI 追加输入误走 bypass 导致 busy；Desktop steer 保持原行为。

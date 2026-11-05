@@ -2757,10 +2757,27 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return `input:${chatId}:${messageId}`;
   }
 
+  private adoptInputCardHeader(chatId: string, key: string, metadata: StructuredStreamingUiMetadata): void {
+    const title = metadata.title?.trim();
+    const tags = (metadata.tags || []).map((tag) => tag.trim()).filter(Boolean);
+    if (!title && tags.length === 0) return;
+    const current = this.pendingStreamMetadata.get(key);
+    this.updateCardMetadata(chatId, {
+      ...current,
+      ...metadata,
+      title: title || current?.title,
+      tags: tags.length > 0 ? tags : current?.tags,
+    }, key);
+  }
+
   onInputAccepted(chatId: string, messageId: string, metadata: StructuredStreamingUiMetadata = {}): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
     const key = this.inputCardKey(chatId, messageId);
-    if (this.inputCards.has(key)) return;
+    if (this.inputCards.has(key)) {
+      // 输入回执可能先于会话标题创建。绑定时补上 title/tags；没有标题的重复调用不能清掉已有 header。
+      this.adoptInputCardHeader(chatId, key, metadata);
+      return;
+    }
     this.inputCards.set(key, this.inputCards.size);
     this.updateCardMetadata(chatId, { ...metadata, userMessageCount: 1 }, key);
     Object.assign(this.pendingCardCreateState(key), {

@@ -109,6 +109,59 @@ it('uses the native budget for updates and finalization while keeping goal and p
   } finally { f.cleanup(); }
 });
 
+it('adopts the session header when an input card is created before mirror metadata', async () => {
+  const f = fixture(0);
+  f.releaseContinuation.resolve();
+  const gate = deferred();
+  const create = f.internal.restClient.cardkit.v1.card.create;
+  let entered = 0;
+  let firstPayload: { data: { data: string } } | undefined;
+  const started = deferred();
+  f.internal.restClient.cardkit.v1.card.create = async (payload: { data: { data: string } }) => {
+    entered += 1;
+    if (entered === 1) {
+      firstPayload = payload;
+      started.resolve();
+      await gate.promise;
+    }
+    return create(payload);
+  };
+  try {
+    f.adapter.onInputAccepted(chat, 'om_live', {
+      userPrompt: { messageId: 'om_live', text: '看这个文件' },
+    });
+    await started.promise;
+    const created = JSON.parse(firstPayload!.data.data);
+    assert.equal(created.header, undefined);
+    f.adapter.onStreamMetadata(chat, {
+      title: '[codelark]agentic-midtrain-summary',
+      tags: ['codex', 'effort:high', 'model:gpt-6-astra', 'bridge_id:42abf6c2', 'mirror'],
+    }, stream);
+    f.adapter.onStreamInput(chat, 'om_live', stream);
+    gate.resolve();
+    await f.adapter.waitForStructuredStreamingUiMessageId(chat, stream);
+    const key = f.internal.resolveStreamKey(chat, stream);
+    await f.internal.awaitCardFlushCompletion(key, 1000);
+    await f.internal.flushCardUpdate(key);
+    const state = f.internal.activeCards.get(key);
+    assert.equal(state.metadata.title, '[codelark]agentic-midtrain-summary');
+    assert.equal(state.metadata.userPrompt.text, '看这个文件');
+    const card = JSON.parse(f.requests.filter(r => r.kind === 'update' && r.payload.path.card_id === state.cardId).at(-1)!.payload.data.card.data);
+    assert.equal(card.header.title.content, '[codelark]agentic-midtrain-summary');
+    assert.ok(card.header.text_tag_list.some((tag: { text: { content: string } }) => tag.text.content === 'bridge_id:42abf6c2'));
+    assert.ok(card.header.text_tag_list.some((tag: { text: { content: string } }) => tag.text.content === 'mirror'));
+    assert.match(card.body.elements[0].content, /codex/);
+    assert.match(card.body.elements[0].content, /effort:high/);
+    assert.match(card.body.elements[0].content, /model:gpt-6-astra/);
+    f.adapter.onInputAccepted(chat, 'om_live', {});
+    await f.internal.flushCardUpdate(key);
+    assert.equal(f.internal.activeCards.get(key).metadata.title, '[codelark]agentic-midtrain-summary');
+  } finally {
+    gate.resolve();
+    f.cleanup();
+  }
+});
+
 it('locks concise prompts through queued inputs, goal changes, stale snapshots and finalization', async () => {
   const f = fixture(0);
   f.releaseContinuation.resolve();
