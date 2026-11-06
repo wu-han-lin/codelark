@@ -141,9 +141,9 @@ describe('Cursor tmux provider helpers', () => {
     assert.equal(
       buildCursorTmuxLaunchCommand('/opt/cursor agent', ['--resume', 'chat-id', '--trust'], {
         platform: 'linux',
-        env: { CURSOR_CONFIG_DIR: '/tmp/cursor config' },
+        env: { NODE_OPTIONS: '--use-env-proxy', CURSOR_CONFIG_DIR: '/tmp/cursor config' },
       }),
-      "CURSOR_CONFIG_DIR='/tmp/cursor config' '/opt/cursor agent' --resume chat-id --trust",
+      "env -u TMUX -u TMUX_PANE NODE_OPTIONS=--use-env-proxy CURSOR_CONFIG_DIR='/tmp/cursor config' '/opt/cursor agent' --resume chat-id --trust",
     );
   });
 

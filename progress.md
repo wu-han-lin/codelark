@@ -1,5 +1,11 @@
 # 开发进度
 
+## Cursor Agent 新群启动排查（2026-11-06）
+
+- 已核对上游 `huiyeruzhou/codelark` 到 `c5734d9`；没有可直接合并且能解决当前 Cursor 启动问题的补丁，保留本分支已经验证的回合生命周期修复。
+- 修复 Cursor tmux 启动时清除父 tmux 的 `TMUX`/`TMUX_PANE`，并显式传递 `NODE_OPTIONS`。真实复现确认旧代理 `10.8.3.10:8118` 会让 Cursor Node 请求报 TLS `wrong version number`；dev-debug 已切换到 `sys-proxy-rd-relay.byted.org:8118`。
+- dev-debug 已按新构建重启；build、typecheck、Cursor 定向测试和完整回归通过（2225 项，2219 通过、0 失败、6 跳过）。生产 Bridge 尚未更新，等待 dev 的实际 Cursor 回合验收。
+
 ## 流式卡片偶发丢失 header（2026-11-05，修在正在运行的分支上）
 
 - 正式 Bridge 18:24 群 `oc_fb5e7c8820e139085cb9e00e100d2f1a`（`[codelark][running]agentic-midtrain-summary`）的回复卡没有标题栏，也没有 `codex` / `effort` / `model` 标签。对照卡是 `[codelark]tbs-tts` 那种蓝条加 `bridge_id`、`mirror`。

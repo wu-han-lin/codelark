@@ -92,6 +92,7 @@ function cursorCommandEnvironmentPrefix(env: NodeJS.ProcessEnv): string {
   // A long-lived tmux server may retain an obsolete proxy. Pass both spellings,
   // including empty values, so native Cursor uses this Bridge's network settings.
   const values = [
+    ['NODE_OPTIONS', env.NODE_OPTIONS],
     ['CURSOR_CONFIG_DIR', env.CURSOR_CONFIG_DIR],
     ['CURSOR_DATA_DIR', env.CURSOR_DATA_DIR],
     ['CURSOR_API_KEY', env.CURSOR_API_KEY],
@@ -99,7 +100,11 @@ function cursorCommandEnvironmentPrefix(env: NodeJS.ProcessEnv): string {
   ].filter((entry): entry is [string, string] => Boolean(entry[1]));
   const assignments = [...values, ...proxies]
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
-  return assignments.length > 0 ? `${assignments.join(' ')} ` : '';
+  // The Bridge itself may run inside tmux. Clear the parent client's markers
+  // before starting Cursor; otherwise Cursor treats its managed pane as a
+  // nested interactive client and can exit while the pane is being mounted.
+  const detachedTmux = 'env -u TMUX -u TMUX_PANE';
+  return `${detachedTmux}${assignments.length > 0 ? ` ${assignments.join(' ')}` : ''} `;
 }
 
 export function buildCursorTmuxLaunchCommand(
