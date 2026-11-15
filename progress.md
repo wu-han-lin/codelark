@@ -1,5 +1,19 @@
 # 开发进度
 
+## Bridge 完成通知策略（2026-11-15，已发布）
+
+- 通知按 Bridge 已接受且本轮实际消费的飞书输入 ID 决定；自动轮次只更新卡片，真人追加保留完成艾特。多个发言人在同轮合并通知。
+- Codex 原生 goal 事件与托管 goal 工具的结构化结果保留原生身份及更新时间；仅持久化的 active → complete 触发一次通知，同轮与真人完成合并。
+- 通知状态及重试队列持久化，恢复时独立于卡片投递水位检查未发送义务；首次见到历史 complete 只作基线。缺少 goal 身份的旧事件不猜测、不触发通知。
+- Provider 边界：各 runtime 的真人回执与自动输入适用统一规则；目前只有 Codex JSONL/TUI 路径提供上述 goal 状态。app-server 生命周期尚未输出可靠 goal 事件，Claude/Kimi/Cursor/ZCode 也无对应事件，均不从回复文本补齐。
+- 构建、typecheck、全量回归通过：2234 项、2228 通过、6 跳过、0 失败。测试需优先使用 Node 24 原生 bin，避免 ~/.local/bin/codex 包装器依赖真实 HOME。
+- dev-debug 已从本 worktree 热更新，执行 `bash scripts/hot-update-bridge.sh --skip-tests`，无 pull；17:14 首次加载新策略，17:36 再次重启验证持久化。当前 PID 41235，原有 11 个绑定/runtime 保持不变，正式 PID 3529557 及 Air/dev-v2 未变。
+- 专属群 `notification-policy-1115-15db69` 的真实飞书回放通过：human、goal-auto、every、human-append、goal-complete、merged、replay、restart 共 8 张最终灰色卡，艾特累计为 1/1/1/2/3/4/4/5。机器人身份读取实际消息，内容与目标用户的 mention 均核对通过；重启后的新 goal 完成与追加输入仍合并为一次，重放不重复。
+- 测试使用受控 native JSONL 和已接受输入回执回放，未冒充真人 WebSocket 入站或实际定时器发起；路由与定时器另由工作流/端到端回归覆盖。用户重新授权后，18:06 用户身份完整读回 13 条消息：8 张终态卡及 5 条完成通知均符合预期，验收证据保存在 .agent/live-user-evidence.json。
+- 18:07 按标准 `bash scripts/hot-update-bridge.sh --skip-tests` 热更新正式 Bridge，无 pull，复用同批已通过完整回归。PID 1664387，App ID cli_aa1034b07878dcdd，实际加载当前 worktree；55 个群绑定、58 个 session 的 runtime、65 个原生终端均保留，其他 Bridge PID 不变。正式启动入口同步当前 worktree。
+- 标准 stop/start 仅恢复 Bridge，另用非交互 `node dist/cli.mjs run` 恢复工作台并复用已运行 Bridge：UI PID 2187762，4781 HTTP200；飞书 WebSocket connected，当前会话持续更新成功。初次 card.create 超时已恢复，后续未见 ERROR。
+- 更新日志 /home/tiger/.codelark/logs/hot-update-20261115-180708.log；运行日志 /home/tiger/.codelark/logs/bridge.log。专属测试群已解散且用户身份回读 chat_status=dissolved，测试 session/binding/rollout 已移除，dev 原有 11 个绑定/runtime 不变。本地提交，不 push/merge。
+
 ## Cursor Agent 新群启动排查（2026-11-06）
 
 - 已核对上游 `huiyeruzhou/codelark` 到 `c5734d9`；没有可直接合并且能解决当前 Cursor 启动问题的补丁，保留本分支已经验证的回合生命周期修复。

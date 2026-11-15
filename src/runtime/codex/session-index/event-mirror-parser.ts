@@ -112,6 +112,8 @@ function extractThreadGoal(payload: SessionEventLine['payload']): {
   status: string;
   objective: string;
   turnId: string;
+  goalId?: string;
+  goalUpdatedAt?: number;
 } | null {
   const goal = payload?.goal;
   if (!goal || typeof goal !== 'object') return null;
@@ -123,6 +125,16 @@ function extractThreadGoal(payload: SessionEventLine['payload']): {
     status: status || 'active',
     objective,
     turnId: extractNormalizedFreeText(payload?.turnId ?? payload?.turn_id),
+    ...goalIdentity(goalRecord),
+  };
+}
+
+function goalIdentity(goal: Record<string, unknown>): { goalId?: string; goalUpdatedAt?: number } {
+  const id = goal.id ?? goal.goalId ?? goal.goal_id ?? goal.createdAt ?? goal.created_at;
+  const updated = goal.updatedAt ?? goal.updated_at;
+  return {
+    ...(typeof id === 'string' || typeof id === 'number' ? { goalId: String(id) } : {}),
+    ...(typeof updated === 'number' && Number.isFinite(updated) ? { goalUpdatedAt: updated } : {}),
   };
 }
 
@@ -156,7 +168,7 @@ function goalRecordsFromToolOutput(
       || typeof g.updatedAt !== 'number' || !Number.isFinite(g.updatedAt)) continue;
     records.push({ signature: createCodexEventSignature(`${rawLine}:goal:${index}`), type: 'goal_status',
       content: g.objective, timestamp: parsed.timestamp || '', ...(turnId ? { turnId } : {}),
-      goalStatus: g.status, goalObjective: g.objective });
+      goalStatus: g.status, goalObjective: g.objective, ...goalIdentity(g) });
   }
   return records;
 }
@@ -399,6 +411,8 @@ function pushCodexMirrorEventRecord(
       ...(goal.turnId || activeTurnId ? { turnId: goal.turnId || activeTurnId || undefined } : {}),
       goalStatus: goal.status,
       goalObjective: goal.objective,
+      ...(goal.goalId !== undefined ? { goalId: goal.goalId } : {}),
+      ...(goal.goalUpdatedAt !== undefined ? { goalUpdatedAt: goal.goalUpdatedAt } : {}),
     });
     return true;
   }

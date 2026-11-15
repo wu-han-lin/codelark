@@ -26,6 +26,8 @@ it('extracts hosted goal results while retaining tool completion and unique reco
   assert.ok(result.records.every(r => r.turnId === 'turn-1'));
   assert.equal(new Set(result.records.map(r => r.signature)).size, 3);
   assert.equal(result.records[2].goalObjective, 'A real goal\nwith full text');
+  assert.equal(result.records[2].goalId, '1');
+  assert.equal(result.records[2].goalUpdatedAt, 2);
 });
 
 it('ignores unrelated threads, plain text, partial envelopes and malformed goal states', () => {

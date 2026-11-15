@@ -67,6 +67,8 @@ import { sanitizeInput } from '../../../shared/security/validators.js';
 import { sessionUsesConcise } from '../../session/concise.js';
 import { syncGroupActivityName } from '../group-activity-name.js';
 import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../../shared/accepted-input.js';
+import { observeCompletionGoal, recordCompletionInput } from '../completion-notification-state.js';
+import type { CompletionNoticeContext } from '../completion-notice.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -192,7 +194,8 @@ export type ForwardPermissionRequest = (
 export type BuildStopCallbackData = (sessionId: string) => string;
 
 export interface RunInteractiveMessageDeps {
-  onTurnCompleted?(binding: ChannelChat, streamKey: string, messageId?: string): Promise<void>;
+  onTurnSettled?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
+  onTurnCompleted?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
   registerInteractiveTask(task: InteractiveTaskState): void;
   registerBridgeTurn?(turn: ActiveBridgeTurn): void;
   resetMirrorSessionForInteractiveRun(sessionId: string): void;
@@ -370,6 +373,7 @@ export async function runInteractiveMessage(
   text = withInputReceipt(text || (attachments?.length ? DEFAULT_ATTACHMENT_PROMPT : ''), msg);
   const inputId = readInputReceipt(text).messageId;
   if (inputId && inputId === humanInputMessageId(msg)) {
+    if (msg.address.userId) recordCompletionInput(binding.bridgeSessionId, inputId, msg.address.userId);
     adapter.onInputAccepted?.(msg.address.chatId, inputId, {
       concise, userPrompt: { messageId: inputId, text: msg.text || DEFAULT_ATTACHMENT_PROMPT },
     });
@@ -583,8 +587,8 @@ export async function runInteractiveMessage(
   ): Promise<boolean> => {
     if (finalDeliveryCompletion) return finalDeliveryCompletion;
     const queued = enqueueDelivery(adapter, msg.address, async () => {
-      const ownsCompletion = status === 'completed' && !(isRuntimeMirrorTurn && runtimeMirrorActivated);
-      const completionMessageId = ownsCompletion && deps.onTurnCompleted
+      const ownsCompletion = !(isRuntimeMirrorTurn && runtimeMirrorActivated);
+      const completionMessageId = ownsCompletion && (deps.onTurnCompleted || deps.onTurnSettled)
         ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey }) || undefined
         : undefined;
       const cardFinalized = await streamUi.finalizeOnce(status, responseText);
@@ -605,8 +609,15 @@ export async function runInteractiveMessage(
       });
       if (status !== 'completed') {
         await syncGroupActivityName(adapter, binding, 'clear');
-      } else if (result.ok && ownsCompletion) {
-        await deps.onTurnCompleted?.(binding, streamKey, completionMessageId || ('messageId' in result ? result.messageId : undefined));
+      }
+      if (result.ok && ownsCompletion) {
+        const context = { inputMessageIds: status === 'completed' ? [
+          ...(inputId && inputId === humanInputMessageId(msg) ? [inputId] : []),
+          ...streamState.historyItems.flatMap(item => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
+        ] : [] };
+        const messageId = completionMessageId || ('messageId' in result ? result.messageId : undefined);
+        if (status === 'completed') await deps.onTurnCompleted?.(binding, streamKey, messageId, context);
+        await deps.onTurnSettled?.(binding, streamKey, messageId, context);
       }
       return result;
     }, { queueClass: 'interactive' });
@@ -702,6 +713,7 @@ export async function runInteractiveMessage(
         onHistoryItem: useInteractiveStreamUi ? sdkStreamEvents.onHistoryItem : undefined,
         onAnswerText: streamingArtifacts?.observeAnswerText,
         onContextUsage: useInteractiveStreamUi ? sdkStreamEvents.onContextUsage : undefined,
+        onGoalStatus: (record) => observeCompletionGoal(binding.bridgeSessionId, record.threadId, streamKey, record),
         onRuntimeIdentity: async (identity) => {
           if (identity.model) {
             const metadata = buildCardMetadata();

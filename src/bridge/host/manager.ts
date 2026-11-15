@@ -299,7 +299,9 @@ import type {
 } from '../control/contracts.js';
 import { deliverManualInput } from '../control/service-discovery.js';
 import { claimAgentInputReceipt } from '../control/agent-input-receipts.js';
-import { notifyTurnCompleted } from '../turn/completion-notice.js';
+import { notifyTurnCompleted, retryCompletionNotices } from '../turn/completion-notice.js';
+import { completionNotificationHooks, recoverCompletionNotifications } from '../mirror/completion-notifications.js';
+import { recordCompletionInput } from '../turn/completion-notification-state.js';
 import {
   formatAgentSourceXml,
   listDiscoveredBridgeSessions,
@@ -420,6 +422,7 @@ function tmuxSelectionUpdateExitProbeDelayMs(): number {
 
 function acceptInputCard(adapter: BaseChannelAdapter, msg: InboundMessage, prompt: string, sessionId: string): void {
   const id = readInputReceipt(prompt).messageId;
+  if (id && id === humanInputMessageId(msg) && msg.address.userId) recordCompletionInput(sessionId, id, msg.address.userId);
   if (id && id === humanInputMessageId(msg)) adapter.onInputAccepted?.(msg.address.chatId, id, {
     concise: sessionUsesConcise(sessionId), userPrompt: msg.text.trim() ? { messageId: id, text: msg.text } : null,
   });
@@ -2591,12 +2594,15 @@ function getMirrorAssistantLabel(_threadId: string, sessionId?: string): string 
 }
 
 const MIRROR_FEEDBACK = createMirrorFeedbackController({
-  onTurnCompleted: async (subscription, turn, messageId) => {
+  onTurnSettled: async (subscription, turn, messageId) => {
     const adapter = getState().adapters.get(subscription.channelType);
     if (adapter) await notifyTurnCompleted(adapter, {
       id: subscription.bindingId, bridgeSessionId: subscription.sessionId,
       channelType: subscription.channelType, chatId: subscription.chatId,
-    }, turn.streamKey, messageId);
+    }, turn.streamKey, messageId, {
+      inputMessageIds: turn.status === 'completed' ? turn.inputMessageIds : [],
+      keepRunning: turn.status !== 'completed' || turn.goalStatus?.status === 'active',
+    });
   },
   getConciseMode: sessionUsesConcise,
   getAdapter: (channelType) => getState().adapters.get(channelType) || null,
@@ -2647,7 +2653,10 @@ async function deliverMirrorTurns(
   return MIRROR_FEEDBACK.deliverMirrorTurns(subscription, turns);
 }
 
-const MIRROR_TURN_HOOKS = MIRROR_FEEDBACK.hooks;
+const MIRROR_TURN_HOOKS = {
+  ...MIRROR_FEEDBACK.hooks,
+  ...completionNotificationHooks,
+};
 
 function consumeMirrorRecords(
   subscription: BridgeMirrorSubscription,
@@ -2690,6 +2699,7 @@ const MIRROR_RUNTIME = createMirrorRuntime(getState, {
   activeBindingWindowMs: MIRROR_ACTIVE_BINDING_WINDOW_MS,
   coldReconcileIntervalMs: MIRROR_COLD_RECONCILE_INTERVAL_MS,
 }, {
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2731,6 +2741,7 @@ const CLAUDE_MIRROR_RUNTIME = createMirrorRuntime(getClaudeMirrorState, {
 }, {
   mirrorSource: createClaudeMirrorJsonlSource(),
   runtimeLabel: 'Claude',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2780,6 +2791,7 @@ const KIMI_MIRROR_RUNTIME = createMirrorRuntime(getKimiMirrorState, {
 }, {
   mirrorSource: createKimiMirrorJsonlSource(),
   runtimeLabel: 'Kimi',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2830,6 +2842,7 @@ const CURSOR_MIRROR_RUNTIME = createMirrorRuntime(getCursorMirrorState, {
 }, {
   mirrorSource: CURSOR_MIRROR_SOURCE,
   runtimeLabel: 'Cursor',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2895,6 +2908,7 @@ const ZCODE_MIRROR_RUNTIME = createMirrorRuntime(getZcodeMirrorState, {
 }, {
   mirrorSource: createZcodeMirrorSqliteSource(),
   runtimeLabel: 'ZCode',
+  recoverCompletionNotifications,
   nowIso,
   describeUnknownError,
   listChannelChats: () => getBridgeContext().store.listChannelChats(),
@@ -2970,6 +2984,10 @@ async function reconcileMirrorSubscriptions(): Promise<void> {
   await KIMI_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   await CURSOR_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   await ZCODE_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
+  for (const binding of protocolBindings) {
+    const adapter = getState().adapters.get(binding.channelType);
+    if (adapter?.provider === 'feishu') await retryCompletionNotices(adapter, binding);
+  }
   await ensureCodexTuiIdleScreenCheckpoints();
   const nowMs = Date.now();
   await Promise.allSettled(
@@ -5729,7 +5747,7 @@ async function handleMessage(
   try {
     const displayService = new ThreadDisplayService(store);
     await runInteractiveMessage(adapter, msg, text, hasAttachments ? msg.attachments : undefined, {
-      onTurnCompleted: (binding, streamKey, messageId) => notifyTurnCompleted(adapter, binding, streamKey, messageId),
+      onTurnSettled: (binding, streamKey, messageId, context) => notifyTurnCompleted(adapter, binding, streamKey, messageId, context),
       registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
       registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
       resetMirrorSessionForInteractiveRun,

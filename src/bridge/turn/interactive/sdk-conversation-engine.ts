@@ -22,6 +22,7 @@ import type {
 } from '../../../domain/index.js';
 import type {
   BridgeApiProvider,
+  BridgeMirrorRecord,
   LLMProvider,
   MessageContentBlock,
   SSEEvent,
@@ -172,6 +173,7 @@ export async function processMessage(
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
+    onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
   },
   runtime?: SdkConversationRuntime,
 ): Promise<ConversationResult> {
@@ -366,6 +368,7 @@ async function consumeStream(
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
+    onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
   },
   activeRuntime: RuntimeAgent = 'codex',
 ): Promise<ConversationResult> {
@@ -673,6 +676,15 @@ async function consumeStream(
               });
             }
           } catch { /* skip */ }
+          break;
+        }
+
+        case 'goal_status': {
+          const record = JSON.parse(event.data) as BridgeMirrorRecord & { threadId: string };
+          if (record.type !== 'goal_status' || !record.threadId || !record.signature) {
+            throw new Error('Invalid structured goal status event');
+          }
+          options?.onGoalStatus?.(record);
           break;
         }
 

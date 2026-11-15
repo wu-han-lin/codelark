@@ -57,6 +57,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
 }
 
 export interface FinalizedBridgeMirrorTurn {
+  inputMessageIds?: string[];
   historyItems?: StreamingHistoryItem[];
   userPrompt?: StructuredStreamingUiMetadata['userPrompt'];
   concise?: boolean;
@@ -99,6 +100,8 @@ export interface PendingMirrorDeliveryStateHolder {
 }
 
 export interface MirrorTurnHooks<TSubscription extends MirrorTurnStateHolder = MirrorTurnStateHolder> {
+  onTurnTerminal?: (subscription: TSubscription, record: BridgeMirrorRecord, turnState: BridgeMirrorTurnState) => void;
+  onGoalStatus?: (subscription: TSubscription, record: BridgeMirrorRecord, turnState: BridgeMirrorTurnState) => void;
   onTurnStarted?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
   onStreamText?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
   onHistoryCheckpoint?: (subscription: TSubscription, turnState: BridgeMirrorTurnState) => void;
@@ -378,9 +381,11 @@ export function finalizeMirrorTurn<TSubscription extends MirrorTurnStateHolder>(
     return null;
   }
   resetEmptyGoalLoopCount(subscription);
+  const inputMessageIds = (pendingTurn.historyItems || []).flatMap(item => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []);
 
   return {
     streamKey: pendingTurn.streamKey,
+    ...(inputMessageIds.length ? { inputMessageIds } : {}),
     ...(pendingTurn.concise !== undefined ? { concise: pendingTurn.concise } : {}),
     ...(pendingTurn.concise ? {
       userPrompt: conciseContextMetadata(pendingTurn).userPrompt,
@@ -456,6 +461,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         record.isError ? 'error' : 'completed',
         record.content || record.errorText,
       );
+      hooks.onTurnTerminal?.(subscription, record, pendingTurn);
       if (completed && record.isError) {
         completed.errorText = record.errorText || record.content || undefined;
       }
@@ -475,6 +481,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         isError ? 'error' : 'interrupted',
         isError ? record.errorText || record.content : undefined,
       );
+      hooks.onTurnTerminal?.(subscription, record, pendingTurn);
       if (interrupted && isError) {
         interrupted.errorText = record.errorText || record.content || undefined;
       }
@@ -506,6 +513,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
 
     if (record.type === 'goal_status') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
+      hooks.onGoalStatus?.(subscription, record, pendingTurn);
       applyUnifiedTurnGoalStatus(pendingTurn, {
         status: record.goalStatus || 'active',
         objective: record.goalObjective || record.content || '',

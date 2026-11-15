@@ -66,6 +66,7 @@ export function readMirrorDeliverableRecords(
   let deliverableRecords: BridgeMirrorRecord[] = [];
   let unknownKinds: string[] = [];
   let recoveredStateRecords: BridgeMirrorRecord[] = [];
+  let notificationRecoveryRecords: BridgeMirrorRecord[] | undefined;
   let reset = false;
 
   const requiresFullRecover = !subscription.cursor.initialized
@@ -92,6 +93,7 @@ export function readMirrorDeliverableRecords(
       [],
       subscription.threadId,
     );
+    notificationRecoveryRecords = fullDelta.records;
     const delta = reconcileBridgeMirrorCursor(
       subscription.cursor,
       fullDelta.records,
@@ -171,6 +173,7 @@ export function readMirrorDeliverableRecords(
     records: deliverableRecords,
     reset,
     recoveredStateRecords,
+    notificationRecoveryRecords,
     unknownKinds,
   };
 }

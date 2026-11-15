@@ -49,7 +49,7 @@ describe('concise mirror delivery', () => {
     return { adapter, controller, subscription, consume, completed, setEnabled: (value: boolean) => { enabled = value; } };
   }
 
-  it('notifies only after successful completion, not stopped, failed or active-goal turns', async () => {
+  it('forwards successful completions including active goals to the notification policy', async () => {
     const { controller, subscription, consume, completed } = setup();
     for (const status of ['interrupted', 'error', 'completed'] as const) {
       consume({ type: 'task_started' }, { role: 'user', content: status });
@@ -60,7 +60,7 @@ describe('concise mirror delivery', () => {
     }
     consume({ type: 'task_started' }, { role: 'user', content: 'goal' }, { type: 'goal_status', goalStatus: 'active' });
     await controller.deliverMirrorTurns(subscription, consume({ type: 'task_complete', content: 'still working' }));
-    assert.equal(completed.length, 1);
+    assert.equal(completed.length, 2);
   });
 
   it('binds consumed input before streaming and retains a terminal-only answer and fork checkpoint in full mode', async () => {
