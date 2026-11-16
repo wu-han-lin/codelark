@@ -52,16 +52,26 @@ export function createCodexForkSnapshot(prefix: string, sourceThreadId: string):
 
 /** Codex rewrites timestamps/ordinals when forking, while retaining native record payloads. */
 export function remapCodexForkSignatures(sourceThreadId: string, forkThreadId: string, signatures: string[]): Map<string, string> {
+  if (signatures.length === 0) return new Map();
   const source = getCodexSessionByThreadId(sourceThreadId);
   const fork = getCodexSessionByThreadId(forkThreadId);
   if (!source || !fork) throw new Error('找不到分叉卡片的原生历史');
-  const records = (file: string) => {
+  const records = (file: string, stopAfter?: string[]) => {
     const raw = fs.readFileSync(file, 'utf8');
-    return raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n').filter(line => line.trim()).map(line => ({
-      signature: crypto.createHash('sha1').update(line.trim()).digest('hex'), record: JSON.parse(line),
-    }));
+    const remaining = new Set(stopAfter);
+    const result: { signature: string; record: { type?: string; payload?: unknown } }[] = [];
+    for (const line of raw.slice(0, raw.lastIndexOf('\n') + 1).split('\n')) {
+      if (!line.trim()) continue;
+      const signature = crypto.createHash('sha1').update(line.trim()).digest('hex');
+      result.push({ signature, record: JSON.parse(line) });
+      remaining.delete(signature);
+      // The source may keep running; records after the inherited boundaries
+      // cannot affect this fork and may contain an unrelated damaged write.
+      if (stopAfter && remaining.size === 0) break;
+    }
+    return result;
   };
-  const sourceRecords = records(source.filePath);
+  const sourceRecords = records(source.filePath, signatures);
   const forkRecords = records(fork.filePath);
   const mapped = new Map<string, string>();
   for (const signature of new Set(signatures)) {

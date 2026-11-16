@@ -190,13 +190,13 @@ export function hasCodexTuiInputPrompt(screenText: string): boolean {
   // capture-pane includes scrollback, so only inspect the latest Codex screen.
   const currentScreen = normalized.slice(Math.max(0, normalized.lastIndexOf('OpenAI Codex')));
   if (/\bmodel:\s*loading\b|(?:^|\n)\s*Resuming session(?:…|\.{3})\s*(?:\n|$)/iu.test(currentScreen)) return false;
-  const inputStart = normalized.lastIndexOf('›');
+  const inputStart = Math.max(normalized.lastIndexOf('›'), normalized.lastIndexOf('»'));
   if (/(?:Username|Password) for ['"][^'"\r\n]+['"]:\s*(?:\n|$)/u.test(normalized.slice(Math.max(0, inputStart)))) return false;
   return normalized.split('\n').some((line) => {
     // Codex keeps the unicode input chevron on compact/working screens even
     // after the title and shortcut hints scroll out of capture-pane history.
     // Do not accept a plain ASCII shell prompt here.
-    const match = line.match(/^\s*›\s*(.*)$/u);
+    const match = line.match(/^\s*[›»]\s*(.*)$/u);
     if (!match) return false;
     const content = match[1].trimStart();
     return !/^\d+[.)]\s/u.test(content);
@@ -343,7 +343,7 @@ function inferSelectionPromptKind(
 function hasCodexTuiSelectionPromptCursor(tail: string): boolean {
   return tail
     .split('\n')
-    .some((line) => /^\s*[›❯>▸➜→]\s*1\.\s+/u.test(line));
+    .some((line) => /^\s*[›»❯>▸➜→]\s*1\.\s+/u.test(line));
 }
 
 function hasClaudeCodeTuiSelectionPromptCursor(tail: string): boolean {
@@ -372,7 +372,7 @@ type ParsedSelectionBlock = {
 };
 
 function parseSelectionLine(rawLine: string): ParsedSelectionLine | null {
-  const match = rawLine.match(/^\s*([›❯>▸➜→*•])?\s*(?:(\d+)[.)]\s*)?(.+?)\s*$/u);
+  const match = rawLine.match(/^\s*([›»❯>▸➜→*•])?\s*(?:(\d+)[.)]\s*)?(.+?)\s*$/u);
   if (!match) return null;
   const label = match[3].trim();
   if (!label) return null;
@@ -386,6 +386,7 @@ function parseSelectionLine(rawLine: string): ParsedSelectionLine | null {
 
 function isSelectedSelectionLine(line: ParsedSelectionLine): boolean {
   return line.marker === '›'
+    || line.marker === '»'
     || line.marker === '❯'
     || line.marker === '>'
     || line.marker === '▸'
@@ -456,9 +457,9 @@ function codexSelectionSurface(tail: string): string {
   if (footer < 0) return tail;
   const header = lines.findLastIndex((line, index) => index < footer && /^\s+Replace goal\?\s*$/.test(line));
   if (header < 0 || footer - header > 15) return tail;
-  const selected = lines.slice(header, footer).find((line) => /^\s+›\s*\d+[.)]\s+(?:Replace current goal|Cancel)\b/.test(line));
+  const selected = lines.slice(header, footer).find((line) => /^\s+[›»]\s*\d+[.)]\s+(?:Replace current goal|Cancel)\b/.test(line));
   if (!selected) return tail;
-  const column = selected.indexOf('›');
+  const column = selected.search(/[›»]/u);
   return lines.slice(header, footer + 1).map((line) => line.slice(column)).join('\n');
 }
 
@@ -498,7 +499,7 @@ export function parseCodexTuiSelectionPrompt(screenText: string): CodexTuiSelect
   const lines = tail.split('\n');
   const selectionBlock = extractCurrentSelectionBlock(lines);
   const selectionLines = selectionBlock.lines;
-  const hasGenericSelectionAnchor = selectionLines.some((line) => (line.marker === '›' || line.marker === '❯') && line.number === 1);
+  const hasGenericSelectionAnchor = selectionLines.some((line) => (line.marker === '›' || line.marker === '»' || line.marker === '❯') && line.number === 1);
   const forceGenericSelection = selectionLines.some((line) => line.marker === '❯' && line.number === 1);
   const hasGoalSelectionAnchor = selectionLines.some((line) => normalizeSelectionChoice(line.label) === 'replace_current_goal');
   for (const selectionLine of selectionLines) {
@@ -536,9 +537,9 @@ export function parseCodexTuiSelectionPrompt(screenText: string): CodexTuiSelect
     .map((line) => line.rawLine.trimEnd())
     .filter((line) => (
       /Update available|Release notes|^\s*(?:Allow|Do you want|Would you like|Codex wants)/i.test(line)
-      || Boolean(line.match(/^\s*[›❯>▸➜→*•]?\s*(?:\d+[.)]\s*)?(?:Update now|Skip|Replace current goal|Cancel|Yes|No)\b/i))
+      || Boolean(line.match(/^\s*[›»❯>▸➜→*•]?\s*(?:\d+[.)]\s*)?(?:Update now|Skip|Replace current goal|Cancel|Yes|No)\b/i))
       || ((kind === 'generic' || kind === 'model_migration')
-        && Boolean(line.match(/^\s*[›❯>▸➜→*•]?\s*\d+[.)]\s+/u)))
+        && Boolean(line.match(/^\s*[›»❯>▸➜→*•]?\s*\d+[.)]\s+/u)))
     ))
     .slice(-8);
   const summary = trimBlankSummaryEdges([...summaryContextLines, ...summaryLines]).join('\n')

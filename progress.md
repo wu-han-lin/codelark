@@ -1,5 +1,16 @@
 # 开发进度
 
+## Codex 启动及 Fork 修复（2026-11-17，已发布）
+
+- Codex TUI 新输入符 `»` 不再被误判为启动未就绪，同时兼容旧 `›`；提交前稳定等待、菜单识别和错误正文边界保持一致，登录和加载仍不会判为就绪。
+- Fork 卡片边界映射只读取原会话到所需边界，避免后续损坏 JSONL 阻断已成功创建的分支。边界内损坏、缺失或不唯一仍明确失败，不修改原始历史。
+- 真实故障原记录回放已通过：源 thread 后续第 8960 行的 JSON 截断不影响已选边界；已有分支的 5 个卡片边界唯一映射成功。最终 typecheck/build 及完整回归 2235 pass、6 skip、0 fail。
+- dev-debug 真实 Codex 启动、关闭专属测试终端后恢复同 thread、公开 /fork 及分支续聊均通过；用户身份读回源群两张结束卡、分支转发历史及新回复。公开 relay 测试不冒充真人 WebSocket 入站。
+- 01:31 标准 `bash scripts/hot-update-bridge.sh --skip-tests` 重启正式 Bridge，无 pull，复用同批完整回归。PID 1342019，61 个绑定、64 个 runtime 及原有 70 个 pane 保留；其他 Bridge 未被该次更新重启。非交互 `node dist/cli.mjs run` 恢复工作台并复用 Bridge，4781 HTTP200；两个启动入口均指向当前 worktree。
+- 真实故障分支收到用户新输入 om_x100b6087ada524a4b3a7dd6159064fb，01:32:39 开始恢复、01:32:40.987 恢复成功，01:32:41.987 输入提交成功；现场仍为 `»` 提示符且正在执行用户请求。未代用户重发任务正文，原 thread 保留。
+- 已向现有分支群 oc_5f4861f5693dcbe1e8ba05c4f99ef4ef 补传 11/11 条历史并逐条回读，5 个卡片 checkpoint 同步保存，未创建替代群。两个专属测试群已解散并由用户身份回读 dissolved，测试绑定/session 和终端已清理；dev 原有 11 个绑定/runtime 不变。
+- 更新日志 /home/tiger/.codelark/logs/hot-update-20261117-013143.log，运行日志 /home/tiger/.codelark/logs/bridge.log；验收、补传及清理证据保存在本 worktree 的 .agent/。本地提交，不 push/merge。
+
 ## Bridge 完成通知策略（2026-11-15，已发布）
 
 - 通知按 Bridge 已接受且本轮实际消费的飞书输入 ID 决定；自动轮次只更新卡片，真人追加保留完成艾特。多个发言人在同轮合并通知。

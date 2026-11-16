@@ -97,7 +97,7 @@ export function extractCodexTuiErrorMessages(screenText: string): string[] {
       && !(looksStructured && isCompleteJson(fragments.join('')))
     ) {
       const continuation = (lines[continuationIndex] || '').trim();
-      if (!continuation || /^[■›•●◦·╭╰│]/u.test(continuation)) break;
+      if (!continuation || /^[■›»•●◦·╭╰│]/u.test(continuation)) break;
       fragments.push(continuation);
       if (fragments.length === 1) {
         looksStructured = /^(?:\{|\[)/u.test(fragments[0] || '');
