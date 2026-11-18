@@ -2064,6 +2064,35 @@ describe('command-dispatch', () => {
     assert.match(sent[0] || '', /Agent.*\/\/goal.*\/goal/s);
   });
 
+  it('saves the Codex context window from the session card and restores inheritance', async () => {
+    const store = initTestContext();
+    const sent: any[] = [];
+    const adapter = createGroupCapableAdapter({ sent });
+    const address = { channelType: 'feishu', chatId: 'chat-context-window', chatKind: 'group' as const };
+    const binding = router.createBinding(address, '/tmp/current-card');
+    const scope = { kind: 'session' as const, sessionId: binding.bridgeSessionId };
+    const deps = { getActiveTask: () => undefined, diagnoseSessionHealth: async () => null, diagnoseAllActiveSessions: async () => [] };
+    for (const [value, customText, expected] of [
+      ['custom', '387654', 387654],
+      ['262144', '387654', 262144],
+      ['524288', '', 524288],
+      ['1048576', '', 1048576],
+      ['clk:config:inherit', '387654', undefined],
+    ] as const) {
+      await handleBridgeCommand(adapter, {
+        address, text: '/current-config', messageId: 'save-' + value,
+        raw: { event: { action: { form_value: { cdx_ctx: value, cdx_ctx_custom: customText } } } },
+      } as any, '/current-config codex', deps);
+      const config = createConfigService({ migrate: false, env: {} }).snapshot(scope).config;
+      assert.equal(config.runtime.codex.contextWindow, expected);
+      const input = sent.at(-1)?.richCard?.form?.extraInputs?.find((i: any) => i.formName === 'cdx_ctx_custom');
+      assert.equal(input?.defaultValue, value === 'custom' ? customText : '');
+      const select = sent.at(-1)?.richCard?.form?.selects?.find((s: any) => s.formName === 'cdx_ctx');
+      assert.equal(select?.selectedCallbackData, value);
+      assert.deepEqual(select.options.map((o: any) => o.callbackData), ['clk:config:inherit', '262144', '524288', '1048576', 'custom']);
+    }
+  });
+
   it('renders /currnet as a green current-session card and saves name through the config form', async () => {
     const store = initTestContext();
     const sent: any[] = [];
@@ -2128,6 +2157,7 @@ describe('command-dispatch', () => {
       'defaultProvider',
       'codexSandboxMode',
       'codexNetworkAccess',
+      'codexContextWindow',
       'codexReasoningEffort',
     ]);
     assert.deepEqual(card?.form?.selects?.map((select) => select.label), [
@@ -2135,6 +2165,7 @@ describe('command-dispatch', () => {
       'Provider（运行方式） (runtime.codex.provider)',
       '文件系统权限 (runtime.codex.sandbox_mode)',
       '网络访问 (runtime.codex.network_access)',
+      '上下文窗口（tokens） (runtime.codex.context_window)',
       '思考级别 (runtime.codex.reasoning_effort)',
     ]);
     assert.equal(card?.form?.extraInputs?.some((input) => input.elementId === 'clk_cwd'), false);
@@ -6700,11 +6731,11 @@ enabled = true
     );
     assert.deepEqual(
       sent.at(-1)?.richCard?.form?.extraInputs?.map((input: any) => input.elementId),
-      ['defaultModel'],
+      ['defaultModel', 'codexContextWindow'],
     );
     assert.deepEqual(
       sent.at(-1)?.richCard?.form?.extraInputs?.map((input: any) => input.formName),
-      ['cdx_model'],
+      ['cdx_model', 'cdx_ctx'],
     );
 
     await handleBridgeCommand(

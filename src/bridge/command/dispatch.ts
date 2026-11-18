@@ -431,8 +431,12 @@ async function handleCurrentConfigFormCommand(options: {
     return { response: '配置未保存：话题的 @ 规则跟随所属群。请刷新 /current，或使用 /require-at on|off 修改整个群的规则。' };
   }
   for (const definition of definitions) {
-    const rawValue = currentSettingFormValue(formValue, definition);
+    let rawValue = currentSettingFormValue(formValue, definition);
     if (rawValue === undefined) continue;
+    if (definition.key === 'codexContextWindow' && rawValue === 'custom') {
+      rawValue = normalizeFormString(formValue.cdx_ctx_custom);
+      if (!/^\d+$/.test(rawValue)) return { response: '配置未保存：请在自定义窗口中填写大于 1 的整数（tokens）。' };
+    }
     const configPath = settingConfigPath(definition);
     if (cursorModelConfiguration === 'external'
       && (configPath === 'runtime.cursor.model' || configPath === 'runtime.cursor.reasoningEffort')) {
@@ -450,7 +454,8 @@ async function handleCurrentConfigFormCommand(options: {
       continue;
     }
     const currentValue = definition.read(currentConfig);
-    if (rawValue === (currentValue === '-' || currentValue === 'auto' ? '' : currentValue)) continue;
+    const pinInheritedWindow = definition.key === 'codexContextWindow' && service.resolve(configPath, scope).source !== 'session';
+    if (!pinInheritedWindow && rawValue === (currentValue === '-' || currentValue === 'auto' ? '' : currentValue)) continue;
     const written = definition.write(rawValue, currentConfig);
     if (!written.ok) return { response: `配置未保存：${definition.tomlPath} ${written.message}\n\n用法：${definition.usage}` };
     mergePatch(patch, written.patch);

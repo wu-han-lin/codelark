@@ -851,6 +851,7 @@ describe('codex-tmux-provider', () => {
         networkAccessEnabled: true,
         modelReasoningEffort: 'high',
         workingDirectory: '/tmp/work',
+        contextWindow: 1_000_000,
         permissionMode: 'acceptEdits',
         skipGitRepoCheck: true,
       }, ['/tmp/a.png']);
@@ -865,6 +866,8 @@ describe('codex-tmux-provider', () => {
       ]);
       assert.equal(args.includes('--skip-git-repo-check'), false);
       assert.ok(args.includes('skip_git_repo_check=true'));
+      assert.ok(args.includes('model_context_window=1000000'));
+      assert.ok(args.includes('model_auto_compact_token_limit=900000'));
       assert.ok(args.includes('sandbox_workspace_write.network_access=true'));
       assert.ok(args.includes('model_reasoning_effort="high"'));
       assert.ok(args.includes('openai_base_url="https://codex.example.test/v1"'));

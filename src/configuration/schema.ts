@@ -41,6 +41,7 @@ export const codexConfigSchema = z.object({
   skipGitRepoCheck: z.boolean(),
   sandboxMode: sandboxModeSchema,
   networkAccess: z.boolean(),
+  contextWindow: z.number().int().min(2).safe().optional(),
   reasoningEffort: reasoningEffortSchema,
 });
 
@@ -191,6 +192,7 @@ export function tomlToConfigPatch(raw: unknown): ConfigPatch {
     ['skipGitRepoCheck', 'skip_git_repo_check'],
     ['sandboxMode', 'sandbox_mode'],
     ['networkAccess', 'network_access'],
+    ['contextWindow', 'context_window'],
     ['reasoningEffort', 'reasoning_effort'],
   ]);
   if (Object.keys(codexPatch).length > 0) runtimePatch.codex = codexPatch;
@@ -287,6 +289,7 @@ export function configToTomlShape(config: ConfigPatch): Record<string, unknown> 
         ...(config.runtime.codex.skipGitRepoCheck !== undefined ? { skip_git_repo_check: config.runtime.codex.skipGitRepoCheck } : {}),
         ...(config.runtime.codex.sandboxMode !== undefined ? { sandbox_mode: config.runtime.codex.sandboxMode } : {}),
         ...(config.runtime.codex.networkAccess !== undefined ? { network_access: config.runtime.codex.networkAccess } : {}),
+        ...(config.runtime.codex.contextWindow !== undefined ? { context_window: config.runtime.codex.contextWindow } : {}),
         ...(config.runtime.codex.reasoningEffort !== undefined ? { reasoning_effort: config.runtime.codex.reasoningEffort } : {}),
       } } : {}),
       ...(config.runtime.claude ? { claude: {

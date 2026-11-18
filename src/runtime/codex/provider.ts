@@ -8,6 +8,7 @@
  * a clear error if the package is missing from the current installation.
  */
 
+import { codexWindowConfig } from './context-window.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -310,8 +311,8 @@ export class CodexProvider implements LLMProvider {
   /**
    * Lazily load the Codex SDK. Throws a clear error if the installation is incomplete.
    */
-  private async ensureSDK(): Promise<{ sdk: CodexModule; codex: CodexInstance }> {
-    if (this.sdk && this.codex) {
+  private async ensureSDK(contextWindow?: number): Promise<{ sdk: CodexModule; codex: CodexInstance }> {
+    if (this.sdk && this.codex && contextWindow === undefined) {
       return { sdk: this.sdk, codex: this.codex };
     }
 
@@ -332,13 +333,15 @@ export class CodexProvider implements LLMProvider {
     const baseUrl = process.env.CODELARK_CODEX_BASE_URL || undefined;
 
     const CodexClass = this.sdk.Codex;
-    this.codex = new CodexClass({
+    const codex = new CodexClass({
+      ...(contextWindow === undefined ? {} : { config: codexWindowConfig(contextWindow) }),
       env: buildCodexChildEnv(),
       ...(apiKey ? { apiKey } : {}),
       ...(baseUrl ? { baseUrl } : {}),
     });
 
-    return { sdk: this.sdk, codex: this.codex };
+    if (contextWindow === undefined) this.codex = codex;
+    return { sdk: this.sdk, codex };
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
@@ -350,7 +353,7 @@ export class CodexProvider implements LLMProvider {
         (async () => {
           const tempFiles: string[] = [];
           try {
-            const { codex } = await self.ensureSDK();
+            const { codex } = await self.ensureSDK(params.contextWindow);
 
             // Resolve or create thread
             const inMemoryThreadId = self.threadIds.get(params.sessionId);

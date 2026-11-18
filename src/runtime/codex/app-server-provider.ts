@@ -1,3 +1,4 @@
+import { codexWindowConfig } from './context-window.js';
 import fs from 'node:fs';
 import type { LLMProvider, StreamChatParams, BridgeMirrorRecord } from '../contracts.js';
 import { sseEvent } from '../sse.js';
@@ -13,6 +14,7 @@ export function appServerThreadOptions(params: StreamChatParams) {
     approvalPolicy: params.codexMode === 'yolo' || params.permissionMode === 'never' ? 'never' : 'on-request',
     developerInstructions: params.systemPrompt,
     config: {
+      ...codexWindowConfig(params.contextWindow),
       ...(params.modelReasoningEffort ? { model_reasoning_effort: params.modelReasoningEffort } : {}),
       ...(params.networkAccessEnabled !== undefined ? { 'sandbox_workspace_write.network_access': params.networkAccessEnabled } : {}),
     },

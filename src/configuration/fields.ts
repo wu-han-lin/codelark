@@ -242,6 +242,13 @@ export const configFields = [
     defaultWriteScope: 'channel',
   },
   {
+    path: 'runtime.codex.contextWindow',
+    tomlPath: 'runtime.codex.context_window',
+    scopes: sessionScopes,
+    schema: z.number().int().min(2).safe(),
+    defaultWriteScope: 'session',
+  },
+  {
     path: 'runtime.codex.reasoningEffort',
     tomlPath: 'runtime.codex.reasoning_effort',
     scopes: sessionScopes,

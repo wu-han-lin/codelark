@@ -1,3 +1,4 @@
+import { codexWindowArgs } from './context-window.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -863,6 +864,7 @@ export function buildCodexTuiArgs(params: StreamChatParams, imagePaths: string[]
   if (!yoloMode) {
     args.push('--ask-for-approval', toApprovalPolicy(params.permissionMode));
   }
+  args.push(...codexWindowArgs(params.contextWindow));
   if (modelReasoningEffort) {
     args.push('--config', `model_reasoning_effort="${modelReasoningEffort}"`);
   }

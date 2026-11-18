@@ -790,6 +790,7 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
       mode,
       sandboxMode,
       networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort,
       skipGitRepoCheck,
     });
@@ -817,6 +818,7 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
       model: resolveCodexInvocationModel(binding, session, { resuming: true }),
       sandboxMode,
       networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort,
       skipGitRepoCheck,
       codexMode: mode === 'yolo' ? 'yolo' : 'normal',

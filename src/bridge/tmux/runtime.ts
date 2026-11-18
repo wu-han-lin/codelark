@@ -65,6 +65,7 @@ export interface StartCodexResumeTmuxSessionParams {
   model?: string;
   sandboxMode?: StreamChatParams['sandboxMode'];
   networkAccessEnabled?: boolean;
+  contextWindow?: number;
   modelReasoningEffort?: StreamChatParams['modelReasoningEffort'];
   skipGitRepoCheck?: boolean;
   codexMode?: StreamChatParams['codexMode'];
@@ -352,6 +353,7 @@ export function buildCodexResumeTmuxCommand(params: StartCodexResumeTmuxSessionP
     forceModel: Boolean(params.model),
     sandboxMode: params.sandboxMode,
     networkAccessEnabled: params.networkAccessEnabled,
+    contextWindow: params.contextWindow,
     modelReasoningEffort: params.modelReasoningEffort,
     skipGitRepoCheck: params.skipGitRepoCheck,
     workingDirectory: params.workingDirectory,
