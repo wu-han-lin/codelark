@@ -4,7 +4,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { CodexAppServerLifecycle, type AppServerSubmission } from '../../../../runtime/codex/app-server-lifecycle.js';
 import { AppServerRpcError, CodexAppServerClient, isCodexActiveWriterError, isUnsupportedAppServerMethod } from '../../../../runtime/codex/app-server-client.js';
-import type { AppServerThread, AppServerTurn } from '../../../../runtime/codex/app-server-events.js';
+import {
+  APP_SERVER_MIRROR_TOOL_TEXT_LIMIT,
+  type AppServerThread,
+  type AppServerTurn,
+} from '../../../../runtime/codex/app-server-events.js';
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 200; i++) { if (check()) return; await delay(5); }
@@ -26,7 +30,30 @@ async function fixture(t: TestContext) {
       const m = JSON.parse(String(data)); received.push(m);
       if (handler?.(m, s)) return;
       if (m.method === 'initialize') respond(m, { codexHome: '/fixture', userAgent: 'old fixture' });
-      if (['thread/start', 'thread/resume', 'thread/read'].includes(m.method)) respond(m, { thread });
+      if (m.method === 'thread/start') respond(m, { thread });
+      if (m.method === 'thread/resume') {
+        const turns = thread.turns || [];
+        const latest = turns.at(-1);
+        const summary = latest && {
+          ...latest,
+          items: [
+            latest.items?.find((item) => item.type === 'userMessage'),
+            [...(latest.items || [])].reverse().find((item) => item.type === 'agentMessage'),
+          ].filter(Boolean),
+        };
+        respond(m, {
+          thread: { ...thread, turns: m.params.excludeTurns ? [] : turns },
+          ...(m.params.initialTurnsPage ? { initialTurnsPage: { data: summary ? [summary] : [] } } : {}),
+        });
+      }
+      if (m.method === 'thread/read') respond(m, { thread });
+      if (m.method === 'thread/items/list') {
+        const entries = (thread.turns || []).flatMap((turn) =>
+          !m.params.turnId || turn.id === m.params.turnId ? (turn.items || []).map((item) => ({ turnId: turn.id, item })) : []).reverse();
+        const offset = Number(m.params.cursor || 0);
+        const data = entries.slice(offset, offset + m.params.limit);
+        respond(m, { data, nextCursor: offset + data.length < entries.length ? String(offset + data.length) : null });
+      }
       if (m.method === 'thread/unsubscribe') respond(m, {});
       if (m.method === 'turn/start') {
         const turn: AppServerTurn = { id: `turn-${thread.turns!.length}`, status: 'inProgress', items: [] };
@@ -41,17 +68,89 @@ async function fixture(t: TestContext) {
       if (m.method === 'turn/interrupt') respond(m, {});
     });
   });
-  let persisted: AppServerSubmission | undefined;
+  const persisted = new Map<string, AppServerSubmission>();
   const runtime = new CodexAppServerLifecycle(`ws://127.0.0.1:${address.port}`, {
     connect: () => CodexAppServerClient.connect(`ws://127.0.0.1:${address.port}`, 200),
-    loadSubmission: () => persisted,
-    saveSubmission: (_, value) => { persisted = value; },
+    loadSubmission: (id) => persisted.get(id),
+    saveSubmission: (id, value) => { if (value) persisted.set(id, value); else persisted.delete(id); },
   });
   t.after(async () => { runtime.close(); for (const client of wss.clients) client.terminate(); await new Promise<void>((resolve) => wss.close(() => resolve())); });
   await runtime.ensureThread();
-  return { runtime, thread, received, send, respond, persisted: () => persisted, socket: () => socket, handle: (fn: typeof handler) => { handler = fn; } };
+  return { runtime, thread, received, send, respond, persisted: () => persisted.get('thread'), socket: () => socket, handle: (fn: typeof handler) => { handler = fn; } };
 }
 const text = [{ type: 'text' as const, text: 'hello' }];
+
+test('a failed turn with systemError accepts one new input before and after reconnect', async (t) => {
+  const f = await fixture(t);
+  const first = await f.runtime.submit('thread', text);
+  const fail = async (turnId: string) => {
+    const turn = f.thread.turns!.find((entry) => entry.id === turnId)!;
+    turn.status = 'failed';
+    turn.error = { message: 'exceeded retry limit, last status: 429 Too Many Requests' };
+    f.thread.status = { type: 'systemError' };
+    f.send('turn/completed', { turn });
+    f.send('thread/status/changed', { status: f.thread.status });
+    await until(() => f.runtime.recordsAfter('thread').records.some((r) => r.turnId === turnId && r.type === 'task_complete' && r.isError));
+  };
+  await fail(first);
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle');
+  const second = await f.runtime.submit('thread', [{ type: 'text', text: 'new request after failure' }]);
+  assert.notEqual(second, first);
+  await fail(second);
+  const cursor = f.runtime.recordsAfter('thread').cursor;
+  f.socket().close();
+  await until(() => f.runtime.snapshot('thread').connection === 'disconnected');
+  await f.runtime.connect();
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle');
+  assert.equal(await f.runtime.interrupt('thread'), false, 'a failed turn is already stopped');
+  assert.equal(f.runtime.recordsAfter('thread', cursor).records.length, 0, 'do not replay failed history');
+  await f.runtime.detach('thread');
+  await f.runtime.ensureThread({ threadId: 'thread' });
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle', 'cold attachment after Bridge restart also recovers');
+  assert.equal(f.runtime.recordsAfter('thread').records.length, 0, 'cold attachment must not replay history');
+  const third = await f.runtime.submit('thread', [{ type: 'text', text: 'new request after reconnect' }]);
+  assert.notEqual(third, second);
+  assert.equal(f.received.filter((m) => m.method === 'turn/start').length, 3);
+  assert.equal(f.received.filter((m) => m.method === 'turn/steer' || m.method === 'turn/interrupt').length, 0);
+});
+
+test('systemError does not finish an observed turn, while unknown activity still blocks input', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  f.send('thread/status/changed', { status: { type: 'systemError' } });
+  await until(() => f.runtime.snapshot('thread').activity === 'unknown');
+  assert.equal(f.runtime.snapshot('thread').turnId, turnId);
+  assert(!f.runtime.recordsAfter('thread').records.some((r) => r.type === 'task_complete'));
+  f.thread.turns![0]!.status = 'failed';
+  f.thread.status = { type: 'systemError' };
+  f.send('turn/completed', { turn: f.thread.turns![0] });
+  await until(() => f.runtime.snapshot('thread').activity === 'idle');
+  for (const type of ['active', 'notLoaded']) {
+    f.thread.status = { type };
+    await f.runtime.refresh('thread');
+    await assert.rejects(f.runtime.submit('thread', text), /尚未确认线程状态/);
+  }
+  assert.equal(f.received.filter((m) => m.method === 'turn/start' || m.method === 'turn/steer').length, 1);
+  f.handle((m) => {
+    if (m.method !== 'thread/resume') return false;
+    f.respond(m, { thread: { id: 'thread', status: { type: 'systemError' } } });
+    return true;
+  });
+  await f.runtime.refresh('thread');
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle', 'status-only resume also distinguishes stopped-with-error from unknown');
+});
+
+test('manual inputs cannot replace a platform reply target, including legacy persisted origins', async (t) => {
+  const f = await fixture(t);
+  const origin = { channelType: 'feishu', chatId: 'oc_group', messageId: 'om_origin', rootMessageId: 'om_origin' };
+  const turn = await f.runtime.submit('thread', text, {}, origin);
+  await f.runtime.submit('thread', text, {}, { ...origin, messageId: 'manual:job', rootMessageId: 'manual:job' });
+  assert.deepEqual(f.runtime.replyTarget('thread', turn), origin);
+  const restored = new CodexAppServerLifecycle('ws://127.0.0.1:1', {
+    loadReplyTargets: () => ({ [turn]: { ...origin, messageId: 'manual:legacy' } }),
+  });
+  try { assert.equal(restored.replyTarget('thread', turn), undefined); } finally { restored.close(); }
+});
 
 test('connection snapshot is read-only before the first thread and exposes a failed handshake', async () => {
   let calls = 0;
@@ -106,14 +205,96 @@ test('completion before start response never resurrects an active turn or drops 
   assert(f.runtime.recordsAfter('thread').records.some((r) => r.content === 'finished'));
 });
 
-test('paginated Desktop without list_turns can stop an active turn and safely stop again when idle', async (t) => {
+test('large live command output stays bounded in lifecycle memory and mirror records', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  const item = {
+    id: 'large-command',
+    type: 'commandExecution',
+    command: 'produce a large diagnostic stream',
+    status: 'inProgress',
+    aggregatedOutput: '',
+  };
+  f.send('item/started', { turnId, item });
+  const chunk = 'x'.repeat(APP_SERVER_MIRROR_TOOL_TEXT_LIMIT);
+  for (let index = 0; index < 2; index += 1) {
+    f.send('item/commandExecution/outputDelta', { turnId, itemId: item.id, delta: chunk });
+  }
+
+  await until(() => f.runtime.recordsAfter('thread').records.some((record) => (
+    record.type === 'tool_started' && record.toolId === item.id && record.content.includes('CodeLark')
+  )));
+  const running = f.runtime.recordsAfter('thread').records.find((record) => (
+    record.type === 'tool_started' && record.toolId === item.id
+  ));
+  assert(running);
+  assert(running.content.length <= APP_SERVER_MIRROR_TOOL_TEXT_LIMIT);
+  assert.match(running.content, /CodeLark.*省略/u);
+  const saturatedCursor = f.runtime.recordsAfter('thread').cursor;
+  for (let index = 0; index < 6; index += 1) {
+    f.send('item/commandExecution/outputDelta', { turnId, itemId: item.id, delta: chunk });
+  }
+  await delay(20);
+  assert.deepEqual(
+    f.runtime.recordsAfter('thread', saturatedCursor).records,
+    [],
+    'additional output after the retained prefix must not churn mirror revisions',
+  );
+
+  const completedItem = {
+    ...item,
+    status: 'completed',
+    exitCode: 0,
+    aggregatedOutput: 'y'.repeat(APP_SERVER_MIRROR_TOOL_TEXT_LIMIT * 8),
+  };
+  f.send('item/completed', { turnId, item: completedItem });
+  f.send('turn/completed', {
+    turn: { id: turnId, status: 'completed', items: [completedItem] },
+  });
+  await until(() => f.runtime.snapshot('thread').activity === 'idle');
+
+  const finished = f.runtime.recordsAfter('thread').records.find((record) => (
+    record.type === 'tool_finished' && record.toolId === item.id
+  ));
+  assert(finished);
+  assert(finished.content.length <= APP_SERVER_MIRROR_TOOL_TEXT_LIMIT);
+  assert.match(finished.content, /CodeLark.*省略/u);
+
+  const state = (f.runtime as any).threads.get('thread');
+  assert.equal(state.items.size, 0, 'terminal turns must release item snapshots');
+  assert.equal(state.turns.get(turnId)?.items, undefined, 'turn status must not retain a second copy of tool outputs');
+});
+
+test('active file changes remain available to approval cards and are released at turn completion', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  const fileChange = {
+    id: 'approval-change',
+    type: 'fileChange',
+    status: 'inProgress',
+    changes: [{ path: 'src/app.ts', kind: { type: 'update' }, diff: '@@\n-old\n+new' }],
+  };
+
+  f.send('item/started', { turnId, item: fileChange });
+  await until(() => f.runtime.item('thread', turnId, fileChange.id)?.type === 'fileChange');
+  assert.deepEqual(f.runtime.item('thread', turnId, fileChange.id)?.changes, fileChange.changes);
+
+  f.send('turn/completed', { turn: { id: turnId, status: 'completed', items: [fileChange] } });
+  await until(() => f.runtime.snapshot('thread').activity === 'idle');
+  assert.equal(f.runtime.item('thread', turnId, fileChange.id), undefined);
+});
+
+test('bounded resume can stop an active turn and safely stop again when idle', async (t) => {
   const f = await fixture(t);
   const turnId = await f.runtime.submit('thread', text);
   let active = true;
-  f.handle((m, socket) => {
-    if (m.method !== 'thread/read') return false;
-    if (m.params.includeTurns) socket.send(JSON.stringify({ id: m.id, error: { code: -32601, message: 'list_turns is not supported yet' } }));
-    else f.respond(m, { thread: { id: 'thread', status: { type: active ? 'active' : 'idle' } } });
+  f.handle((m) => {
+    if (m.method !== 'thread/resume') return false;
+    assert.equal(m.params.excludeTurns, true);
+    f.respond(m, {
+      thread: { id: 'thread', status: { type: active ? 'active' : 'idle' }, turns: [] },
+      initialTurnsPage: { data: active ? [{ id: turnId, status: 'inProgress', items: [] }] : [] },
+    });
     return true;
   });
   assert.equal(await f.runtime.interrupt('thread'), true);
@@ -124,7 +305,7 @@ test('paginated Desktop without list_turns can stop an active turn and safely st
   await until(() => f.runtime.snapshot('thread').activity === 'idle');
   assert.equal(await f.runtime.interrupt('thread'), false);
   assert.equal(f.received.filter(m => m.method === 'turn/interrupt').length, 1);
-  assert.equal(f.received.filter(m => m.method === 'thread/read' && m.params.includeTurns === false).length, 2);
+  assert.equal(f.received.filter(m => m.method === 'thread/resume' && m.params.excludeTurns === true).length, 2);
 });
 
 test('late item and plan events cannot revive a terminal turn', async (t) => {
@@ -217,6 +398,181 @@ test('no correlation evidence keeps unknown submission and prevents fallback/ret
   assert(f.persisted());
 });
 
+test('lost steer acknowledgement is recovered beyond the first user message and item page', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  let clientId = '';
+  f.handle((m, socket) => {
+    if (m.method !== 'turn/steer') return false;
+    clientId = m.params.clientUserMessageId;
+    f.thread.turns![0]!.items!.push({ id: 'accepted-steer', type: 'userMessage', clientId, content: m.params.input },
+      ...Array.from({ length: 60 }, (_, i) => ({ id: `tool-${i}`, type: 'commandExecution', command: 'echo working' })));
+    socket.close(); return true;
+  });
+  await assert.rejects(f.runtime.submit('thread', [{ type: 'text', text: 'append once' }]));
+  f.handle(undefined);
+  await f.runtime.connect();
+  await until(() => !f.persisted());
+  assert.equal(f.runtime.snapshot('thread').turnId, turnId);
+  const reads = f.received.filter(m => m.method === 'thread/items/list');
+  assert(reads.length > 1, 'walk continuation pages, not just the display summary');
+  assert(reads.every(m => m.params.turnId === turnId && m.params.limit <= 25));
+  assert(!f.runtime.recordsAfter('thread').records.some(r => r.content.includes('echo working')), 'reconciliation must not replay historical tools');
+  assert.equal(await f.runtime.submit('thread', text), turnId, 'a new input must work on the same thread');
+  assert.equal(f.received.filter(m => m.method === 'turn/steer' && m.params.clientUserMessageId === clientId).length, 1);
+});
+
+test('unrelated metadata before resume cannot hide a completed turn or replay a lost steer', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  let clientId = '';
+  f.handle((message, socket) => {
+    if (message.method === 'turn/steer') {
+      clientId = message.params.clientUserMessageId;
+      f.thread.status = { type: 'idle' };
+      f.thread.turns![0] = {
+        id: turnId,
+        status: 'completed',
+        items: [
+          ...(f.thread.turns![0]!.items || []),
+          { id: 'accepted-steer', type: 'userMessage', clientId, content: message.params.input },
+          { id: 'completed-answer', type: 'agentMessage', text: 'finished while disconnected' },
+        ],
+      };
+      socket.close();
+      return true;
+    }
+    if (message.method === 'thread/resume') {
+      // Codex 0.167 can emit optional metadata and an item update before the
+      // RPC response. Neither can make a later terminal snapshot regress.
+      f.send('thread/goal/cleared', {});
+      f.send('item/completed', {
+        turnId,
+        item: { id: 'late-progress', type: 'agentMessage', phase: 'commentary', text: 'finishing' },
+      });
+    }
+    return false;
+  });
+
+  await assert.rejects(f.runtime.submit('thread', [{ type: 'text', text: 'append exactly once' }]));
+  await f.runtime.connect();
+  await until(() => !f.persisted());
+
+  assert.equal(f.runtime.snapshot('thread').connection, 'ready');
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle');
+  assert.equal(f.runtime.snapshot('thread').turnId, undefined);
+  assert.equal(f.received.filter((message) => (
+    message.method === 'turn/steer' && message.params.clientUserMessageId === clientId
+  )).length, 1);
+  assert(f.runtime.recordsAfter('thread').records.some((record) => (
+    record.turnId === turnId && record.type === 'task_complete'
+  )));
+});
+
+test('ready connection reconciles a lost start in an older turn before accepting new input', async (t) => {
+  const f = await fixture(t);
+  let clientId = '';
+  f.handle((m, socket) => {
+    if (m.method !== 'turn/start') return false;
+    clientId = m.params.clientUserMessageId;
+    socket.close(); return true;
+  });
+  await assert.rejects(f.runtime.submit('thread', text));
+  f.handle(undefined);
+  await f.runtime.connect();
+  assert(f.persisted(), 'absence of evidence is not rejection');
+  f.thread.turns = [
+    { id: 'accepted-old', status: 'completed', items: [{ id: 'old-input', type: 'userMessage', clientId, content: text },
+      { id: 'old-answer', type: 'agentMessage', text: 'do not replay' }] },
+    { id: 'desktop-later', status: 'completed', items: [{ id: 'later-input', type: 'userMessage', clientId: 'someone-else' }] },
+  ];
+  assert.equal(await f.runtime.submit('thread', [{ type: 'text', text: 'next distinct input' }]), 'turn-2');
+  assert.equal(f.persisted(), undefined);
+  assert(!f.runtime.recordsAfter('thread').records.some(r => r.turnId === 'accepted-old'), 'old acceptance is not a new delivery');
+  assert.equal(f.received.filter(m => m.method === 'turn/start' && m.params.clientUserMessageId === clientId).length, 1);
+  assert(!f.received.some(m => m.method === 'thread/read'), 'never fetch unbounded history');
+});
+
+test('a slow reconciliation cannot block sibling attachment or clear a newer submission', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  let firstId = '';
+  let secondId = '';
+  let read: any;
+  f.handle((m, socket) => {
+    if (m.method === 'turn/steer') {
+      firstId = m.params.clientUserMessageId; socket.close(); return true;
+    }
+    return false;
+  });
+  await assert.rejects(f.runtime.submit('thread', text));
+  f.handle((m) => {
+    if (m.method === 'thread/items/list') { read = m; return true; }
+    if (m.method === 'thread/resume') {
+      f.respond(m, { thread: { id: m.params.threadId, status: { type: m.params.threadId === 'thread' ? 'active' : 'idle' }, turns: m.params.threadId === 'thread' ? f.thread.turns : [] } }); return true;
+    }
+    if (m.method === 'turn/steer') {
+      secondId = m.params.clientUserMessageId;
+      f.socket().send(JSON.stringify({ id: m.id, error: { code: -32603, message: 'unknown after enqueue' } })); return true;
+    }
+    return false;
+  });
+  await f.runtime.connect();
+  await until(() => !!read);
+  const oldRead = read;
+  await f.runtime.ensureThread({ threadId: 'sibling' });
+  assert.equal(f.runtime.snapshot('sibling').connection, 'ready');
+  f.send('item/completed', { turnId, item: { id: 'first-ack', type: 'userMessage', clientId: firstId } });
+  await until(() => !f.persisted());
+  await assert.rejects(f.runtime.submit('thread', text), /unknown after enqueue/);
+  assert.equal(f.persisted()?.id, secondId);
+  f.respond(oldRead, { data: [{ turnId, item: { id: 'first-ack', type: 'userMessage', clientId: firstId } }], nextCursor: null });
+  await delay(10);
+  assert.equal(f.persisted()?.id, secondId, 'stale lookup must not settle a later input');
+});
+
+test('unavailable history and non-advancing cursors retain evidence without disconnect or resend', async (t) => {
+  const f = await fixture(t);
+  f.handle((m, socket) => { if (m.method !== 'turn/start') return false; socket.close(); return true; });
+  await assert.rejects(f.runtime.submit('thread', text));
+  const receipt = f.persisted();
+  f.handle((m, socket) => {
+    if (m.method !== 'thread/items/list') return false;
+    socket.send(JSON.stringify({ id: m.id, error: { code: -32601, message: 'unknown method thread/items/list' } })); return true;
+  });
+  await f.runtime.connect();
+  await until(() => !!f.runtime.snapshot('thread').error);
+  assert.equal(f.runtime.snapshot('thread').connection, 'ready');
+  assert.deepEqual(f.persisted(), receipt);
+  f.handle((m) => {
+    if (m.method !== 'thread/items/list') return false;
+    f.respond(m, { data: [], nextCursor: 'does-not-advance' }); return true;
+  });
+  await assert.rejects(f.runtime.submit('thread', text), /游标未前进/);
+  assert.deepEqual(f.persisted(), receipt);
+  assert.equal(f.received.filter(m => m.method === 'turn/start').length, 1);
+});
+
+test('late user acceptance after a terminal settles the receipt without reviving output', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  let clientId = '';
+  f.handle((m, socket) => {
+    if (m.method !== 'turn/steer') return false;
+    clientId = m.params.clientUserMessageId;
+    socket.send(JSON.stringify({ id: m.id, error: { code: -32603, message: 'unknown after enqueue' } })); return true;
+  });
+  await assert.rejects(f.runtime.submit('thread', text));
+  f.thread.turns![0]!.status = 'completed';
+  f.send('turn/completed', { turn: { id: turnId, status: 'completed' } });
+  await until(() => f.runtime.snapshot('thread').activity === 'idle');
+  const cursor = f.runtime.recordsAfter('thread').cursor;
+  f.send('item/completed', { turnId, item: { id: 'late-user', type: 'userMessage', clientId } });
+  await until(() => !f.persisted());
+  assert.equal(f.runtime.snapshot('thread').activity, 'idle');
+  assert.deepEqual(f.runtime.recordsAfter('thread', cursor).records, []);
+});
+
 test('internal RPC error preserves uncertain input', async (t) => {
   const f = await fixture(t);
   f.handle((m, s) => { if (m.method !== 'turn/start') return false; s.send(JSON.stringify({ id: m.id, error: { code: -32603, message: 'internal error after enqueue' } })); return true; });
@@ -254,6 +610,44 @@ test('initial resume does not redeliver old history; detach never interrupts or 
   assert.deepEqual(f.runtime.recordsAfter('resumed').records, []);
   await f.runtime.detach('resumed');
   assert(!f.received.some((m) => m.method === 'turn/interrupt' || m.method === 'thread/archive'));
+});
+
+test('all reconnects use a bounded latest-turn page so a huge thread cannot poison its backend siblings', async (t) => {
+  const f = await fixture(t);
+  f.handle((message) => {
+    if (message.method !== 'thread/resume') return false;
+    assert.equal(message.params.excludeTurns, true);
+    assert.deepEqual(message.params.initialTurnsPage, {
+      limit: 1, sortDirection: 'desc', itemsView: 'summary',
+    });
+    f.respond(message, {
+      thread: { id: message.params.threadId, status: { type: 'idle' }, turns: [] },
+      initialTurnsPage: { data: [] },
+    });
+    return true;
+  });
+  await f.runtime.ensureThread({ threadId: 'huge-history' });
+  f.socket().close();
+  await until(() => f.runtime.snapshot('thread').connection === 'disconnected');
+  await f.runtime.connect();
+  assert.equal(f.runtime.snapshot('thread').connection, 'ready');
+  assert.equal(f.runtime.snapshot('huge-history').connection, 'ready');
+  assert.equal(await f.runtime.submit('thread', text), 'turn-0');
+  assert.equal(f.received.filter((message) => message.method === 'turn/start').length, 1);
+});
+
+test('reconnect summary does not re-emit an already observed commentary item', async (t) => {
+  const f = await fixture(t);
+  const turnId = await f.runtime.submit('thread', text);
+  const commentary = { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'still working' };
+  f.thread.turns![0]!.items!.push(commentary);
+  f.send('item/completed', { turnId, item: commentary });
+  await until(() => f.runtime.recordsAfter('thread').records.some((record) => record.content === commentary.text));
+  const cursor = f.runtime.recordsAfter('thread').cursor;
+  f.socket().close();
+  await until(() => f.runtime.snapshot('thread').connection === 'disconnected');
+  await f.runtime.connect();
+  assert.deepEqual(f.runtime.recordsAfter('thread', cursor).records, []);
 });
 
 test('replayed usage of a completed turn cannot create a new output turn on attachment', async (t) => {
@@ -362,12 +756,12 @@ test('definitive validation rejection permits a later corrected input without re
 });
 
 
-for (const method of ['thread/read', 'thread/resume']) test(`detach rejects a late ${method} reply without reviving the subscription`, async (t) => {
+for (const operationName of ['refresh', 'resume']) test(`detach rejects a late ${operationName} reply without reviving the subscription`, async (t) => {
   const f = await fixture(t);
-  if (method === 'thread/resume') await f.runtime.detach('thread');
+  if (operationName === 'resume') await f.runtime.detach('thread');
   let request: any;
-  f.handle((m) => { if (m.method !== method) return false; request = m; return true; });
-  const operation = method === 'thread/read' ? f.runtime.refresh('thread') : f.runtime.ensureThread({ threadId: 'thread' });
+  f.handle((m) => { if (m.method !== 'thread/resume') return false; request = m; return true; });
+  const operation = operationName === 'refresh' ? f.runtime.refresh('thread') : f.runtime.ensureThread({ threadId: 'thread' });
   const rejected = assert.rejects(operation, /订阅或连接已结束/);
   await until(() => !!request);
   await f.runtime.detach('thread');
@@ -376,4 +770,50 @@ for (const method of ['thread/read', 'thread/resume']) test(`detach rejects a la
   assert.equal(f.runtime.snapshot('thread').attached, false);
   assert.deepEqual(f.runtime.recordsAfter('thread', 5), { records: [], cursor: 5 });
   assert.equal(f.runtime.snapshot('thread').attached, false);
+});
+
+test('routes a native turn through inside and outside steers, late acceptance and a completed boundary', async (t) => {
+  const f = await fixture(t);
+  const origin = { channelType: 'feishu', chatId: 'oc_group', messageId: 'om_first', rootMessageId: 'om_first' };
+  let firstRequest: any;
+  f.handle(m => {
+    if (m.method !== 'turn/start') return false;
+    firstRequest = m;
+    const turn: AppServerTurn = { id: 'delayed', status: 'inProgress', items: [] };
+    f.thread.turns!.push(turn); f.send('turn/started', { turn });
+    return true;
+  });
+  const pending = f.runtime.submit('thread', text, {}, origin);
+  await until(() => f.runtime.snapshot('thread').turnId === 'delayed');
+  assert.equal(f.runtime.snapshot('thread').activity, 'active');
+  assert.equal(f.runtime.recordsAfter('thread').records.length, 0, 'start notification cannot publish to an uncorrelated topic');
+  f.send('item/completed', { turnId: 'delayed', item: { id: 'user', type: 'userMessage', clientId: firstRequest.params.clientUserMessageId, content: text } });
+  assert.equal(await pending, 'delayed');
+  assert.deepEqual(f.runtime.replyTarget('thread', 'delayed'), origin);
+  assert(f.runtime.recordsAfter('thread').records.length > 0);
+  f.respond(firstRequest, { turnId: 'delayed' }); f.handle(undefined);
+  await Promise.all(['om_second', 'om_third'].map(messageId => f.runtime.submit('thread', text, {}, { ...origin, messageId })));
+  assert.equal(f.received.filter(m => m.method === 'turn/steer').length, 2);
+  assert.deepEqual(f.runtime.replyTarget('thread', 'delayed'), origin);
+  const outside = { ...origin, messageId: 'om_outside', rootMessageId: 'om_outside' };
+  await f.runtime.submit('thread', text, {}, outside);
+  assert.deepEqual(f.runtime.replyTarget('thread', 'delayed'), outside);
+  f.send('turn/completed', { turn: { id: 'delayed', status: 'completed' } });
+  await until(() => f.runtime.snapshot('thread').activity === 'idle');
+  const next = { ...origin, messageId: 'om_next' };
+  const nextId = await f.runtime.submit('thread', text, {}, next);
+  assert.notEqual(nextId, 'delayed');
+  assert.deepEqual(f.runtime.replyTarget('thread', nextId), next);
+  assert.deepEqual(f.runtime.replyTarget('thread', 'delayed'), outside);
+});
+
+
+test('restores persisted reply destinations without using the current activity or latest message', async () => {
+  const target = { channelType: 'feishu', chatId: 'oc_group', messageId: 'om_origin' };
+  const runtime = new CodexAppServerLifecycle('ws://unused', { loadReplyTargets: () => ({ 'native-old-turn': target }) });
+  try {
+    assert.deepEqual(runtime.replyTarget('thread', 'native-old-turn'), target);
+    assert.equal(runtime.replyTarget('thread', 'different-turn'), undefined);
+    assert.equal(runtime.connectionSnapshot().connection, 'unknown');
+  } finally { runtime.close(); }
 });

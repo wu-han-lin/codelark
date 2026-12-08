@@ -29,6 +29,10 @@ const common = {
     // Keep large IM SDKs external so global/local npm installs resolve them
     // from node_modules instead of inflating daemon.mjs.
     '@larksuiteoapi/node-sdk',
+    // MathJax carries font data; resvg resolves its platform-specific native binary.
+    'mathjax-full', '@resvg/resvg-js',
+    // PTY loads native addons and helper binaries relative to its npm package.
+    '@homebridge/node-pty-prebuilt-multiarch',
     // ws optional native deps
     'bufferutil', 'utf-8-validate',
     // Node.js built-ins
@@ -48,6 +52,7 @@ async function build(entryPoint, outfile) {
 }
 
 await build('src/entrypoints/daemon.ts', 'dist/daemon.mjs');
+await build('src/entrypoints/acp-host.ts', 'dist/acp-host.mjs');
 await build('src/operator-ui/server.ts', 'dist/ui-server.mjs');
 await build('src/entrypoints/cli.ts', 'dist/cli.mjs');
 await build('src/entrypoints/update-worker.ts', 'dist/update-global-codelark.mjs');
@@ -55,4 +60,4 @@ await mkdir('dist', { recursive: true });
 await copyFile('src/configuration/defaults.toml', 'dist/defaults.toml');
 
 // npm prepare also runs during `npm pack --json`; keep stdout machine-readable.
-console.error('Built dist/daemon.mjs, dist/ui-server.mjs, dist/cli.mjs, dist/update-global-codelark.mjs, dist/defaults.toml');
+console.error('Built dist/daemon.mjs, dist/acp-host.mjs, dist/ui-server.mjs, dist/cli.mjs, dist/update-global-codelark.mjs, dist/defaults.toml');

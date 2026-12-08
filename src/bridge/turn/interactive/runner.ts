@@ -5,7 +5,9 @@ import type {
   OutboundManualInput,
   StreamingPreviewState,
 } from '../../../domain/index.js';
-import type { BaseChannelAdapter, StructuredStreamingUiSnapshot } from '../../../channels/contracts.js';
+import type { BaseChannelAdapter, StreamingCardHandle, StructuredStreamingUiSnapshot } from '../../../channels/contracts.js';
+import { BRIDGE_SHUTDOWN_REASON, RUNTIME_TURN_FINALIZED_REASON } from '../../../runtime/contracts.js';
+import type { AcpCardCheckpoint } from '../../../runtime/acp/host-protocol.js';
 import { enqueueDelivery } from '../../../channels/delivery/deliver.js';
 import { supportsOutboundArtifacts } from '../../../channels/delivery/artifacts.js';
 import { resolveStructuredStreamingUiMessageId } from '../../../channels/delivery/stream-feedback.js';
@@ -50,6 +52,7 @@ import {
   getSessionClaudeSessionId,
   getSessionCursorSessionId,
   getSessionZcodeSessionId,
+  getSessionDoubaoSessionId,
   getSessionRuntimeTmuxSessionName,
   getSessionWorkingDirectory,
 } from '../../../domain/session-runtime.js';
@@ -60,6 +63,7 @@ import {
   resolveKimiRuntimeConfig,
   resolveCursorRuntimeConfig,
   resolveZcodeRuntimeConfig,
+  resolveDoubaoRuntimeConfig,
   resolveRuntimeMetadataConfig,
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
@@ -162,6 +166,8 @@ export interface InteractiveTaskState {
   adapter: BaseChannelAdapter;
   address: InboundMessage['address'];
   requestMessageId: string;
+  latestAcceptedMessageId?: string;
+  nativeTurnId?: string;
   streamKey: string;
   sessionId: string;
   hasStreamingCards: boolean;
@@ -202,11 +208,12 @@ export interface RunInteractiveMessageDeps {
   isCurrentInteractiveTask(sessionId: string, taskId: string): boolean;
   touchInteractiveTask(sessionId: string, taskId: string): void;
   recordInteractiveHealthStart(sessionId: string, detail?: string): void;
-  recordInteractiveHealthProgress(sessionId: string, type: 'text' | 'permission_wait', detail?: string): void;
+  recordInteractiveHealthProgress(sessionId: string, type: 'text' | 'permission_wait' | 'reasoning', detail?: string, activityAtMs?: number): void;
   recordInteractiveHealthTool(sessionId: string, toolId: string, toolName: string, status: 'running' | 'complete' | 'error'): void;
   recordInteractiveStreamUiSnapshot?(sessionId: string, snapshot: StructuredStreamingUiSnapshot): void;
   recordInteractiveHealthEnd(sessionId: string, outcome: 'completed' | 'failed' | 'aborted', detail?: string): void;
   beginMirrorSuppression(sessionId: string, promptText: string): string;
+  claimDirectMirrorTurn?(sessionId: string, threadId: string, turnId: string, completed: boolean): Promise<void>;
   abortMirrorSuppression(sessionId: string, suppressionId?: string | null): void;
   settleMirrorSuppression(sessionId: string, suppressionId?: string | null, durationMs?: number): void;
   releaseInteractiveTask(sessionId: string, taskId: string): void;
@@ -235,12 +242,20 @@ export interface RunInteractiveMessageDeps {
   buildStopCallbackData?: BuildStopCallbackData;
   resolveInteractiveTurnDisplayInfo?: ResolveInteractiveTurnDisplayInfo;
   listInteractiveTurnBindings?: ListInteractiveTurnBindings;
+  onInputAccepted?: () => void;
   nowMs?(): number;
   setIntervalFn?(callback: () => void, intervalMs: number): unknown;
   clearIntervalFn?(handle: unknown): void;
   streamStatusIdleDetectionStartMs?: number;
   streamStatusHeartbeatMs?: number;
   codexTerminalFinalizationTimeoutMs?: number;
+  reattachAcpTurn?: {
+    turnId: string;
+    card?: StreamingCardHandle;
+    streamKey?: string;
+  };
+  onHostedAcpCardCheckpoint?: (turnId: string, card: AcpCardCheckpoint) => Promise<void> | void;
+  onHostedAcpTurnAck?: (turnId: string) => Promise<void> | void;
 }
 
 export async function runInteractiveMessage(
@@ -251,13 +266,18 @@ export async function runInteractiveMessage(
   deps: RunInteractiveMessageDeps,
 ): Promise<void> {
   const turnEnvironment = deps.resolveInteractiveTurnEnvironment(msg.address, msg.messageId);
+  const requestMessageId = msg.outputReplyToMessageId || msg.messageId;
   const {
     binding,
     initialSession,
     classification: turnClassification,
     codexThreadId,
-    streamKey,
+    streamKey: baseStreamKey,
   } = turnEnvironment;
+  const streamKey = deps.reattachAcpTurn?.streamKey || baseStreamKey;
+  if (deps.reattachAcpTurn?.card) {
+    adapter.adoptStreamingCardHandle?.(msg.address.chatId, streamKey, deps.reattachAcpTurn.card);
+  }
   const nowMs = deps.nowMs ?? (() => Date.now());
   const setIntervalFn = deps.setIntervalFn ?? ((callback: () => void, intervalMs: number) => setInterval(callback, intervalMs));
   const clearIntervalFn = deps.clearIntervalFn ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
@@ -266,7 +286,9 @@ export async function runInteractiveMessage(
     if (targetBinding.id === binding.id && initialSession) {
       const displayRuntime = getSessionActiveRuntime(initialSession) || 'codex';
       const metadata = resolveRuntimeMetadataConfig(initialSession, displayRuntime, binding);
-      const threadId = displayRuntime === 'zcode'
+      const threadId = displayRuntime === 'doubao'
+        ? getSessionDoubaoSessionId(initialSession) || ''
+        : displayRuntime === 'zcode'
         ? getSessionZcodeSessionId(initialSession) || ''
         : displayRuntime === 'cursor'
         ? getSessionCursorSessionId(initialSession) || ''
@@ -275,7 +297,9 @@ export async function runInteractiveMessage(
         : displayRuntime === 'claude'
           ? getSessionClaudeSessionId(initialSession) || ''
           : getSessionCodexThreadId(initialSession) || '';
-      const executionProvider = displayRuntime === 'zcode'
+      const executionProvider = displayRuntime === 'doubao'
+        ? resolveDoubaoRuntimeConfig(initialSession, binding).provider
+        : displayRuntime === 'zcode'
         ? resolveZcodeRuntimeConfig(initialSession, binding).provider
         : displayRuntime === 'cursor'
         ? resolveCursorRuntimeConfig(initialSession, binding).provider
@@ -308,7 +332,9 @@ export async function runInteractiveMessage(
     && (getSessionCodexProviderOverride(initialSession) === 'tmux'
       || Boolean(getSessionRuntimeTmuxSessionName(initialSession)));
   const isKimiMirrorTurn = activeRuntime === 'kimi';
-  const isCursorTranscriptTurn = activeRuntime === 'cursor';
+  const isCursorAcpTurn = activeRuntime === 'cursor' && resolveCursorRuntimeConfig(initialSession, binding).provider === 'acp';
+  const isDoubaoAcpTurn = activeRuntime === 'doubao';
+  const isCursorTranscriptTurn = activeRuntime === 'cursor' && !isCursorAcpTurn;
   const isZcodeTranscriptTurn = activeRuntime === 'zcode';
   const isRuntimeMirrorTurn = isClaudeMirrorTurn || isCodexMirrorTurn || isKimiMirrorTurn;
   const initialCodexThreadId = getSessionCodexThreadId(initialSession) || codexThreadId || '';
@@ -329,13 +355,14 @@ export async function runInteractiveMessage(
   const ensureMessageStarted = () => {
     if (!useMessageLifecycle) return;
     if (messageStartCalled) return;
-    adapter.onMessageStart?.(msg.address.chatId, streamKey);
+    adapter.onMessageStart?.(msg.address.chatId, streamKey, requestMessageId);
     messageStartCalled = true;
   };
 
   const taskAbort = new AbortController();
   const taskId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const taskStartedAt = nowMs();
+  let cursorInputAccepted = false;
   const streamState = createStreamState(taskStartedAt);
   if (useInteractiveStreamUi && (msg.text.trim() || attachments?.length)) {
     applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(msg.text || DEFAULT_ATTACHMENT_PROMPT, msg), msg.contextText);
@@ -345,7 +372,7 @@ export async function runInteractiveMessage(
     hasCodexThread: () => Boolean(observedCodexThreadId),
     isCurrentTask: () => deps.isCurrentInteractiveTask(binding.bridgeSessionId, taskId),
     isAborted: () => taskAbort.signal.aborted,
-    abortTask: () => taskAbort.abort(),
+    abortTask: () => taskAbort.abort(RUNTIME_TURN_FINALIZED_REASON),
     finalizationTimeoutMs: deps.codexTerminalFinalizationTimeoutMs,
   });
   deps.resetMirrorSessionForInteractiveRun(binding.bridgeSessionId);
@@ -354,7 +381,7 @@ export async function runInteractiveMessage(
     abortController: taskAbort,
     adapter,
     address: msg.address,
-    requestMessageId: msg.messageId,
+    requestMessageId,
     streamKey,
     sessionId: binding.bridgeSessionId,
     hasStreamingCards: false,
@@ -366,6 +393,7 @@ export async function runInteractiveMessage(
     uiEnded: false,
     mirrorSuppressionId: null,
     finalizeFromExternalTerminal: async (outcome, detail, finalText) => {
+      if (isCursorTranscriptTurn && !cursorInputAccepted) return false;
       return externalTerminal.finalize(outcome, detail, finalText);
     },
   };
@@ -406,8 +434,10 @@ export async function runInteractiveMessage(
         ? getSessionKimiSessionId(initialSession)
         : activeRuntime === 'zcode'
           ? getSessionZcodeSessionId(initialSession)
+          : activeRuntime === 'doubao'
+            ? getSessionDoubaoSessionId(initialSession)
         : turnClassification.codexThreadId,
-    requestMessageId: msg.messageId,
+    requestMessageId,
     streamKey,
     startedAt: taskStartedAt,
   });
@@ -511,6 +541,7 @@ export async function runInteractiveMessage(
     endPreview: endPreviewOnce,
     normalizeFinalText: (finalText) => assembleCodexFinalResponse({ text: finalText }).text,
     recordSnapshot: deps.recordInteractiveStreamUiSnapshot,
+    getPendingUserInput: () => deps.resolveSdkConversationRuntime?.().store.getSession(binding.bridgeSessionId)?.pending_user_input,
   });
   const streamingArtifacts = !isRuntimeMirrorTurn
     && !concise
@@ -527,7 +558,7 @@ export async function runInteractiveMessage(
             adapter,
             address: msg.address,
             sessionId: binding.bridgeSessionId,
-            replyToMessageId: streamMessageId || msg.messageId,
+            replyToMessageId: streamMessageId || requestMessageId,
             deliverResponse: deps.deliverResponse,
           }, assembleSdkFinalResponse({ attachments: outboundAttachments }), {
             skipText: true,
@@ -596,7 +627,7 @@ export async function runInteractiveMessage(
         adapter,
         address: msg.address,
         sessionId: binding.bridgeSessionId,
-        replyToMessageId: msg.messageId,
+        replyToMessageId: requestMessageId,
         deliverResponse: deps.deliverResponse,
         deliverManualInput: deps.deliverManualInput
           ? (input) => deps.deliverManualInput!(binding.id, input)
@@ -640,9 +671,39 @@ export async function runInteractiveMessage(
   let forceStopStarted = false;
   let runtimeMirrorActivated = false;
   let preparedPromptText: string | null = null;
+  let activeHostedTurnId: string | undefined = deps.reattachAcpTurn?.turnId;
+  let detachedForBridgeShutdown = false;
+  let lastSyncedCardSig = '';
+  let cardCheckpointTimer: ReturnType<typeof setInterval> | null = null;
+
+  const syncHostedCardCheckpoint = async (force = false): Promise<void> => {
+    if (!activeHostedTurnId || !deps.onHostedAcpCardCheckpoint) return;
+    const handle = adapter.getStreamingCardHandle?.(msg.address.chatId, streamKey);
+    if (!handle) return;
+    const sig = `${handle.cardId}:${handle.sequence}`;
+    if (!force && sig === lastSyncedCardSig) return;
+    lastSyncedCardSig = sig;
+    try {
+      await deps.onHostedAcpCardCheckpoint(activeHostedTurnId, {
+        channelType: msg.address.channelType,
+        chatId: msg.address.chatId,
+        streamKey,
+        ...handle,
+      });
+    } catch {
+      // Best effort checkpoint sync.
+    }
+  };
+
+  if (deps.onHostedAcpCardCheckpoint && (isCursorAcpTurn || isDoubaoAcpTurn)) {
+    cardCheckpointTimer = setInterval(() => {
+      void syncHostedCardCheckpoint(false);
+    }, 2_000);
+    cardCheckpointTimer.unref?.();
+  }
 
   const ensureMirrorSuppression = (promptText: string | null | undefined): void => {
-    if (isProtocolTurn || isRuntimeMirrorTurn || taskState.mirrorSuppressionId) return;
+    if (isProtocolTurn || isRuntimeMirrorTurn || isCursorTranscriptTurn || taskState.mirrorSuppressionId) return;
     const normalizedPrompt = (promptText || '').trim();
     if (!normalizedPrompt) return;
     taskState.mirrorSuppressionId = deps.beginMirrorSuppression(binding.bridgeSessionId, promptText || '');
@@ -665,7 +726,7 @@ export async function runInteractiveMessage(
 
   try {
     const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
-    if (useInteractiveStreamUi && msg.text.trim()) {
+    if (useInteractiveStreamUi && !isCursorTranscriptTurn && msg.text.trim()) {
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 
@@ -684,7 +745,7 @@ export async function runInteractiveMessage(
           perm.toolInput,
           binding.bridgeSessionId,
           perm.suggestions,
-          msg.messageId,
+          requestMessageId,
         );
         sdkStreamEvents.onPermissionWait(perm.toolName);
       },
@@ -705,12 +766,26 @@ export async function runInteractiveMessage(
       },
       {
         isCurrentTask: () => deps.isCurrentInteractiveTask(binding.bridgeSessionId, taskId),
+        onInputAccepted: () => { cursorInputAccepted = true; deps.onInputAccepted?.(); },
+        acpTurnContext: {
+          channelType: msg.address.channelType,
+          chatId: msg.address.chatId,
+          requestMessageId,
+          userText: msg.text,
+        },
+        reattachAcpTurnId: deps.reattachAcpTurn?.turnId,
+        onHostedAcpTurn: (turnId) => {
+          activeHostedTurnId = turnId;
+          void syncHostedCardCheckpoint(true);
+        },
+        onNativeTurn: (threadId, turnId, completed) => deps.claimDirectMirrorTurn?.(binding.bridgeSessionId, threadId, turnId, completed) || Promise.resolve(),
         expandToolCalls: true,
         streamPreview: {
           includeToolSnippets: useInteractiveStreamUi && !streamUi.hasStreamingCards,
         },
         onThinkingNote: useStatusStreamUi ? sdkStreamEvents.onThinkingNote : undefined,
         onHistoryItem: useInteractiveStreamUi ? sdkStreamEvents.onHistoryItem : undefined,
+        onHistoryReplayComplete: () => adapter.onStreamHistoryReplayComplete?.(msg.address.chatId, streamKey),
         onAnswerText: streamingArtifacts?.observeAnswerText,
         onContextUsage: useInteractiveStreamUi ? sdkStreamEvents.onContextUsage : undefined,
         onGoalStatus: (record) => observeCompletionGoal(binding.bridgeSessionId, record.threadId, streamKey, record),
@@ -720,6 +795,7 @@ export async function runInteractiveMessage(
             const tags = (metadata.tags || []).filter((tag) => !tag.toLowerCase().startsWith('model:'));
             streamUi.pushMetadata({ ...metadata, tags: [...tags, `model:${identity.model}`] });
           }
+          if (isCursorAcpTurn || isDoubaoAcpTurn) return;
           if (identity.runtime === 'claude' || identity.runtime === 'kimi' || identity.runtime === 'cursor' || identity.runtime === 'zcode') {
             ensureMirrorSuppression(preparedPromptText);
             runtimeMirrorActivated = true;
@@ -803,6 +879,15 @@ export async function runInteractiveMessage(
     }
 
     const result = raced.result;
+    if (result.hostedTurnId) {
+      activeHostedTurnId = result.hostedTurnId;
+    }
+    if (result.detached || (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId)) {
+      detachedForBridgeShutdown = true;
+      await syncHostedCardCheckpoint(true);
+      shouldRecordHealthEnd = false;
+      return;
+    }
     await streamingArtifacts?.close();
     if (result.codexThreadId) {
       ensureMirrorSuppression(preparedPromptText);
@@ -884,9 +969,64 @@ export async function runInteractiveMessage(
     finalOutcomeDetail = terminalAfterProcess?.detail || (result.hasError
       ? (result.errorMessage?.trim() || undefined)
       : undefined);
+  } catch (error) {
+    if (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId) {
+      detachedForBridgeShutdown = true;
+      await syncHostedCardCheckpoint(true);
+      shouldRecordHealthEnd = false;
+      return;
+    }
+    const errorMessage = error instanceof Error ? (error.message || String(error)) : String(error);
+    finalOutcome = taskAbort.signal.aborted ? 'aborted' : 'failed';
+    finalOutcomeDetail = errorMessage;
+    if (!taskAbort.signal.aborted) {
+      logInteractiveTaskError({
+        kind: 'sdk',
+        message: errorMessage,
+        bridgeSessionId: binding.bridgeSessionId,
+        channelType: msg.address.channelType,
+        chatId: msg.address.chatId,
+        codexThreadId: getSessionCodexThreadId(initialSession) || null,
+        workingDirectory: getSessionWorkingDirectory(initialSession) || null,
+      });
+      const errorCardText = formatStreamingErrorForCard(errorMessage, {
+        bridgeSessionId: binding.bridgeSessionId,
+        codexThreadId: getSessionCodexThreadId(initialSession) || null,
+        workingDirectory: getSessionWorkingDirectory(initialSession) || null,
+      });
+      if (useInteractiveStreamUi && streamUi.hasStreamingCards) {
+        sdkStreamEvents.pushFinalCardText(errorCardText);
+        void enqueueFinalUiWork('error', errorCardText);
+      } else {
+        void enqueueFinalUiWork(
+          'error',
+          errorCardText,
+          {
+            text: errorCardText,
+            attachments: [],
+            questions: [],
+            platformMessages: [],
+            manualInputs: [],
+            hasError: true,
+            errorMessage,
+            source: 'sdk_result',
+          },
+          { skipTextWhenCardFinalized: true },
+        );
+      }
+    }
+    throw error;
   } finally {
+    if (cardCheckpointTimer) {
+      clearInterval(cardCheckpointTimer);
+      cardCheckpointTimer = null;
+    }
     await streamingArtifacts?.close();
-    if (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery())) {
+    if (detachedForBridgeShutdown) {
+      // Leave the Feishu streaming card untouched so the restarted bridge can adopt it seamlessly.
+      endMessageUiOnce();
+      externalTerminal.settleCompletion(false);
+    } else if (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery())) {
       void enqueueFinalUiWork(
         taskAbort.signal.aborted || finalOutcome === 'aborted'
           ? 'interrupted'
@@ -895,6 +1035,19 @@ export async function runInteractiveMessage(
             : 'error',
         '',
       );
+    }
+
+    if (!detachedForBridgeShutdown && activeHostedTurnId && deps.onHostedAcpTurnAck) {
+      const ackTurnId = activeHostedTurnId;
+      const ackFn = deps.onHostedAcpTurnAck;
+      const pendingDelivery = finalDeliveryCompletion as Promise<boolean> | null;
+      if (pendingDelivery) {
+        void pendingDelivery.finally(() => {
+          void Promise.resolve(ackFn(ackTurnId)).catch(() => {});
+        });
+      } else {
+        void Promise.resolve(ackFn(ackTurnId)).catch(() => {});
+      }
     }
 
     if (taskState.mirrorSuppressionId) {

@@ -252,6 +252,37 @@ describe('unified-turn-state', () => {
     );
   });
 
+  it('preserves whitespace across every snapshot boundary and repeated snapshots', () => {
+    const samples = [
+      'This sample keeps the spaces.',
+      'First paragraph.\n\nSecond paragraph with **bold words** and `inline code`.',
+      'Example:\n```python\ndef sample():\n    return 1\n```\nDone.',
+      'Columns:\nleft\tright  \nnext line',
+      '中文与 English words 混排。',
+    ];
+    for (const sample of samples) {
+      const state = createUnifiedTurnProgressState(1000);
+      for (let i = 1; i <= sample.length; i++) {
+        const snapshot = sample.slice(0, i);
+        applyUnifiedTurnHistoryModelTextSnapshot(state, snapshot);
+        applyUnifiedTurnHistoryModelTextSnapshot(state, snapshot);
+        const actual = state.historyItems.flatMap(item => item.type === 'markdown' && item.role === 'assistant' ? [item.content] : []).join('');
+        assert.equal(actual, snapshot, `snapshot boundary ${i} in ${JSON.stringify(sample)}`);
+      }
+    }
+  });
+
+  it('keeps word separators arriving with the next word or as whitespace-only deltas', () => {
+    for (const snapshots of [
+      ['This sample', 'This sample keeps', 'This sample keeps the spaces.'],
+      ['This sample', 'This sample ', 'This sample keeps', 'This sample keeps ', 'This sample keeps the spaces.'],
+    ]) {
+      const state = createUnifiedTurnProgressState(1000);
+      for (const snapshot of snapshots) applyUnifiedTurnHistoryModelTextSnapshot(state, snapshot);
+      assert.deepEqual(state.historyItems, [{ type: 'markdown', role: 'assistant', content: 'This sample keeps the spaces.', streaming: true }]);
+    }
+  });
+
   it('extends SDK full-text snapshots until a tool starts, then appends following text after the tool panel', () => {
     const state = createUnifiedTurnProgressState(1000);
 
@@ -275,6 +306,27 @@ describe('unified-turn-state', () => {
     assert.equal(state.historyItems[2]?.type === 'markdown' ? state.historyItems[2].content : '', '第二段');
   });
 
+  it('buffers a whitespace-only delta arriving right after a tool panel instead of creating an empty item', () => {
+    const state = createUnifiedTurnProgressState(1000);
+    applyUnifiedTurnHistoryModelTextSnapshot(state, '第一段');
+    applyUnifiedTurnToolEvent(state, codexTurnEventFromSdkToolEvent('tool-1', 'exec_command', 'running'));
+    applyUnifiedTurnHistoryModelTextSnapshot(state, '第一段\n\n');
+    assert.deepEqual(state.historyItems.map((item) => item.type), ['markdown', 'tool_panel']);
+
+    // Once the next text chunk arrives the paragraph break is still rendered.
+    applyUnifiedTurnHistoryModelTextSnapshot(state, '第一段\n\n第二段');
+    assert.deepEqual(state.historyItems.map((item) => item.type), ['markdown', 'tool_panel', 'markdown']);
+    assert.equal(state.historyItems[2]?.type === 'markdown' ? state.historyItems[2].content : '', '第二段');
+  });
+
+  it('treats a leading-whitespace first snapshot as not started yet', () => {
+    const state = createUnifiedTurnProgressState(1000);
+    applyUnifiedTurnHistoryModelTextSnapshot(state, '\n');
+    assert.deepEqual(state.historyItems, []);
+    applyUnifiedTurnHistoryModelTextSnapshot(state, '\nHello world');
+    assert.deepEqual(state.historyItems, [{ type: 'markdown', role: 'assistant', content: 'Hello world', streaming: true }]);
+  });
+
   it('replaces a non-prefix assistant snapshot while preserving tool history', () => {
     const state = createUnifiedTurnProgressState(1000);
 
@@ -295,7 +347,7 @@ describe('unified-turn-state', () => {
 
     assert.deepEqual(state.historyItems, [
       { type: 'markdown', role: 'thinking', content: '**简短思考标题**' },
-      { type: 'markdown', role: 'assistant', content: '最终问候' },
+      { type: 'markdown', role: 'assistant', content: '最终问候', streaming: true },
     ]);
   });
 });

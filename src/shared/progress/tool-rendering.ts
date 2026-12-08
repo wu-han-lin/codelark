@@ -5,6 +5,7 @@ import {
   buildToolCallDetailFromOutput,
   mergeToolCallDetail,
   renderToolCallDetailMarkdown,
+  renderStandardPreview,
 } from './tool-call-details.js';
 import { getToolPresentation, type ToolPresentation } from './tool-presentation.js';
 
@@ -13,6 +14,7 @@ export type FinalCardTerminalStatus = 'completed' | 'interrupted' | 'error';
 export interface ToolProgressRenderOptions {
   terminalStatus?: FinalCardTerminalStatus | null;
   maxItems?: number | null;
+  fullOutput?: boolean;
 }
 
 export interface ToolProgressBlock {
@@ -61,7 +63,7 @@ function withoutToolOutput(detail: ToolCallDetail): ToolCallDetail {
   return { ...detail, output: undefined };
 }
 
-function buildFallbackToolDetailMarkdown(tool: ToolCallInfo): string {
+function buildFallbackToolDetailMarkdown(tool: ToolCallInfo, fullOutput = false): string {
   const details: string[] = [];
   const isEditTool = /^edit$/i.test(tool.name || '');
   const isBashTool = /^(bash|shell|shell_command|exec_command)$/i.test(tool.name || '');
@@ -75,11 +77,11 @@ function buildFallbackToolDetailMarkdown(tool: ToolCallInfo): string {
   } else {
     if (!isEditTool && tool.input && tool.input.trim()) {
       const language = isBashTool ? 'bash' : isPatchTool ? 'diff' : 'json';
-      details.push(`输入：\n${buildFencedCodeBlock(tool.input.trim(), language)}`);
+      details.push(`输入：\n${fullOutput ? buildFencedCodeBlock(tool.input.trim(), language) : renderStandardPreview(tool.input, language)}`);
     }
   }
   if (tool.showOutput && typeof tool.output === 'string') {
-    details.push(`输出：\n${tool.output ? buildFencedCodeBlock(tool.output, 'text') : '（无文本输出）'}`);
+    details.push(`输出：\n${tool.output ? (fullOutput ? buildFencedCodeBlock(tool.output, 'text') : renderStandardPreview(tool.output, 'text')) : '（无文本输出）'}`);
   }
   return details.join('\n\n');
 }
@@ -152,7 +154,7 @@ export function buildToolProgressBlocks(
       icon,
       statusLabel,
       header,
-      detail: buildFallbackToolDetailMarkdown(tool),
+      detail: buildFallbackToolDetailMarkdown(tool, options.fullOutput),
       titleMeta,
       presentation,
     });

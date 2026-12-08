@@ -1,4 +1,5 @@
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
+import type { MirrorReadPosition } from '../../domain/session.js';
 
 export interface BridgeMirrorCursor {
   initialized: boolean;
@@ -9,6 +10,11 @@ export interface BridgeMirrorCursor {
   lastEventContent?: string;
   lastEventTurnId?: string;
   lastEventCount: number;
+  seenTurnSignatures?: string[];
+  directTurnIds?: string[];
+  /** 未完成的直接轮次在进程恢复时交给 mirror 继续观察。 */
+  directActiveTurnId?: string;
+  replyTarget?: MirrorReadPosition['replyTarget'];
 }
 
 export interface BridgeMirrorDelta {
@@ -17,7 +23,7 @@ export interface BridgeMirrorDelta {
   reset: boolean;
 }
 
-function makeCursor(records: BridgeMirrorRecord[]): BridgeMirrorCursor {
+function makeCursor(records: BridgeMirrorRecord[], previous?: BridgeMirrorCursor | null, trackTurn = false): BridgeMirrorCursor {
   const lastEvent = records.length > 0 ? records[records.length - 1] : undefined;
   return {
     initialized: true,
@@ -28,6 +34,12 @@ function makeCursor(records: BridgeMirrorRecord[]): BridgeMirrorCursor {
     lastEventContent: lastEvent?.content,
     lastEventTurnId: lastEvent?.turnId,
     lastEventCount: records.length,
+    ...(previous?.replyTarget ? { replyTarget: previous.replyTarget } : {}),
+    ...(previous?.directTurnIds ? { directTurnIds: previous.directTurnIds, directActiveTurnId: previous.directActiveTurnId } : {}),
+    ...(trackTurn && lastEvent?.turnId ? { seenTurnSignatures: [...new Set([
+      ...(previous?.lastEventTurnId === lastEvent.turnId ? previous.seenTurnSignatures || [] : []),
+      ...records.filter(record => record.turnId === lastEvent.turnId).map(record => record.signature),
+    ])] } : {}),
   };
 }
 
@@ -45,7 +57,7 @@ export function advanceBridgeMirrorCursor(
   }
 
   if (!cursor?.initialized) {
-    return makeCursor(appendedRecords);
+    return makeCursor(appendedRecords, cursor);
   }
 
   const lastEvent = appendedRecords[appendedRecords.length - 1];
@@ -58,6 +70,8 @@ export function advanceBridgeMirrorCursor(
     lastEventContent: lastEvent?.content,
     lastEventTurnId: lastEvent?.turnId,
     lastEventCount: cursor.lastEventCount + appendedRecords.length,
+    ...(cursor.replyTarget ? { replyTarget: cursor.replyTarget } : {}),
+    ...(cursor.directTurnIds ? { directTurnIds: cursor.directTurnIds, directActiveTurnId: cursor.directActiveTurnId } : {}),
   };
 }
 
@@ -132,7 +146,7 @@ export function reconcileBridgeMirrorCursor(
   records: BridgeMirrorRecord[],
   recoverByTurnId = false,
 ): BridgeMirrorDelta {
-  const nextCursor = makeCursor(records);
+  const nextCursor = makeCursor(records, cursor, recoverByTurnId);
 
   if (!cursor?.initialized) {
     return {
@@ -148,6 +162,18 @@ export function reconcileBridgeMirrorCursor(
       deliverableRecords: [],
       reset: cursor.lastEventCount > 0,
     };
+  }
+
+  // Cursor rewrites snapshots and appends SQLite tool completions at the end
+  // of a turn. New text/tools may therefore appear BEFORE the last seen row.
+  // Retain identities for the current turn (including temporarily removed
+  // revisions), across restarts, and release them when the next turn begins.
+  if (recoverByTurnId && cursor.lastEventTurnId && cursor.seenTurnSignatures) {
+    const start = records.findIndex(record => record.turnId === cursor.lastEventTurnId);
+    if (start >= 0) {
+      const seen = new Set(cursor.seenTurnSignatures);
+      return { nextCursor, deliverableRecords: records.slice(start).filter(record => !seen.has(record.signature)), reset: false };
+    }
   }
 
   if (cursor.lastEventSignature) {

@@ -60,7 +60,7 @@ export interface MirrorRuntimeBinding {
 
 export interface MirrorRuntimeSession {
   runtime?: {
-    activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode';
+    activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
     codex?: {
       threadId?: string | null;
       appServerEndpoint?: string;
@@ -74,11 +74,17 @@ export interface MirrorRuntimeSession {
       cwd?: string | null;
     };
     cursor?: {
+      provider?: 'tmux' | 'desktop' | 'acp';
+      sessionProvider?: 'tmux' | 'acp';
       transport?: 'cli' | 'desktop';
       sessionId?: string | null;
       cwd?: string | null;
     };
     zcode?: {
+      sessionId?: string | null;
+      cwd?: string | null;
+    };
+    doubao?: {
       sessionId?: string | null;
       cwd?: string | null;
     };
@@ -111,7 +117,7 @@ export interface CreateMirrorRuntimeDeps {
     lifecycle: Pick<CodexAppServerLifecycle, 'recordsAfter' | 'onChange' | 'snapshot'>;
   } | undefined;
   mirrorSource?: MirrorJsonlSource;
-  filterHistorySync?(subscription: BridgeMirrorSubscription, records: BridgeMirrorRecord[], checkpointAt?: string, recovering?: boolean): Promise<{ records: BridgeMirrorRecord[]; hold: boolean; notify?: () => Promise<void> }>;
+  filterHistorySync?(subscription: BridgeMirrorSubscription, records: BridgeMirrorRecord[], checkpointAt?: string, recovering?: boolean): Promise<{ records: BridgeMirrorRecord[]; hold: boolean; discardBefore?: string; notify?: () => Promise<void> }>;
   runtimeLabel?: string;
   nowIso(): string;
   describeUnknownError(error: unknown): string;
@@ -160,10 +166,14 @@ export interface CreateMirrorRuntimeDeps {
 }
 
 export interface MirrorRuntime {
+  claimDirectMirrorTurn(sessionId: string, threadId: string, turnId: string, completed?: boolean, replyTarget?: MirrorInputOrigin): boolean;
+  updateDirectMirrorReplyTarget(sessionId: string, replyTarget: MirrorInputOrigin, expectedTurnId?: string): void;
   resetMirrorSessionForInteractiveRun(sessionId: string): void;
   reconcileMirrorSubscriptions(): Promise<void>;
   clearMirrorSubscriptions(): void;
 }
+
+type MirrorInputOrigin = Omit<NonNullable<MirrorReadPosition['replyTarget']>, 'turnId'>;
 
 export function createMirrorRuntime(
   getState: () => BridgeMirrorRuntimeState,
@@ -195,10 +205,10 @@ export function createMirrorRuntime(
       lifecycle: protocol.lifecycle,
       threadId: protocol.threadId,
       // App-server sequence numbers are process-local.  After a Bridge restart
-      // the lifecycle rebuilds its buffer from thread/resume history, so cursor
-      // zero means "replay the whole active turn", not "new since the last IM
-      // delivery".  Establish a fresh protocol baseline on attachment.  Live
-      // records arriving after this point are still observed by onChange.
+      // the lifecycle bootstraps the latest summarized turn, so cursor zero
+      // means "replay restored state", not "new since the last IM delivery".
+      // Establish a fresh protocol baseline on attachment. Live records
+      // arriving after this point are still observed by onChange.
       cursor: protocol.lifecycle.recordsAfter(protocol.threadId).cursor,
       unsubscribe: protocol.lifecycle.onChange((threadId) => {
         if (threadId !== subscription.threadId) return;
@@ -549,6 +559,13 @@ export function createMirrorRuntime(
         );
       }
     }
+    // 已由原生直接流消费的轮次不能排入后台补发；包括晚到结果和重写快照。
+    const excludeDirect = (records: BridgeMirrorRecord[]) => {
+      const directTurnIds = new Set(subscription.cursor.directTurnIds);
+      return records.filter(record => !record.turnId || !directTurnIds.has(record.turnId));
+    };
+    deliverableRecords = excludeDirect(deliverableRecords);
+    subscription.bufferedRecords = excludeDirect(subscription.bufferedRecords);
     const unsuppressedRecords = !protocol && deliverableRecords.length > 0
       ? deps.filterSuppressedMirrorRecords(subscription.sessionId, deliverableRecords)
       : deliverableRecords;
@@ -577,6 +594,19 @@ export function createMirrorRuntime(
     if (deps.filterHistorySync) {
       const filtered = await deps.filterHistorySync(subscription, mirrorRecords, checkpointAt, recovering);
       mirrorRecords = filtered.records;
+      if (filtered.discardBefore) {
+        const cutoff = Date.parse(filtered.discardBefore);
+        const keep = (record: { timestamp: string }) => {
+          const timestamp = Date.parse(record.timestamp);
+          return !Number.isFinite(timestamp) || timestamp > cutoff;
+        };
+        if (subscription.pendingTurn && !keep({ timestamp: subscription.pendingTurn.startedAt })) {
+          deps.stopMirrorStreaming(subscription, 'interrupted');
+          subscription.pendingTurn = null;
+        }
+        subscription.pendingDeliveries = subscription.pendingDeliveries.filter(keep);
+        subscription.bufferedRecords = subscription.bufferedRecords.filter(keep);
+      }
       if (filtered.hold) {
         if (subscription.pendingTurn) deps.stopMirrorStreaming(subscription, 'interrupted');
         subscription.pendingTurn = null;
@@ -586,6 +616,7 @@ export function createMirrorRuntime(
         await filtered.notify?.();
         return 'processed';
       }
+      await filtered.notify?.();
     }
     if (mirrorRecords.length > 0) {
       deps.observeSessionHealthRecords(subscription.sessionId, subscription.threadId, mirrorRecords);
@@ -593,7 +624,9 @@ export function createMirrorRuntime(
     const blocked = getState().activeTasks.has(subscription.sessionId);
     const deliveryPlan = buildMirrorDeliveryPlan(subscription, mirrorRecords, {
       blocked,
-      filterSuppressedRecords: protocol ? (_sessionId, records) => records : deps.filterSuppressedMirrorRecords,
+      // 上面的异步路由/历史检查期间，direct 可能刚确认原生轮次；入队前重读归属。
+      filterSuppressedRecords: (sessionId, records) => protocol ? excludeDirect(records)
+        : deps.filterSuppressedMirrorRecords(sessionId, excludeDirect(records)),
       flushTimedOutTurn: (currentSubscription) => protocol ? null : deps.flushTimedOutMirrorTurn(currentSubscription),
       consumeBufferedTurns: (currentSubscription) => protocol
         ? deps.consumeMirrorRecords(currentSubscription, currentSubscription.bufferedRecords.splice(0))
@@ -749,7 +782,35 @@ export function createMirrorRuntime(
     }
   }
 
+  function claimDirectMirrorTurn(sessionId: string, threadId: string, turnId: string, completed = false, replyTarget?: MirrorInputOrigin): boolean {
+    let claimed = false;
+    for (const subscription of getState().mirrorSubscriptions.values()) {
+      if (subscription.sessionId !== sessionId || subscription.threadId !== threadId) continue;
+      const ids = subscription.cursor.directTurnIds ??= [];
+      if (!ids.includes(turnId)) ids.push(turnId);
+      subscription.cursor.directActiveTurnId = completed ? undefined : turnId;
+      if (replyTarget) subscription.cursor.replyTarget = { ...replyTarget, turnId };
+      else if (subscription.cursor.replyTarget?.turnId !== turnId) subscription.cursor.replyTarget = undefined;
+      subscription.bufferedRecords = subscription.bufferedRecords.filter(record => record.turnId !== turnId);
+      claimed = true;
+    }
+    if (claimed) deps.syncMirrorSessionStateSafe(sessionId, 'native direct turn ownership');
+    return claimed;
+  }
+
+  function updateDirectMirrorReplyTarget(sessionId: string, replyTarget: MirrorInputOrigin, expectedTurnId?: string): void {
+    for (const subscription of getState().mirrorSubscriptions.values()) {
+      if (subscription.sessionId !== sessionId) continue;
+      const turnId = subscription.cursor.directActiveTurnId || subscription.cursor.directTurnIds?.at(-1);
+      if (expectedTurnId && expectedTurnId !== turnId) continue;
+      if (turnId) subscription.cursor.replyTarget = { ...replyTarget, turnId };
+    }
+    deps.syncMirrorSessionStateSafe(sessionId, 'accepted Cursor input reply target');
+  }
+
   return {
+    claimDirectMirrorTurn,
+    updateDirectMirrorReplyTarget,
     resetMirrorSessionForInteractiveRun,
     reconcileMirrorSubscriptions,
     clearMirrorSubscriptions,

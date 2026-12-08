@@ -37,6 +37,7 @@ export interface BridgeMirrorTurnState extends UnifiedTurnProgressState {
   concise?: boolean;
   finalAssistantText?: string;
   turnId: string | null;
+  inputTurnId?: string;
   streamKey: string;
   startedAt: string;
   lastActivityAt: string;
@@ -112,7 +113,10 @@ export interface MirrorTurnHooks<TSubscription extends MirrorTurnStateHolder = M
 
 function stampHistoryForkSource(subscription: MirrorTurnStateHolder, state: BridgeMirrorTurnState, record: BridgeMirrorRecord): void {
   const last = state.historyItems.at(-1);
-  if (!last || !/^[a-f0-9]{40}$/.test(record.signature)) return;
+  // tmux records carry the sha1 of the native JSONL line; app-server records
+  // carry an `app:` protocol signature that fork-thread resolves by item id.
+  // Either one anchors a card boundary; anything else is not a fork anchor.
+  if (!last || !/^(?:[a-f0-9]{40}|app:)/.test(record.signature)) return;
   state.historyItems = [...state.historyItems.slice(0, -1), {
     ...last,
     forkSource: { sessionId: subscription.sessionId, threadId: subscription.threadId, signature: record.signature },
@@ -179,14 +183,15 @@ export function ensureMirrorTurnState<TSubscription extends MirrorTurnStateHolde
 ): BridgeMirrorTurnState {
   if (!subscription.pendingTurn) {
     subscription.pendingTurn = createMirrorTurnState(subscription.sessionId, record.timestamp, record.turnId, subscription.bindingId);
-    return subscription.pendingTurn;
   }
+
+  if (record.inputTurnId) subscription.pendingTurn.inputTurnId = record.inputTurnId;
 
   if (!subscription.pendingTurn.turnId && record.turnId) {
     subscription.pendingTurn.turnId = record.turnId;
   }
   if (record.timestamp) {
-    subscription.pendingTurn.lastActivityAt = record.timestamp;
+    markMirrorActivity(subscription.pendingTurn, record.timestamp);
   }
   return subscription.pendingTurn;
 }
@@ -196,8 +201,9 @@ function markMirrorActivity(
   timestamp: string,
 ): void {
   const activityAt = timestamp || nowIso();
-  turnState.lastActivityAt = activityAt;
   const activityMs = Date.parse(activityAt);
+  // Checkpoints may append old records after a newer live tool observation.
+  if (activityMs >= (Date.parse(turnState.lastActivityAt) || 0)) turnState.lastActivityAt = activityAt;
   recordUnifiedTurnActivity(turnState, Number.isFinite(activityMs) ? activityMs : Date.now());
 }
 
@@ -433,10 +439,11 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
           subscription.pendingTurn.turnId = record.turnId;
         }
         if (record.timestamp) {
-          subscription.pendingTurn.lastActivityAt = record.timestamp;
+          markMirrorActivity(subscription.pendingTurn, record.timestamp);
         }
       }
       if (subscription.pendingTurn) {
+        subscription.pendingTurn.inputTurnId = record.inputTurnId;
         hooks.onTurnStarted?.(subscription, subscription.pendingTurn);
       }
       continue;
@@ -506,7 +513,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
     if (record.type === 'context_usage') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       applyUnifiedTurnContextUsage(pendingTurn, record.contextUsage || null, mirrorTimestampMs(record.timestamp));
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       hooks.onStatusProgress?.(subscription, pendingTurn);
       continue;
     }
@@ -518,7 +525,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         status: record.goalStatus || 'active',
         objective: record.goalObjective || record.content || '',
       }, mirrorTimestampMs(record.timestamp));
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       if (hasVisibleTurnProgress(pendingTurn)) {
         hooks.onStreamText?.(subscription, pendingTurn);
       }
@@ -594,7 +601,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         if (text) {
           applyUnifiedTurnHistorySystemText(pendingTurn, text);
           stampHistoryForkSource(subscription, pendingTurn, record);
-          pendingTurn.lastActivityAt = record.timestamp || nowIso();
+          markMirrorActivity(pendingTurn, record.timestamp);
           hooks.onStreamText?.(subscription, pendingTurn);
         }
       }
@@ -608,26 +615,26 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
       if (record.reasoningKind === 'summary') {
         applyUnifiedTurnThinkingSummary(pendingTurn, text);
         stampHistoryForkSource(subscription, pendingTurn, record);
-        pendingTurn.lastActivityAt = record.timestamp || nowIso();
+        markMirrorActivity(pendingTurn, record.timestamp);
         hooks.onStreamText?.(subscription, pendingTurn);
         continue;
       }
       if (record.reasoningKind === 'history') {
         applyUnifiedTurnHistoryMarkdown(pendingTurn, 'thinking', text);
         stampHistoryForkSource(subscription, pendingTurn, record);
-        pendingTurn.lastActivityAt = record.timestamp || nowIso();
+        markMirrorActivity(pendingTurn, record.timestamp);
         hooks.onStreamText?.(subscription, pendingTurn);
         continue;
       }
       if (record.reasoningKind === 'thinking') {
         applyUnifiedTurnThinkingNote(pendingTurn, text, mirrorTimestampMs(record.timestamp));
         applyUnifiedTurnStatusNote(pendingTurn, record.reasoningLabel || '思考', mirrorTimestampMs(record.timestamp));
-        pendingTurn.lastActivityAt = record.timestamp || nowIso();
+        markMirrorActivity(pendingTurn, record.timestamp);
         hooks.onStatusProgress?.(subscription, pendingTurn);
         continue;
       }
       applyUnifiedTurnStatusNote(pendingTurn, text, mirrorTimestampMs(record.timestamp));
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       hooks.onStatusProgress?.(subscription, pendingTurn);
       continue;
     }
@@ -635,7 +642,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
     if (record.type === 'plan_update') {
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       applyUnifiedTurnTasks(pendingTurn, record.tasks || [], mirrorTimestampMs(record.timestamp));
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       hooks.onTaskProgress?.(subscription, pendingTurn);
       continue;
     }
@@ -650,7 +657,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         });
         stampHistoryForkSource(subscription, pendingTurn, record);
       }
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       hooks.onToolProgress?.(subscription, pendingTurn);
       continue;
     }
@@ -664,7 +671,7 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
         });
         stampHistoryForkSource(subscription, pendingTurn, record);
       }
-      pendingTurn.lastActivityAt = record.timestamp || nowIso();
+      markMirrorActivity(pendingTurn, record.timestamp);
       hooks.onToolProgress?.(subscription, pendingTurn);
       continue;
     }

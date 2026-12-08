@@ -102,19 +102,26 @@ function appendOrExtendHistoryModelSnapshotText(
   state: Pick<UnifiedTurnProgressState, 'historyItems'>,
   content: string,
 ): void {
-  const normalized = content.trim();
-  if (!normalized) return;
   const items = historyItemsForAppend(state);
   const last = items.at(-1);
   if (
     last?.type === 'markdown'
     && last.role === 'assistant'
   ) {
-    last.content = `${last.content}${normalized}`;
+    // Continuation of the same assistant message: keep the delta byte-for-byte.
+    // Snapshot boundaries fall on spaces, hard breaks and code indentation.
+    last.content = `${last.content}${content}`;
     last.streaming = true;
     return;
   }
-  items.push({ type: 'markdown', role: 'assistant', content: normalized, streaming: true });
+  // A new markdown item begins after a tool panel (or as the first item). Leading
+  // whitespace is a separator between independent card elements, not content; a
+  // whitespace-only delta here must not create an invisible placeholder item
+  // that still advances pagination counters. Word spaces inside a continuation
+  // are preserved by the branch above.
+  const leading = content.trimStart();
+  if (!leading) return;
+  items.push({ type: 'markdown', role: 'assistant', content: leading, streaming: true });
 }
 
 function mergeToolCallInfo(previous: ToolCallInfo | undefined, next: ToolCallInfo): ToolCallInfo {
@@ -171,23 +178,21 @@ export function applyUnifiedTurnHistoryModelTextSnapshot(
   state: Pick<UnifiedTurnProgressState, 'historyItems' | 'historyTextSnapshot'>,
   nextText: string,
 ): void {
-  const normalizedNext = (nextText || '').trim();
-  if (!normalizedNext) return;
-  const normalizedPrevious = (state.historyTextSnapshot || '').trim();
-  if (normalizedPrevious && !normalizedNext.startsWith(normalizedPrevious)) {
+  const next = nextText || '';
+  const previous = state.historyTextSnapshot || '';
+  if (next === previous) return;
+  if (previous && !next.startsWith(previous)) {
     state.historyItems = cloneStreamingHistoryItems(state.historyItems)
       .filter((item) => item.type !== 'markdown' || item.role !== 'assistant');
-    state.historyTextSnapshot = nextText;
-    appendHistoryModelText(state, normalizedNext);
+    state.historyTextSnapshot = next;
+    appendOrExtendHistoryModelSnapshotText(state, next);
     return;
   }
-  const delta = normalizedPrevious && normalizedNext.startsWith(normalizedPrevious)
-    ? normalizedNext.slice(normalizedPrevious.length)
-    : normalizedNext;
-  state.historyTextSnapshot = nextText;
-  if (delta.trim()) {
-    appendOrExtendHistoryModelSnapshotText(state, delta);
-  }
+  // Snapshot boundaries can fall on spaces, hard breaks, or code indentation.
+  // Keep both the prefix comparison and the appended delta byte-for-byte.
+  const delta = next.slice(previous.length);
+  state.historyTextSnapshot = next;
+  appendOrExtendHistoryModelSnapshotText(state, delta);
 }
 
 export function applyUnifiedTurnThinkingSummary(

@@ -1,3 +1,5 @@
+import type { StreamingCardHandle } from '../domain/progress.js';
+export type { StreamingCardHandle } from '../domain/progress.js';
 import type {
   ChannelAddress,
   ChannelChatKind,
@@ -31,6 +33,7 @@ export interface StructuredStreamingUiSnapshot {
   flushInFlightSince?: number | null;
   consecutiveFailures?: number;
 }
+
 
 export interface StructuredStreamingUiActionButton {
   text: string;
@@ -98,6 +101,8 @@ export abstract class BaseChannelAdapter {
 
   sendCloudDocumentReply?(_target: CloudDocumentAddress, _text: string): Promise<SendResult>;
   createGroupChat?(_options: CreateGroupChatOptions): Promise<CreatedGroupChat>;
+  /** Site-aware deep link used to open a chat; falls back to the channel default. */
+  buildChatOpenLink?(_chatId: string): string | null;
   /** Chronological, inclusive boundary; excludes system and deleted messages. */
   listChatMessageIdsThrough?(_chatId: string, _messageId: string, _precedingLimit: number): Promise<string[]>;
   forwardChatMessage?(_messageId: string, _targetChatId: string): Promise<string>;
@@ -125,9 +130,12 @@ export abstract class BaseChannelAdapter {
   prepareControlAuthorization?(_address: ChannelAddress, _commandText?: string): Promise<void>;
   isControlAuthorized(_address: ChannelAddress, _commandText?: string): boolean { return true; }
   manageCustomerServiceWhitelist?(_msg: InboundMessage, _args: string): string;
+  manageThreadReplyMode?(_msg: InboundMessage, _args: string): string;
   manageCustomerServiceMode?(_msg: InboundMessage, _args: string): string;
 
-  onMessageStart?(_chatId: string, _streamKey?: string): void;
+  /** Delivery evidence; submitting terminal keys does not prove model acceptance. */
+  onInputDelivery?(_msg: InboundMessage, _status: 'submitted' | 'accepted' | 'queued', _detail?: string, _stream?: { streamKey: string; requestMessageId?: string }): Promise<boolean>;
+  onMessageStart?(_chatId: string, _streamKey?: string, _requestMessageId?: string): void;
   /** Reserve a reply card after transport acceptance, before native consumption. */
   onInputAccepted?(_chatId: string, _messageId: string, _metadata?: StructuredStreamingUiMetadata): void;
   /** Bind native output to the input identity retained in its transcript. */
@@ -144,9 +152,12 @@ export abstract class BaseChannelAdapter {
   supportsStructuredStreamingUi?(_chatId: string): boolean;
   hasActiveStreamingUi?(_chatId: string, _streamKey?: string): boolean;
   getStructuredStreamingUiSnapshot?(_chatId: string, _streamKey?: string): StructuredStreamingUiSnapshot | null;
+  getStreamingCardHandle?(_chatId: string, _streamKey?: string): StreamingCardHandle | null;
+  adoptStreamingCardHandle?(_chatId: string, _streamKey: string, _handle: StreamingCardHandle): boolean;
+  onStreamHistoryReplayComplete?(_chatId: string, _streamKey: string): void;
   getStructuredStreamingUiMessageId?(_chatId: string, _streamKey?: string): string | null;
   waitForStructuredStreamingUiMessageId?(_chatId: string, _streamKey?: string): Promise<string | null>;
-  onMirrorStreamStart?(_chatId: string, _streamKey?: string): void;
+  onMirrorStreamStart?(_chatId: string, _streamKey?: string, _requestMessageId?: string): void;
   onStreamHistory?(_chatId: string, _items: StreamingHistoryItem[], _streamKey?: string): void;
   onRuntimeNotice?(_chatId: string, _notice: RuntimeNoticeInfo, _streamKey?: string): void;
   /** Merge a successful cross-Agent send into the latest active conversation card for this chat. */

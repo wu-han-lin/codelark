@@ -71,6 +71,18 @@ it('renders MCP identity and title once, with executable code and a single failu
 });
 
 describe('preprocessFeishuMarkdown', () => {
+  it('keeps source links, escaped image links, and literal examples intact', () => {
+    const text = [
+      '[源码](/tmp/codelark-source-demo/src/runner.py:193)',
+      '\\![源码](/tmp/codelark-source-demo/src/runner.py:193)',
+      '`![示例](/tmp/example.png)`',
+      '~~~markdown',
+      '![示例](/tmp/example.png)',
+      '~~~',
+    ].join('\n');
+    assert.equal(preprocessFeishuMarkdown(text), text);
+  });
+
   it('keeps Feishu image keys and degrades local or remote image targets to readable text', () => {
     const rendered = preprocessFeishuMarkdown([
       '![已上传](img_v2_abc-123)',
@@ -364,13 +376,13 @@ describe('buildToolProgressMarkdown', () => {
 
     const markdown = buildToolProgressMarkdown(tools);
     assert.match(markdown, /```bash\ncat large\.log\n```/);
-    assert.doesNotMatch(markdown, /```text|显示 4000\/4004 字符/);
+    assert.doesNotMatch(markdown, new RegExp(`\`\`\`text|显示 ${EXEC_COMMAND_RENDER_OUTPUT_CHAR_LIMIT}/${EXEC_COMMAND_RENDER_OUTPUT_CHAR_LIMIT + 4} 字符`));
     assert.doesNotMatch(markdown, /tail/);
     assert.doesNotMatch(markdown, /raw envelope output|raw tool output|stdout fallback|stderr fallback|workdir:/);
 
     const cardJson = JSON.stringify(buildStreamingToolsElements(tools));
     assert.match(cardJson, /cat large\.log/);
-    assert.doesNotMatch(cardJson, /```text|显示 4000\/4004 字符/);
+    assert.doesNotMatch(cardJson, new RegExp(`\`\`\`text|显示 ${EXEC_COMMAND_RENDER_OUTPUT_CHAR_LIMIT}/${EXEC_COMMAND_RENDER_OUTPUT_CHAR_LIMIT + 4} 字符`));
     assert.doesNotMatch(cardJson, /tail/);
     assert.doesNotMatch(cardJson, /raw envelope output|raw tool output|stdout fallback|stderr fallback|workdir:/);
   });
@@ -410,7 +422,7 @@ describe('buildToolProgressMarkdown', () => {
     ]);
 
     assert.doesNotMatch(rendered, /- update: `src\/a\.ts`/);
-    assert.match(rendered, /修改 `src\/a\.ts`/);
+    assert.match(rendered, /修改 `a\.ts`/);
     assert.match(rendered, /```typescript\n\*\*\* Begin Patch\n\*\*\* Update File: src\/a\.ts/);
     assert.doesNotMatch(rendered, new RegExp(absolutePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.doesNotMatch(rendered, /workspace\/project/);
@@ -634,6 +646,13 @@ describe('buildToolProgressMarkdown', () => {
 });
 
 describe('buildTaskProgressMarkdown', () => {
+  it('omits malformed legacy tasks instead of rendering undefined titles', () => {
+    const tasks=[{content:'旧字段',status:'completed'},null,{text:' ',status:'pending'},{text:'真实任务',status:'in_progress'}];
+    const rendered=buildTaskProgressMarkdown(tasks as any);
+    assert.equal(rendered,'🔄 真实任务（执行中）');
+    assert.doesNotMatch(rendered,/undefined|null/);
+  });
+
   it('keeps waiting state visible while streaming but not after terminal completion', () => {
     const tasks = [
       { text: '读取日志', status: 'completed' as const },
@@ -743,20 +762,23 @@ describe('buildStreamingHistoryElements', () => {
     assert.equal(historyChildren[1]?.content, '训练仍在推进。');
   });
 
-  it('renders thinking summaries as understated Markdown quotes', () => {
+  it('keeps native thinking summaries collapsed and distinct from the final answer', () => {
+    const summary = '**Preparing concise comparative analysis**\n\nFirst paragraph.\n\n**Checking evidence**\n\nSecond paragraph.';
     const elements = buildStreamingHistoryElementsFromItems('', [
       {
         type: 'markdown',
         role: 'thinking',
         variant: 'thinking_summary',
-        content: '**Preparing concise comparative analysis**',
+        content: summary,
       },
       { type: 'markdown', role: 'assistant', content: '最终回答' },
     ]);
     const historyChildren = (elements[0] as any).elements as any[];
 
-    assert.equal(historyChildren[0]?.tag, 'markdown');
-    assert.equal(historyChildren[0]?.content, '> Preparing concise comparative analysis');
+    assert.equal(historyChildren[0]?.tag, 'collapsible_panel');
+    assert.equal(historyChildren[0]?.expanded, false);
+    assert.equal(historyChildren[0]?.header.title.content, '思考摘要');
+    assert.equal(historyChildren[0]?.elements[0].content, summary);
     assert.equal(historyChildren[1]?.content, '最终回答');
   });
 
@@ -1320,18 +1342,18 @@ describe('buildFinalCardJson', () => {
   });
 
   it('shares one hard character and line budget across multi-file patch blocks', () => {
-    const fileLines = (prefix: string) => Array.from(
-      { length: 100 },
-      (_, index) => `+${prefix}_${index} = "${'x'.repeat(40)}"`,
+    const fileLines = (prefix: string, count: number) => Array.from(
+      { length: count },
+      (_, index) => `+${prefix}_${index} = "${'x'.repeat(24)}"`,
     );
     const detail = buildToolCallDetailFromInput('apply_patch', [
       '*** Begin Patch',
       '*** Update File: src/first.ts',
       '@@',
-      ...fileLines('first'),
+      ...fileLines('first', 35),
       '*** Update File: src/second.ts',
       '@@',
-      ...fileLines('second'),
+      ...fileLines('second', 50),
       '*** End Patch',
     ].join('\n'));
     const markdown = renderToolCallDetailMarkdown({

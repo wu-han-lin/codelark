@@ -20,11 +20,14 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 - 默认选择需要卡片记录已完成状态；升级前仅记录了历史边界的卡片仍可通过“回复”分叉。转发后的有效 Codex 卡片保留边界，可继续从它们分叉。
 - 分支沿用工作目录及会话设置，但只复制对话历史，不复制或回退文件。原会话可继续运行。当前仅支持本机 Codex；旧版本卡片、活动卡片、单条原生记录的中间分页、外部 app-server 和其他 runtime 会明确拒绝，不会用最新历史替代卡片边界。
 - 发送 `//...`：把以 `/` 开头的内容作为模型 prompt，而不是 bridge 命令。
+- Cursor ACP 使用 `//goal <目标及完成条件>` 调用原生 goal skill，目标未完成时会自动续跑，结果显示在当前对话卡片；完成、暂停、清除或 `/stop` 时停止。连续输入时 goal 保持独立，不与相邻消息拼成同一个目标；空 `//goal` 仅显示用法。
+- Cursor ACP 使用 `//compact` 原地压缩上下文（同义 `//compress`、`//summarize`）。临时调用 Cursor CLI 原生压缩，再接回相同 session、目录和模型；历史和目标保留。命令期间可以 `/stop`，失败不把未完成的压缩写回原会话。
 - 新聊天收到普通文本或 slash 命令时，都会先按当前默认 runtime 建立隐藏的临时 BridgeSession；正式接管用 `/t`。
 - 修改当前会话参数优先用 `/runtime`、`/provider`、`/model`、`/cd` 等会话级命令。
 - 修改全局默认值用 `/set`；卡片按 TOML section 写入 `~/.codelark/config.toml`。
 - `/reasoning` 会按当前 runtime 展示有效选项：Codex 到 `ultra`、Claude 到 `max`、Kimi 为 on/off、Cursor 为模型 effort；ZCode 不映射该命令，使用 ZCode 自己的原生命令。
 - `/every` 用于按固定间隔重复发送 prompt；`/then` 用于在当前会话 completed/interrupted 后发送一次后续 prompt。两者都支持列表卡片和卡片操作，`/then` 还支持通过卡片新建、修改和取消。
+- 开启 `/thread-mode` 后，`/every` 和 `/then` 每次触发都先发送一条新的文字标题，本次输入展示、模型卡片和最终回复都进入该标题的话题。重复定时任务每次创建新标题。自动创建新话题目前支持普通群共享会话的 thread 模式；隔离客服话题会在创建标题前明确拒绝，保持原会话。标题发送失败或没有返回消息 ID 时，本次不提交模型。关闭 thread 模式后继续按原方式在群中输出。
 - `/doctor` 可不带参数；也可使用 `/doctor bridge_id:d3c20e05 2026-06-04 17:48` 或 `/doctor d3c20e05 2026-06-04 17:48`，让当前会话读取结构化 JSONL `bridge.log` 时优先用目标 id 和时间点搜索，并优先检查 `level=ERROR/WARN`、`event`、`msg`、`chat`、`lane` 等字段。
 
 ## 设计模块
@@ -61,7 +64,11 @@ IM 命令从用户视角分为五组。命令入口是 [src/bridge/command/dispa
 
 同一条完成提醒发出后，Bridge 把群名改成 `[codelark][done]任务` 这种形式：状态标记紧跟在 bot 前缀后面。任务回合开始时写成 `[codelark][running]任务`，停止或失败则去掉 `[running]`/`[done]`，bot 前缀保留。两种状态互相替换；这是 Bridge 固定规则，Agent 不参与改名。单聊和云文档不改名。没有 bot 前缀的群会先补上当前 bot 名称。`/t rename` 仍只加 bot 前缀，下一次状态变化时再插入状态标记。
 
-飞书流式模式自动超时或关闭（200850/300309）时，在同一卡片上重新开启流式并重试一次当前更新，不新增续接消息；精简和完整模式均适用，终态关闭后不再重开。新用户输入仍开启新卡；精简过程超预算时淘汰旧单元，完整模式和超长最终答复按容量续卡。平台流式有效期与本地 HTTP 请求超时不同，参见[飞书流式更新说明](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview)。
+飞书流式模式自动超时或关闭（200850/300309）时，适配器自动转为在同一卡片上写入普通卡片，不再因状态心跳或超时新增续接消息；新用户输入仍开启新卡，精简过程超预算时淘汰旧单元，完整模式和超长最终答复按容量续卡。平台流式有效期与本地 HTTP 请求超时不同，参见[飞书流式更新说明](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview)。
+
+活动对话卡片及本地会话同步卡片都提供“停止”按钮。切换 runtime/provider 被运行中的任务阻止时，提示卡也会提供该按钮；点击或发送 `/stop`，等任务结束后再重试切换。
+
+Codex thread 模式中，单独发送 `<C-c>`（也支持 `<Ctrl+C>`、`<Cmd+C>`）等同 `/stop`，请求中断当前轮次；没有运行中的轮次时只返回空闲提示。其他终端按键及组合序列（例如 `<Enter>`、`<Esc>`、`<C-c><Enter>`）直接返回不支持，不会提交给模型。`/tmux` 和 `/tmux-key` 使用同样规则；正文或代码块中的按键示例仍按普通消息发送。
 
 IM 内 `/h` 的文案由 [src/bridge/command/help.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/command/help.ts) 生成。Web 工作台“命令说明”页面在 [src/operator-ui/shell.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/operator-ui/shell.ts) 中渲染。新增命令时需要同步这两处用户入口。
 
@@ -70,3 +77,7 @@ IM 内 `/h` 的文案由 [src/bridge/command/help.ts](https://github.com/huiyeru
 `/require-at on|off|status`（别名 `/require_at`）只控制当前绑定会话的群聊 @bot 要求，也可在 `/current common` 修改。私聊不受影响；`/clear`、`/new` 和首次切换到新 runtime 会话会继承设置，切回已有会话保留其自身设置。
 
 `/customer` 查看当前群客服模式，`/customer on|off` 开启或关闭；已有话题内执行也修改所属群。`/whitelist` 查看客服管理员，`/whitelist add|remove @成员` 管理名单。两者均要求客服控制权限，空名单默认 bot 创始人，是否需要 @ 仍遵循群设置。详见 [客服模式](./customer-service.md)。
+
+飞书附件在对应消息或富文本图片位置显示本地路径。合并转发会按子消息的原始 message_id 自动读取有权限访问的原消息，取得可下载的 key；无法读取时保留资源标识、限制原因和 lark-cli 恢复步骤。自动下载预算为每条消息累计 20 MiB、最多 20 个附件；已知大小或响应 Content-Length 超限时不读取正文，大小未知时有界读取并及时停止。未下载的附件保留 message_id、file_key、类型、名称、已知大小与按需下载命令。
+
+通过本机 `/v1/input` 注入的 monitor/Agent 消息也支持显式 `replyToMessageId`。thread 模式下未提供目标时，机器人先发送纯文本标题，再将该条输入的模型卡片和最终答复放到标题下；内部 `manual:` ID 仍只用于执行去重。标题发送失败时不提交模型输入。

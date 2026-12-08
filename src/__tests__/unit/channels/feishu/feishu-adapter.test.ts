@@ -2594,7 +2594,7 @@ describe('feishu-adapter structured streaming regions', () => {
     assert.deepEqual(parsed.warnings, []);
   });
 
-  it('downloads Feishu post images concurrently before enqueuing the inbound message', async () => {
+  it('downloads Feishu post images within one message budget before enqueuing', async () => {
     initBridgeTestContext();
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -2637,8 +2637,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
     }) as Promise<void>;
 
-    await waitForCondition(() => started.length === 2);
-    assert.deepEqual(started, ['img-first', 'img-second']);
+    await waitForCondition(() => started.length === 1);
+    assert.deepEqual(started, ['img-first']);
     first.resolve({
       id: 'att-first',
       name: 'first.png',
@@ -2646,6 +2646,7 @@ describe('feishu-adapter structured streaming regions', () => {
       size: 5,
       data: Buffer.from('first').toString('base64'),
     });
+    await waitForCondition(() => started.length === 2);
     second.resolve({
       id: 'att-second',
       name: 'second.png',
@@ -2657,7 +2658,7 @@ describe('feishu-adapter structured streaming regions', () => {
 
     const inbound = await adapter.consumeOne();
     assert.ok(inbound);
-    assert.equal(inbound.text, '看这两张图');
+    assert.match(inbound.text, /看这两张图.*attachment_ref id="att-first".*attachment_ref id="att-second"/s);
     assert.equal(inbound.attachments?.length, 2);
     assert.deepEqual(inbound.attachments?.map((attachment) => attachment.id), ['att-first', 'att-second']);
   });
@@ -2848,7 +2849,7 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          reply: async () => ({ data: { message_id: 'stream-message-1' } }),
+          create: async () => ({ data: { message_id: 'stream-message-1' } }),
         },
       },
     };
@@ -3272,9 +3273,9 @@ describe('feishu-adapter structured streaming regions', () => {
 
     const created = await (adapter as any).createStreamingCard('chat-1', 'reply-1', 'stream-1');
     assert.equal(created, true);
-    assert.equal(createCalls.length, 0);
-    assert.equal(replyCalls.length, 1);
-    assert.deepEqual(replyCalls[0]?.path, { message_id: 'reply-1' });
+    assert.equal(createCalls.length, 1);
+    assert.equal(replyCalls.length, 0);
+    assert.equal(createCalls[0]?.data.receive_id, 'chat-1');
 
     const elements = createdCards[0]?.body?.elements || [];
     assert.equal(elements.length, 3);
@@ -3505,8 +3506,8 @@ describe('feishu-adapter structured streaming regions', () => {
     adapter.onStreamStatus('chat-1', '已运行 5分，上次响应距今 2分', 'stream-1');
     await new Promise((resolve) => setTimeout(resolve, 20));
 
-    assert.equal(createCalls.length, 0);
-    assert.equal(replyCalls.length, 1);
+    assert.equal(createCalls.length, 1);
+    assert.equal(replyCalls.length, 0);
     assert.equal(cardUpdateCalls.length, 1);
     assert.equal(elementUpdates.length, 0);
 
@@ -3526,7 +3527,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const settingsCalls: Array<Record<string, any>> = [];
     const batchUpdates: Array<Record<string, any>> = [];
     const cardUpdates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     const operations: Array<{ kind: string; cardId?: string; elementId?: string; content?: string }> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
@@ -3583,9 +3584,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -3610,7 +3610,7 @@ describe('feishu-adapter structured streaming regions', () => {
     adapter.onStreamHistory('chat-1', secondBatch, 'stream-1');
     await waitForCondition(() => createdCards.length >= 2);
 
-    assert.equal(replyCalls.length, 2);
+    assert.equal(createCalls.length, 2);
     assert.ok(settingsCalls.some((call) => call.path?.card_id === 'card-1'));
     assert.equal(cardUpdates.length, 1);
     const rolloverSettingsCall = settingsCalls.find((call) => call.path?.card_id === 'card-1');
@@ -3709,7 +3709,7 @@ describe('feishu-adapter structured streaming regions', () => {
 
     const tools = Array.from({ length: 17 }, (_, index) => {
       const toolNumber = index + 1;
-      const filler = Array.from({ length: 18 }, (__, lineIndex) => `+tool-${toolNumber}-line-${lineIndex + 1}-${'x'.repeat(22)}`).join('\n');
+      const filler = Array.from({ length: 32 }, (__, lineIndex) => `+tool-${toolNumber}-line-${lineIndex + 1}-${'x'.repeat(22)}`).join('\n');
       return {
         id: `tool-${toolNumber}`,
         name: 'apply_patch',
@@ -3754,8 +3754,8 @@ describe('feishu-adapter structured streaming regions', () => {
     assert.ok(settingsCalls.some((call) => call.path?.card_id === 'card-1'));
     const sourceCardJson = String(cardUpdates.at(-1)?.data?.card?.data || '');
     const continuationCardJson = JSON.stringify(createdCards.at(-1));
-    assert.ok(Buffer.byteLength(sourceCardJson, 'utf8') < 18_000);
-    assert.ok(Buffer.byteLength(continuationCardJson, 'utf8') < 18_000);
+    assert.ok(Buffer.byteLength(sourceCardJson, 'utf8') < 28_000);
+    assert.ok(Buffer.byteLength(continuationCardJson, 'utf8') < 28_000);
     assert.match(sourceCardJson, /TOOL_1_END[\s\S]*\*\*\* End Patch/);
     assert.doesNotMatch(sourceCardJson, new RegExp(`TOOL_${tools.length}_END`));
     assert.doesNotMatch(continuationCardJson, /TOOL_1_END/);
@@ -4033,7 +4033,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const elementUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
     const cardUpdates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -4080,9 +4080,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -4103,7 +4102,7 @@ describe('feishu-adapter structured streaming regions', () => {
       await waitForCondition(() => cardUpdates.length >= index + 1, 1000);
     }
 
-    assert.equal(replyCalls.length, 1);
+    assert.equal(createCalls.length, 1);
     assert.equal(settingsCalls.some((call) => call.path?.card_id === 'card-1'), false);
     assert.equal(elementCreates.length, 1);
     assert.equal(createdCards.length, 1);
@@ -4121,7 +4120,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const settingsCalls: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
     const cardUpdates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -4165,9 +4164,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -4188,7 +4186,7 @@ describe('feishu-adapter structured streaming regions', () => {
       await waitForCondition(() => cardUpdates.length >= index + 1, 1000);
     }
 
-    assert.equal(replyCalls.length, 1);
+    assert.equal(createCalls.length, 1);
     assert.equal(settingsCalls.length, 0);
     assert.equal(createdCards.length, 1);
     assert.equal(elementCreates.length, 1);
@@ -4199,7 +4197,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const settingsCalls: Array<Record<string, any>> = [];
     const cardUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -4246,9 +4244,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -4274,7 +4271,7 @@ describe('feishu-adapter structured streaming regions', () => {
       lastCreateCount = elementCreates.length;
     }
 
-    assert.equal(replyCalls.length, 2);
+    assert.equal(createCalls.length, 2);
     assert.ok(settingsCalls.some((call) => call.path?.card_id === 'card-1'));
     assert.ok(cardUpdates.some((update) => String(update.data?.card?.data || '').includes('st_1_t_13')));
     const activeState = (adapter as any).activeCards.get('stream-1');
@@ -4290,7 +4287,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const cardUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
     const elementUpdates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -4340,9 +4337,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -4368,7 +4364,7 @@ describe('feishu-adapter structured streaming regions', () => {
     }], 'stream-1');
     await waitForCondition(() => createdCards.length >= 2, 1000);
 
-    assert.equal(replyCalls.length, 2);
+    assert.equal(createCalls.length, 2);
     assert.equal(cardUpdates.length, 1);
     assert.ok(settingsCalls.some((call) => call.path?.card_id === 'card-1'));
     assert.ok(elementCreates.some((create) => String(create.data?.elements || '').includes('stream_txt_2')));
@@ -4390,7 +4386,7 @@ describe('feishu-adapter structured streaming regions', () => {
     const cardUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
     const elementUpdates: Array<Record<string, any>> = [];
-    const replyCalls: Array<Record<string, any>> = [];
+    const createCalls: Array<Record<string, any>> = [];
     let cardIndex = 0;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -4437,9 +4433,8 @@ describe('feishu-adapter structured streaming regions', () => {
       },
       im: {
         message: {
-          create: async () => ({ data: { message_id: `msg-${cardIndex}` } }),
-          reply: async (payload: Record<string, any>) => {
-            replyCalls.push(payload);
+          create: async (payload: Record<string, any>) => {
+            createCalls.push(payload);
             return { data: { message_id: `msg-${cardIndex}` } };
           },
         },
@@ -4447,14 +4442,16 @@ describe('feishu-adapter structured streaming regions', () => {
     };
 
     await (adapter as any).createStreamingCard('chat-1', 'reply-1', 'stream-1');
-    const firstLargeGroup = `上一组 ${'a'.repeat(9_500)}`;
-    const currentLargeGroup = `当前组 ${'b'.repeat(9_500)}`;
+    adapter.onStreamActions('chat-1', [[{ text: '停止', callbackData: 'clk-command:s1:%2Fstop', type: 'danger' }]], 'stream-1');
+    adapter.onTaskEvent('chat-1', [{ text: '最新卡片专属待办', status: 'in_progress' }], 'stream-1');
+    const firstLargeGroup = `上一组 ${'a'.repeat(14_500)}`;
+    const currentLargeGroup = `当前组 ${'b'.repeat(14_500)}`;
     adapter.onStreamHistory('chat-1', [{
       type: 'markdown' as const,
       role: 'assistant' as const,
       content: firstLargeGroup,
     }], 'stream-1');
-    await waitForCondition(() => elementUpdates.length >= 1);
+    assert.equal(await (adapter as any).awaitCardFlushCompletion('stream-1'), true);
 
     adapter.onStreamHistory('chat-1', [{
       type: 'markdown' as const,
@@ -4467,17 +4464,23 @@ describe('feishu-adapter structured streaming regions', () => {
     }], 'stream-1');
     await waitForCondition(() => createdCards.length >= 2, 1000);
 
-    assert.equal(replyCalls.length, 2);
-    assert.equal(cardUpdates.length, 1);
+    assert.equal(createCalls.length, 2);
+    assert.ok(cardUpdates.length >= 1);
     assert.equal(elementCreates.length, 0);
     assert.ok(settingsCalls.some((call) => call.path?.card_id === 'card-1'));
-    const rolloverStaticJson = cardUpdates[0]?.data?.card?.data || '';
+    const rolloverStaticJson = cardUpdates.at(-1)?.data?.card?.data || '';
     assert.notEqual(JSON.parse(rolloverStaticJson).config?.streaming_mode, true);
+    assert.ok(Buffer.byteLength(rolloverStaticJson, 'utf8') < 28_000);
     assert.match(rolloverStaticJson, /上一组/);
     assert.doesNotMatch(rolloverStaticJson, /当前组/);
+    assert.doesNotMatch(rolloverStaticJson, /clk-command:s1:%2Fstop/, 'rolled-over source card must clear stop buttons');
+    assert.doesNotMatch(rolloverStaticJson, /最新卡片专属待办/, 'rolled-over source card must clear its todo list');
     const continuationJson = JSON.stringify(createdCards.at(-1));
+    assert.ok(Buffer.byteLength(continuationJson, 'utf8') < 28_000);
     assert.match(continuationJson, /当前组/);
     assert.doesNotMatch(continuationJson, /上一组/);
+    assert.match(continuationJson, /clk-command:s1:%2Fstop/, 'new continuation card keeps the active stop button');
+    assert.match(continuationJson, /最新卡片专属待办/, 'new continuation card keeps the current todo list');
     const activeState = (adapter as any).activeCards.get('stream-1');
     assert.equal(activeState.cardId, 'card-2');
     assert.equal(activeState.historyItemOffset, 1);
@@ -4794,6 +4797,7 @@ describe('feishu-adapter structured streaming regions', () => {
   });
 
   it('updates the existing terminal status for history-driven cards when the final full-card update fails', async () => {
+    let failFinalUpdate = false;
     const cardUpdates: Array<Record<string, any>> = [];
     const elementUpdates: Array<Record<string, any>> = [];
     const elementCreates: Array<Record<string, any>> = [];
@@ -4819,7 +4823,7 @@ describe('feishu-adapter structured streaming regions', () => {
             settings: async () => ({}),
             update: async (payload: Record<string, any>) => {
               cardUpdates.push(payload);
-              return { code: 300305, msg: 'ErrMsg: element exceeds the limit;' };
+              return failFinalUpdate ? { code: 300305, msg: 'ErrMsg: element exceeds the limit;' } : {};
             },
           },
           cardElement: {
@@ -4855,7 +4859,13 @@ describe('feishu-adapter structured streaming regions', () => {
     ], 'stream-1');
     adapter.onStreamStatus('chat-1', '已运行 3秒，125k(63%) · ↑125k ↓4.6k', 'stream-1');
     adapter.onStreamStatus('chat-1', '✅ Completed · 3.0s', 'stream-1');
-    await waitForCondition(() => elementCreates.length >= 1);
+    // 必须等正文及状态真正送达；首次 create 还在进行不代表整次 flush 成功。
+    (adapter as any).enqueueCardFlush('stream-1');
+    const state = (adapter as any).activeCards.get('stream-1');
+    await waitForCondition(() => state.shadowRevision === state.desiredRevision);
+    await (adapter as any).awaitCardFlushCompletion('stream-1');
+    elementUpdates.length = 0;
+    failFinalUpdate = true;
 
     const finalized = await adapter.onStreamEnd('chat-1', 'completed', '', 'stream-1');
 
@@ -4873,6 +4883,7 @@ describe('feishu-adapter structured streaming regions', () => {
 
   it('appends terminal status only when updating the existing status element also fails', async () => {
     const elementCreates: Array<Record<string, any>> = [];
+    let failUpdates = false;
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
       provider: 'feishu',
@@ -4892,10 +4903,10 @@ describe('feishu-adapter structured streaming regions', () => {
           card: {
             create: async () => ({ data: { card_id: 'card-1' } }),
             settings: async () => ({}),
-            update: async () => ({ code: 300305, msg: 'ErrMsg: element exceeds the limit;' }),
+            update: async () => failUpdates ? { code: 300305, msg: 'ErrMsg: element exceeds the limit;' } : {},
           },
           cardElement: {
-            content: async () => ({ code: 300305, msg: 'ErrMsg: element exceeds the limit;' }),
+            content: async () => failUpdates ? { code: 300305, msg: 'ErrMsg: element exceeds the limit;' } : {},
             create: async (payload: Record<string, any>) => {
               elementCreates.push(payload);
               return {};
@@ -4915,6 +4926,13 @@ describe('feishu-adapter structured streaming regions', () => {
     adapter.onStreamHistory('chat-1', [
       { type: 'markdown' as const, role: 'assistant' as const, content: '模型输出' },
     ], 'stream-1');
+
+    // 正文先确认送达，然后只让终态更新失败；未送达正文由恢复测试覆盖。
+    (adapter as any).enqueueCardFlush('stream-1');
+    const state = (adapter as any).activeCards.get('stream-1');
+    await waitForCondition(() => state.shadowRevision === state.desiredRevision);
+    await (adapter as any).awaitCardFlushCompletion('stream-1');
+    failUpdates = true;
 
     const finalized = await adapter.onStreamEnd('chat-1', 'completed', '', 'stream-1');
 
@@ -5657,7 +5675,8 @@ describe('feishu-adapter structured streaming regions', () => {
     blocked.resolve({});
   });
 
-  it('coalesces streaming card updates behind a per-card congestion window', async () => {
+  it('coalesces streaming card updates behind a per-card congestion window', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 });
     const elementUpdates: Array<Record<string, any>> = [];
     const adapter = new FeishuAdapter({
       id: 'feishu-default',
@@ -5700,16 +5719,20 @@ describe('feishu-adapter structured streaming regions', () => {
 
     await (adapter as any).createStreamingCard('chat-1', 'reply-1', 'stream-1');
     adapter.onStreamText('chat-1', '第一段输出', 'stream-1');
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    const state = (adapter as any).activeCards.get('stream-1');
+    await state.flushInFlight;
+    await state.backgroundFlushInFlight;
 
     adapter.onStreamStatus('chat-1', '已运行 1秒', 'stream-1');
     adapter.onStreamStatus('chat-1', '已运行 2秒', 'stream-1');
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    t.mock.timers.tick(29);
 
     assert.equal(elementUpdates.length, 1);
     assert.equal(elementUpdates[0]?.path?.element_id, 'streaming_content');
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(1);
+    await state.flushInFlight;
+    await state.backgroundFlushInFlight;
 
     assert.equal(elementUpdates.length, 2);
     assert.equal(elementUpdates[1]?.path?.element_id, 'streaming_status');

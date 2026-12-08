@@ -37,7 +37,7 @@ it('bounds an oversized Chinese tool result and keeps its source complete', () =
   const history = [tool('huge', 'running', '中文😀'.repeat(18000) + 'OUTPUT_END')];
   const result = render(history);
   assert.ok(Buffer.byteLength(JSON.stringify(result.body)) < 30000);
-  assert.match(JSON.stringify(result.body), /预览已截断/);
+  assert.match(JSON.stringify(result.body), /预览已截断|显示 \d+\/\d+ 字符/);
   assert.match(JSON.stringify(history), /OUTPUT_END/);
   assert.equal(result.hasMore, false);
 });

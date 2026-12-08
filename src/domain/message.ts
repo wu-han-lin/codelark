@@ -9,6 +9,11 @@ export interface FileAttachment {
   filePath?: string;
 }
 
+/** Stable position marker, resolved after the attachment has been persisted. */
+export function attachmentPromptReference(id: string): string {
+  return `<attachment_ref id="${encodeURIComponent(id)}" />`;
+}
+
 export interface BridgeMessage {
   role: string;
   content: string;
@@ -19,6 +24,11 @@ export interface InboundMessage {
   messageId: string;
   /** Platform message explicitly replied to by the sender. */
   replyToMessageId?: string;
+  /** Explicit destination for generated input; messageId remains its execution identity. */
+  outputReplyToMessageId?: string;
+  /** Incoming platform topic metadata; never changes the shared conversation binding. */
+  threadRootMessageId?: string;
+  threadId?: string;
   address: ChannelAddress;
   text: string;
   timestamp: number;
@@ -42,6 +52,8 @@ export interface OutboundMessage {
   richCard?: OutboundRichCard;
   richCardUpdateMessageId?: string;
   replyToMessageId?: string;
+  /** Create an intentional root message without inheriting an active card target. */
+  startNewThread?: boolean;
   platformMessage?: OutboundPlatformMessage;
 }
 

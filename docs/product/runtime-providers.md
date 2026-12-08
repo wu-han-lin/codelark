@@ -2,8 +2,8 @@
 
 CodeLark 把“使用哪个 AI 工具”和“如何驱动它”拆成两层。
 
-- 运行时：当前会话使用 Codex、Claude Code、Kimi Code、Cursor Agent 还是 ZCode。
-- 提供方：当前运行时通过哪个兼容层运行。Codex 和 Cursor 均固定为 tmux；Codex app-server 与 Cursor Desktop/CLI 是内部执行方式，不是并列提供方。
+- 运行时：当前会话使用 Codex、Claude Code、Kimi Code、Cursor Agent、ZCode 还是 Doubao。
+- 提供方：当前运行时通过哪个兼容层运行。Codex 固定为 `tmux`（app-server 优先执行），Cursor 固定为 `acp`（已通过 `/t` 接管的 Cursor Desktop 会话在内部自动走 Desktop transport，与 tmux 解耦），Doubao 固定为 `acp`，Kimi 与 ZCode 固定为 `tmux`；对不支持 tmux 的运行时（Cursor 与 Doubao），`/p tmux` 会直接解释为 `/p acp`。
 
 日常 IM 操作流程见 [会话与配置工作流](../guide/session-workflows.md)。本文主要说明 provider 能力边界和实现模块。
 
@@ -16,9 +16,10 @@ CodeLark 把“使用哪个 AI 工具”和“如何驱动它”拆成两层。
 | Claude Code | `pty` | 使用本机 `claude` 或 `ccr code` TUI | Claude JSONL mirror + pty screen |
 | Claude Code | `sdk` | 使用 Claude Agent SDK | SDK message stream |
 | Kimi Code | `tmux` | 使用本机 Kimi Code TUI 长会话；仅向 active turn 自动补 `Ctrl-S` steer | tmux screen + Kimi `wire.jsonl` mirror |
-| Cursor Agent | `tmux` | 直接运行官方 `agent` TUI，保留原生交互和 slash 命令 | tmux screen + Cursor transcript JSONL mirror |
-| Cursor Desktop | `tmux` | `/t` 接管已经在 Cursor Desktop 中存在的可见对话 | Cursor Desktop Bridge 单写入 + 同一 transcript 只读 mirror |
+| Cursor Agent | `acp` | 使用官方 `agent acp` 协议流式执行；不再支持 Cursor CLI `tmux`（`/p tmux` 自动解释为 `/p acp`） | ACP 实时文字、工具调用、原生 diff 与问答事件 |
+| Cursor Desktop | `acp`（内部 Desktop 接管） | `/t` 接管已经在 Cursor Desktop 中存在的可见对话，路由层自动优先走 Desktop transport | Cursor Desktop Bridge 单写入 + 同一 transcript 只读 mirror |
 | ZCode | `tmux` | 运行本机 `zcode` TUI，保留原生 slash 命令和可 attach 会话 | ZCode SQLite/WAL direct stream + tmux screen；后台 mirror 同步外部变化 |
+| Doubao | `acp` | 通过标准 ACP v1 直接驱动本机 `doubao acp serve`，支持运行期热切换模型/模式/思考级别 | Doubao ACP direct stream（无需 tmux 或本地文件 mirror） |
 
 补充说明：
 
@@ -40,16 +41,10 @@ Cursor tmux 是生产支持的 runtime，不是 UI 占位。真实官方 `agent`
 
 ## 用户配置入口
 
-Cursor CLI 从 Git 子目录启动时，chat 元数据仍按实际 cwd 索引，transcript 可能保存在最近的 Git 仓库根目录对应的 `agent-transcripts` 下。CodeLark 同时查找这两种位置，兼容普通仓库和 `.git` 为文件的 worktree，保持会话执行目录不变。
-
-Bridge 配置了代理环境变量时，Cursor CLI 启动命令会显式传入 HTTP(S)/ALL/NO_PROXY 的大小写变量，避免复用长驻 tmux server 的旧代理设置；不修改 tmux 全局环境或其他会话。
-
-若 Cursor 原生终端也出现 `WritableIterable is closed`，可在隔离配置中验证 `cli-config.json` 的 `network.useHttp1ForAgent: true`。本机代理环境已用该设置通过新建、续聊和重启恢复；通过 `CURSOR_CONFIG_DIR` 为 Bridge 指定专用配置并共享原聊天目录，可避免改动全局 Cursor 网络设置。此项是本机部署配置，不是 CodeLark 对所有用户强制降级 HTTP/1，也不会把原生错误当作成功。
-
-- `/runtime codex|claude|kimi|cursor|zcode`：切换当前会话使用的运行时。
+- `/runtime codex|claude|kimi|cursor|zcode|doubao`：切换当前会话使用的运行时。
 - `/provider` 或 `/p`：查看或切换当前运行时的提供方。
 - `/model`：查看或切换当前会话模型。
-- `/reasoning`：按当前 runtime 设置 Codex/Claude effort、Kimi Thinking 开关或 Cursor 模型 effort；ZCode 不做跨产品参数映射。
+- `/reasoning`：按当前 runtime 设置 Codex/Claude effort、Kimi Thinking 开关、Cursor 模型 effort 或 Doubao 思考级别（`none` 到 `max`）；ZCode 不做跨产品参数映射。
 - `/cd <path>`：修改当前会话工作目录。
 - `/set`：查看或修改全局默认值。
 - Web 工作台配置页：编辑全局默认值。
@@ -75,6 +70,9 @@ Codex tmux 的 fresh 首消息会在 workspace trust 后继续处理模型迁移
 | Cursor session index | [src/runtime/cursor/session-index.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/cursor/session-index.ts) |
 | ZCode tmux | [src/runtime/zcode/tmux-provider.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/zcode/tmux-provider.ts) |
 | ZCode session index | [src/runtime/zcode/session-index.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/zcode/session-index.ts) |
+| 共享 ACP 客户端 | [src/runtime/acp/client.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/acp/client.ts) |
+| Doubao ACP | [src/runtime/doubao/acp-provider.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/doubao/acp-provider.ts) |
+| Doubao models & session index | [src/runtime/doubao/models.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/doubao/models.ts)、[src/runtime/doubao/session-index.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/doubao/session-index.ts) |
 | tmux session 生命周期 | [src/bridge/tmux/runtime.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/bridge/tmux/runtime.ts) |
 | Claude pty | [src/runtime/claude/pty-provider.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/claude/pty-provider.ts) |
 | Claude SDK | [src/runtime/claude/sdk-provider.ts](https://github.com/huiyeruzhou/codelark/blob/main/src/runtime/claude/sdk-provider.ts) |

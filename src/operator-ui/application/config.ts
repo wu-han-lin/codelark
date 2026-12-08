@@ -15,6 +15,9 @@ import {
   cursorReasoningEffortSchema,
   zcodeProviderSchema,
   zcodeModeSchema,
+  doubaoProviderSchema,
+  doubaoModeSchema,
+  doubaoReasoningEffortSchema,
   reasoningEffortSchema,
   runtimeAgentSchema,
   sandboxModeSchema,
@@ -101,7 +104,7 @@ const uiConfigPayloadSchema = z.object({
   kimiProvider: optionalEnum(kimiProviderSchema),
   kimiThinkingMode: optionalEnum(kimiThinkingModeSchema),
   cursorDefaultModel: optionalString(),
-  cursorProvider: optionalEnum(cursorProviderSchema),
+  cursorProvider: optionalEnum(z.enum(['acp'])),
   cursorReasoningEffort: z.preprocess(
     (value) => typeof value === 'string' ? value.trim().toLowerCase() : value,
     z.union([cursorReasoningEffortSchema, z.literal('')]),
@@ -110,6 +113,13 @@ const uiConfigPayloadSchema = z.object({
   zcodeDefaultModel: optionalString(),
   zcodeProvider: optionalEnum(zcodeProviderSchema),
   zcodeMode: optionalEnum(zcodeModeSchema),
+  doubaoDefaultModel: optionalString(),
+  doubaoProvider: optionalEnum(doubaoProviderSchema),
+  doubaoMode: optionalEnum(doubaoModeSchema),
+  doubaoReasoningEffort: z.preprocess(
+    (value) => typeof value === 'string' ? value.trim().toLowerCase() : value,
+    z.union([doubaoReasoningEffortSchema, z.literal('')]),
+  ).optional(),
   uiAllowLan: z.boolean().optional(),
   uiAccessToken: optionalString(),
 }).strict();
@@ -168,12 +178,16 @@ export function configV2ToPayload(config: ConfigV2, presentation: UiConfigPresen
     kimiProvider: config.runtime.kimi.provider || 'tmux',
     kimiThinkingMode: config.runtime.kimi.thinkingMode || 'default',
     cursorDefaultModel: config.runtime.cursor.model || '',
-    cursorProvider: config.runtime.cursor.provider || 'tmux',
+    cursorProvider: 'acp',
     cursorReasoningEffort: config.runtime.cursor.reasoningEffort || '',
     cursorForce: config.runtime.cursor.force === true,
     zcodeDefaultModel: config.runtime.zcode.model || '',
     zcodeProvider: config.runtime.zcode.provider || 'tmux',
     zcodeMode: config.runtime.zcode.mode || 'build',
+    doubaoDefaultModel: config.runtime.doubao.model || '',
+    doubaoProvider: config.runtime.doubao.provider || 'acp',
+    doubaoMode: config.runtime.doubao.mode || 'normal',
+    doubaoReasoningEffort: config.runtime.doubao.reasoningEffort || '',
     uiAllowLan: config.bridge.uiAllowLan === true,
     uiAccessToken: config.bridge.uiAccessToken || '',
     channels: config.channels.map(v2ChannelToPayload),
@@ -247,7 +261,7 @@ export function mergeConfigV2HomePatch(current: ConfigV2, payload: Record<string
         model: parsed.cursorDefaultModel === undefined
           ? current.runtime.cursor.model
           : parsed.cursorDefaultModel || '',
-        provider: parsed.cursorProvider ?? current.runtime.cursor.provider,
+        provider: parsed.cursorProvider ?? 'acp',
         reasoningEffort: parsed.cursorReasoningEffort ?? current.runtime.cursor.reasoningEffort,
         force: hasPayloadKey(payload, 'cursorForce')
           ? parsed.cursorForce === true
@@ -259,6 +273,14 @@ export function mergeConfigV2HomePatch(current: ConfigV2, payload: Record<string
           : parsed.zcodeDefaultModel || '',
         provider: parsed.zcodeProvider ?? current.runtime.zcode.provider,
         mode: parsed.zcodeMode ?? current.runtime.zcode.mode,
+      },
+      doubao: {
+        model: parsed.doubaoDefaultModel === undefined
+          ? current.runtime.doubao.model
+          : parsed.doubaoDefaultModel || '',
+        provider: parsed.doubaoProvider ?? current.runtime.doubao.provider,
+        mode: parsed.doubaoMode ?? current.runtime.doubao.mode,
+        reasoningEffort: parsed.doubaoReasoningEffort ?? current.runtime.doubao.reasoningEffort,
       },
     },
     bridge: {

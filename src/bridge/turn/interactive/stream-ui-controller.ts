@@ -6,6 +6,7 @@ import type {
 } from '../../../channels/contracts.js';
 import { latestInputMessageId } from '../../../shared/accepted-input.js';
 import {
+  buildStopActions,
   finalizeStreamFeedback,
   pushStreamFeedbackActions,
   pushStreamFeedbackHistory,
@@ -73,6 +74,7 @@ export interface CreateInteractiveStreamUiControllerParams {
   isAborted(): boolean;
   endPreview(): void;
   normalizeFinalText(text: string): string;
+  getPendingUserInput?(): string | undefined;
   recordSnapshot?(sessionId: string, snapshot: StructuredStreamingUiSnapshot): void;
 }
 
@@ -89,19 +91,6 @@ export interface InteractiveStreamUiController {
   recordInactiveOnce(): void;
   finalizeOnce(status: InteractiveStreamUiTerminalStatus, responseText: string): Promise<boolean>;
   shouldSkipTextDelivery(): boolean;
-}
-
-function buildStopActions(
-  callbackData: string,
-  terminal?: InteractiveStreamUiTerminalStatus,
-): StructuredStreamingUiActionButton[][] {
-  if (terminal === 'completed') return [];
-  return [[{
-    text: terminal === 'interrupted' ? '已停止' : terminal ? '已结束' : '停止',
-    callbackData,
-    type: terminal ? 'default' : 'danger',
-    disabled: Boolean(terminal),
-  }]];
 }
 
 function createInteractiveStreamFeedback(
@@ -252,7 +241,7 @@ export function createInteractiveStreamUiController(
       ? getVisibleLastActivityAgeMs(nowMs)
       : lastActivityAgeMs;
     feedback.pushStatus(
-      effectiveLastActivityAgeMs == null
+      effectiveLastActivityAgeMs == null && !params.getPendingUserInput?.()
         ? buildStreamRuntimeStatus(params.streamState, nowMs)
         : formatStreamRuntimeStatus(
             Math.max(0, nowMs - params.streamState.startedAtMs),
@@ -261,6 +250,7 @@ export function createInteractiveStreamUiController(
             params.streamState.contextUsage,
             params.streamState.thinkingNote,
             nowMs,
+            params.getPendingUserInput?.(),
           ),
     );
     syncSnapshot();

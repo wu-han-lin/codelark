@@ -26,6 +26,8 @@ import {
   stripOutboundArtifactBlocksForStreaming,
 } from '../../channels/delivery/artifacts.js';
 import {
+  buildStopActions,
+  pushStreamFeedbackActions,
   finalizeStreamFeedback,
   pushStreamFeedbackHistory,
   pushStreamFeedbackNotice,
@@ -66,6 +68,9 @@ export interface MirrorFeedbackControllerDeps {
   onTurnSettled?(subscription: BridgeMirrorSubscription, turn: FinalizedBridgeMirrorTurn, messageId?: string): Promise<void>;
   onTurnCompleted?(subscription: BridgeMirrorSubscription, turn: FinalizedBridgeMirrorTurn, messageId?: string): Promise<void>;
   getConciseMode?(sessionId: string): boolean;
+  getReplyToMessageId?(subscription: BridgeMirrorSubscription, turn: BridgeMirrorTurnState): string | undefined;
+  buildStopCallbackData?(sessionId: string): string;
+  getPendingUserInput?(sessionId: string): string | undefined;
   getAdapter(channelType: string): BaseChannelAdapter | null | undefined;
   getThreadTitle(threadId: string, sessionId?: string, bindingId?: string): string | null | undefined;
   getRuntimeTags?(threadId: string, sessionId?: string, bindingId?: string): string[];
@@ -103,6 +108,12 @@ export interface MirrorFeedbackController {
 
 const MIRROR_TERMINAL_ERROR_STATUS_MAX_CHARS = 600;
 
+interface StructuredRuntimeError {
+  type: string;
+  message: string;
+  code: string;
+}
+
 function compactTerminalErrorStatus(value: string): string {
   const normalized = value.replace(/\s+/gu, ' ').trim();
   const chars = Array.from(normalized);
@@ -110,10 +121,52 @@ function compactTerminalErrorStatus(value: string): string {
   return `${chars.slice(0, MIRROR_TERMINAL_ERROR_STATUS_MAX_CHARS - 1).join('')}…`;
 }
 
+function parseStructuredRuntimeError(errorText: string | undefined): StructuredRuntimeError | null {
+  const raw = (errorText || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const root = parsed && typeof parsed === 'object'
+      ? ((parsed as { error?: unknown }).error && typeof (parsed as { error?: unknown }).error === 'object'
+          ? (parsed as { error: Record<string, unknown> }).error
+          : parsed as Record<string, unknown>)
+      : null;
+    if (!root) return null;
+    return {
+      type: typeof root.type === 'string' ? root.type.trim() : '',
+      message: typeof root.message === 'string' ? root.message.trim() : '',
+      code: typeof root.code === 'string' || typeof root.code === 'number' ? String(root.code).trim() : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatMirrorTerminalErrorDetail(errorText: string | undefined): string {
+  const raw = (errorText || '').trim();
+  if (!raw) return 'Codex 任务异常结束，但没有返回具体原因。';
+  const structured = parseStructuredRuntimeError(raw);
+  if (structured?.type === 'no_db_connection') {
+    const identity = [structured.code, structured.type].filter(Boolean).join(' · ');
+    return [
+      `Codex 的模型请求被上游服务拒绝：服务端没有可用的数据库连接${identity ? `（${identity}）` : ''}。`,
+      '这不是 CodeLark 本地会话数据库断开；本次模型请求没有完成。',
+    ].join(' ');
+  }
+  if (structured) {
+    const parts = [structured.type, structured.message, structured.code ? `code ${structured.code}` : '']
+      .filter((part, index, values) => part && values.indexOf(part) === index);
+    if (parts.length > 0) return parts.join(' · ');
+  }
+  return raw;
+}
+
 function appendTerminalErrorText(text: string, errorText: string | undefined): string {
-  const error = (errorText || '').trim();
-  if (!error || text.includes(error)) return text;
-  return [text.trim(), `❌ 错误原因：${error}`].filter(Boolean).join('\n\n');
+  const raw = (errorText || '').trim();
+  if (!raw) return text;
+  const detail = formatMirrorTerminalErrorDetail(raw);
+  if (text.includes(raw) || text.includes(detail)) return text;
+  return [text.trim(), `❌ 错误原因：${detail}`].filter(Boolean).join('\n\n');
 }
 
 function appendRuntimeNoticeText(
@@ -131,19 +184,15 @@ function appendRuntimeNoticeText(
 export function formatMirrorTerminalErrorStatus(errorText: string | undefined): string {
   const raw = (errorText || '').trim();
   if (!raw) return '❌ 异常';
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    const root = parsed && typeof parsed === 'object'
-      ? ((parsed as { error?: unknown }).error && typeof (parsed as { error?: unknown }).error === 'object'
-          ? (parsed as { error: Record<string, unknown> }).error
-          : parsed as Record<string, unknown>)
-      : null;
-    const type = typeof root?.type === 'string' ? root.type.trim() : '';
-    const message = typeof root?.message === 'string' ? root.message.trim() : '';
-    const parts = [type, message].filter((part, index, values) => part && values.indexOf(part) === index);
+  const structured = parseStructuredRuntimeError(raw);
+  if (structured?.type === 'no_db_connection') {
+    const identity = [structured.code, structured.type].filter(Boolean).join(' · ');
+    return compactTerminalErrorStatus(`❌ 模型服务连接异常${identity ? ` · ${identity}` : ''}`);
+  }
+  if (structured) {
+    const parts = [structured.type, structured.message]
+      .filter((part, index, values) => part && values.indexOf(part) === index);
     if (parts.length > 0) return compactTerminalErrorStatus(`❌ ${parts.join(' · ')}`);
-  } catch {
-    // Preserve non-JSON runtime errors below.
   }
   return compactTerminalErrorStatus(`❌ ${raw}`);
 }
@@ -298,6 +347,15 @@ export function createMirrorFeedbackController(
     return tags.length > 0 ? `${baseTitle}  ${tags.map(formatStreamTagLabel).join(' ')}` : baseTitle;
   }
 
+  function pushMirrorStopActions(
+    subscription: BridgeMirrorSubscription, streamKey: string, adapter: BaseChannelAdapter,
+    status?: 'completed' | 'interrupted' | 'error',
+  ): void {
+    const callback = deps.buildStopCallbackData?.(subscription.sessionId);
+    if (!callback) return;
+    pushStreamFeedbackActions({ adapter, channelType: subscription.channelType, chatId: subscription.chatId, streamKey }, buildStopActions(callback, status));
+  }
+
   function startMirrorStreaming(
     subscription: BridgeMirrorSubscription,
     turnState: BridgeMirrorTurnState,
@@ -315,13 +373,14 @@ export function createMirrorFeedbackController(
           ...conciseContextMetadata(turnState),
           userMessageCount: turnState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length }
         : metadata, turnState.streamKey);
-      adapter.onMirrorStreamStart?.(subscription.chatId, turnState.streamKey);
+      adapter.onMirrorStreamStart?.(subscription.chatId, turnState.streamKey, deps.getReplyToMessageId?.(subscription, turnState));
       deps.onMirrorStreamStart?.(subscription, turnState);
       if (!adapter.onMirrorStreamStart) {
         adapter.onStreamText?.(subscription.chatId, '', turnState.streamKey);
       }
       turnState.streamStarted = true;
       streamOwnerAdapters.set(turnState, adapter);
+      pushMirrorStopActions(subscription, turnState.streamKey, adapter);
     } catch {
       // Non-critical best effort only.
     }
@@ -377,6 +436,7 @@ export function createMirrorFeedbackController(
       turnState.contextUsage,
       usesConcise(subscription, turnState) ? null : turnState.thinkingNote,
       nowMs,
+      deps.getPendingUserInput?.(subscription.sessionId),
     );
     if (turnState.lastStatusText === statusText) return;
 
@@ -495,6 +555,7 @@ export function createMirrorFeedbackController(
       streamingArtifacts.delete(pendingTurn.streamKey);
       void streamedArtifactDelivery.close();
     }
+    pushMirrorStopActions(subscription, pendingTurn.streamKey, adapter, status);
     void finalizeStreamFeedback(
       createStreamTarget(subscription, pendingTurn, adapter),
       status,
@@ -637,6 +698,7 @@ export function createMirrorFeedbackController(
           chatId: subscription.chatId,
           streamKey: turn.streamKey,
         }) || undefined;
+        if (streamMessageId) pushMirrorStopActions(subscription, turn.streamKey, adapter, terminalStatus);
         const streamFinalizeText = !concise && streamMessageId && !turn.timedOut ? '' : streamText;
         const finalized = await finalizeStreamFeedback(
           {

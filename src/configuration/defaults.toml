@@ -40,7 +40,7 @@ thinking_mode = "default"
 
 [runtime.cursor]
 model = "gpt-5.3-codex"
-provider = "tmux"
+provider = "acp"
 force = false
 reasoning_effort = ""
 
@@ -48,6 +48,12 @@ reasoning_effort = ""
 model = ""
 provider = "tmux"
 mode = "build"
+
+[runtime.doubao]
+model = ""
+provider = "acp"
+mode = "normal"
+reasoning_effort = ""
 
 [[channels]]
 id = "feishu-default"
@@ -64,6 +70,7 @@ app_secret = ""
 site = "feishu"
 allowed_users = []
 customer_service_chats = []
+thread_reply_chats = []
 customer_service_control_users = []
 streaming_enabled = true
 feedback_markdown_enabled = true

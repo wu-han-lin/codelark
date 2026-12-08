@@ -57,7 +57,7 @@
       "type": "object",
       "properties": {
         "agent": {
-          "enum": ["codex", "claude", "kimi", "cursor", "zcode"]
+          "enum": ["codex", "claude", "kimi", "cursor", "zcode", "doubao"]
         },
         "codex": {
           "$ref": "#/$defs/codex"
@@ -73,6 +73,9 @@
         },
         "zcode": {
           "$ref": "#/$defs/zcode"
+        },
+        "doubao": {
+          "$ref": "#/$defs/doubao"
         }
       },
       "additionalProperties": false
@@ -97,6 +100,10 @@
         },
         "network_access": {
           "type": "boolean"
+        },
+        "context_window": {
+          "type": "integer",
+          "minimum": 2
         },
         "reasoning_effort": {
           "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
@@ -151,7 +158,7 @@
           "type": "string"
         },
         "provider": {
-          "const": "tmux"
+          "enum": ["tmux", "acp"]
         },
         "reasoning_effort": {
           "enum": ["", "low", "medium", "high", "xhigh", "max"]
@@ -173,6 +180,24 @@
         },
         "mode": {
           "enum": ["build", "edit", "plan", "yolo"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "doubao": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "const": "acp"
+        },
+        "mode": {
+          "enum": ["normal", "plan", "yolo"]
+        },
+        "reasoning_effort": {
+          "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
         }
       },
       "additionalProperties": false

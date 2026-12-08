@@ -123,7 +123,7 @@ export type ToolCallDetail =
     };
 
 export interface ToolCallInfo {
-  /** Keep the complete retained output inside the expanded tool panel. */
+  /** Show a bounded output preview in the expanded panel; retain the original output separately. */
   showOutput?: boolean;
   id: string;
   name: string;
@@ -202,4 +202,21 @@ export interface ContextUsageInfo {
   modelContextWindow?: number;
   lastTokenUsage?: ContextTokenUsage;
   totalTokenUsage?: ContextTokenUsage;
+}
+
+export interface StreamingCardHandle {
+  cardId: string;
+  messageId: string;
+  sequence: number;
+  replyToMessageId?: string;
+  replyInThread?: boolean;
+  startTime: number;
+  page?: {
+    continuationIndex: number;
+    historyItemOffset: number;
+    historyToolCallOffset: number;
+    historyTextOffset: number;
+    toolCallOffset: number;
+    historyPayloadBytesLimit?: number;
+  };
 }

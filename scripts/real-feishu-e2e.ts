@@ -56,8 +56,8 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-type RuntimeName = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode';
-type ProviderName = 'sdk' | 'tmux';
+type RuntimeName = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+type ProviderName = 'sdk' | 'tmux' | 'acp';
 
 const COMMAND_RESPONSE_TIMEOUT_MS = 15_000;
 const FILTERED_MESSAGE_OBSERVE_MS = 6_000;
@@ -111,6 +111,8 @@ interface CliOptions {
   testUserAccessToken: string;
   testLarkCliConfigDir: string;
   testLarkCliXdgDataHome: string;
+  /** 已降级（keychain-downgrade 完成）且已初始化过的 lark-cli 配置目录，作为隔离 runtime HOME 的种子，避免 config init 触碰 macOS 系统钥匙串弹窗。 */
+  larkCliSeedHome: string;
   feishuSite: FeishuSite;
   larkProfile: string;
   scenario: string;
@@ -120,6 +122,7 @@ interface CliOptions {
   message: string;
   codexModel: string;
   cursorModel: string;
+  doubaoModel: string;
   timeoutMs: number;
   pollMs: number;
   outputPath: string;
@@ -301,6 +304,7 @@ interface MessageObservation {
 interface CommandReplyExpectation {
   command: string;
   expectedTexts: string[];
+  matchAnyText?: boolean;
   expectedForbiddenTexts?: string[];
   expectedReplyMessageTypes: string[];
   expectedReplyContentKeys: string[];
@@ -314,6 +318,9 @@ interface ReplyExpectation {
   forbiddenTexts: string[];
   messageTypes: string[];
   contentKeys: string[];
+  // When true, any bot reply in the thread may contain any one of `texts`,
+  // instead of requiring a single reply to contain all of them.
+  matchAnyText?: boolean;
 }
 
 interface ScenarioDefinition {
@@ -924,6 +931,7 @@ function sessionManagementProviderSettingCommand(options: CliOptions): string {
   if (options.runtime === 'kimi') return '/set kimiProvider tmux';
   if (options.runtime === 'cursor') return '/set cursorProvider tmux';
   if (options.runtime === 'zcode') return '/set zcodeProvider tmux';
+  if (options.runtime === 'doubao') return '/set doubaoProvider acp';
   return `/set claudeProvider ${options.runtime === 'claude' ? options.provider : 'tmux'}`;
 }
 
@@ -944,6 +952,7 @@ function runtimeProviderCommandTitle(runtime: RuntimeName): string {
   if (runtime === 'kimi') return 'Kimi Provider';
   if (runtime === 'cursor') return 'Cursor Provider';
   if (runtime === 'zcode') return 'ZCode Provider';
+  if (runtime === 'doubao') return 'Doubao Provider';
   return 'Codex Provider';
 }
 
@@ -952,6 +961,7 @@ function runtimeDisplayLabel(runtime: RuntimeName): string {
   if (runtime === 'kimi') return 'Kimi Code';
   if (runtime === 'cursor') return 'Cursor';
   if (runtime === 'zcode') return 'ZCode';
+  if (runtime === 'doubao') return 'Doubao';
   return 'Codex';
 }
 
@@ -960,6 +970,7 @@ function runtimeIdentityFieldName(runtime: RuntimeName): string {
   if (runtime === 'kimi') return 'kimi_session_id';
   if (runtime === 'cursor') return 'cursor_session_id';
   if (runtime === 'zcode') return 'zcode_session_id';
+  if (runtime === 'doubao') return 'doubao_session_id';
   return 'codex_thread_id';
 }
 
@@ -1161,6 +1172,7 @@ const VALUE_CLI_OPTIONS = new Set([
   '--message',
   '--codex-model',
   '--cursor-model',
+  '--doubao-model',
   '--timeout-ms',
   '--poll-ms',
   '--output',
@@ -1189,8 +1201,8 @@ function validateCliArgs(argv: string[]): void {
 }
 
 function parseRuntimeName(raw: string): RuntimeName {
-  if (raw === 'codex' || raw === 'claude' || raw === 'kimi' || raw === 'cursor' || raw === 'zcode') return raw;
-  throw new Error(`Invalid runtime "${raw}". Expected codex, claude, kimi, cursor, or zcode.`);
+  if (raw === 'codex' || raw === 'claude' || raw === 'kimi' || raw === 'cursor' || raw === 'zcode' || raw === 'doubao') return raw;
+  throw new Error(`Invalid runtime "${raw}". Expected codex, claude, kimi, cursor, zcode, or doubao.`);
 }
 
 function parseClaudeExecutable(raw: string): ClaudeExecutable {
@@ -1345,6 +1357,11 @@ function parseOptions(argv: string[]): CliOptions {
     testUserAccessToken: valueArg(argv, '--test-user-access-token', process.env.CODELARK_REAL_FEISHU_TEST_USER_ACCESS_TOKEN || ''),
     testLarkCliConfigDir: valueArg(argv, '--test-lark-cli-config-dir', process.env.CODELARK_REAL_FEISHU_TEST_LARK_CLI_CONFIG_DIR || ''),
     testLarkCliXdgDataHome: valueArg(argv, '--test-lark-cli-xdg-data-home', process.env.CODELARK_REAL_FEISHU_TEST_LARK_CLI_XDG_DATA_HOME || ''),
+    larkCliSeedHome: valueArg(
+      argv,
+      '--lark-cli-seed-home',
+      process.env.CODELARK_REAL_FEISHU_TEST_LARK_CLI_SEED_HOME || process.env.CODELARK_REAL_FEISHU_AUTH_HOME || '',
+    ),
     feishuSite: parseFeishuSite(siteArg),
     larkProfile: valueArg(argv, '--lark-profile', ''),
     scenario,
@@ -1354,6 +1371,7 @@ function parseOptions(argv: string[]): CliOptions {
     message: valueArg(argv, '--message', defaultMessage),
     codexModel: valueArg(argv, '--codex-model', process.env.CODELARK_REAL_FEISHU_CODEX_MODEL || (hasFlag(argv, '--codex-app-server') ? fixtureModel : 'gpt-5.5')),
     cursorModel: valueArg(argv, '--cursor-model', process.env.CODELARK_REAL_FEISHU_CURSOR_MODEL || 'gpt-5.3-codex'),
+    doubaoModel: valueArg(argv, '--doubao-model', process.env.CODELARK_REAL_FEISHU_DOUBAO_MODEL || ''),
     timeoutMs: parsePositiveIntOption(argv, '--timeout-ms', 120_000),
     pollMs: parsePositiveIntOption(argv, '--poll-ms', 2_000),
     outputPath: valueArg(argv, '--output', ''),
@@ -1365,7 +1383,7 @@ function parseOptions(argv: string[]): CliOptions {
 
 function normalizeProviderForRuntime(runtime: RuntimeName, raw: string): ProviderName {
   const provider = raw.trim().toLowerCase();
-  if (!provider) return 'tmux';
+  if (!provider) return runtime === 'doubao' ? 'acp' : 'tmux';
   if (runtime === 'codex') {
     if (provider === 'sdk' || provider === 'tmux') return provider;
     throw new Error(`Invalid Codex provider "${raw}". Expected sdk or tmux.`);
@@ -1375,12 +1393,16 @@ function normalizeProviderForRuntime(runtime: RuntimeName, raw: string): Provide
     throw new Error(`Invalid Kimi provider "${raw}". Expected tmux.`);
   }
   if (runtime === 'cursor') {
-    if (provider === 'tmux') return provider;
-    throw new Error(`Invalid Cursor provider "${raw}". Expected tmux.`);
+    if (provider === 'tmux' || provider === 'acp') return provider;
+    throw new Error(`Invalid Cursor provider "${raw}". Expected acp or tmux.`);
   }
   if (runtime === 'zcode') {
     if (provider === 'tmux') return provider;
     throw new Error(`Invalid ZCode provider "${raw}". Expected tmux.`);
+  }
+  if (runtime === 'doubao') {
+    if (provider === 'acp') return provider;
+    throw new Error(`Invalid Doubao provider "${raw}". Expected acp.`);
   }
   if (provider === 'sdk' || provider === 'tmux') return provider;
   throw new Error(`Invalid Claude provider "${raw}". Expected sdk or tmux.`);
@@ -1424,15 +1446,17 @@ function printUsage(): void {
     '  --test-user-access-token <u-...> Optional current bridge app user access token for deleting user-owned test groups',
     '  --test-lark-cli-config-dir <dir> Optional lark-cli config dir used for user-side send/read/create/delete actions',
     '  --test-lark-cli-xdg-data-home <dir> Optional XDG_DATA_HOME used for user-side lark-cli auth tokens',
+    '  --lark-cli-seed-home <dir>   Keychain-downgraded lark-cli home copied into the isolated runtime HOME so the bridge never writes the macOS Keychain; defaults to CODELARK_REAL_FEISHU_AUTH_HOME (env CODELARK_REAL_FEISHU_TEST_LARK_CLI_SEED_HOME)',
     '  --feishu-site <site>       feishu|lark, default feishu',
     '  --lark-profile <name>      Optional lark-cli profile for user identity',
     '  --test-bot-open-id <ou_>        Optional bot open_id for structured cloud document mention comments',
     '  --scenario <name>          runtime-message|basic-dialogue-suite|command-state|session-management|history-boundaries|history-attachments|history-empty-isolation|history-long-truncation|history-suite|card-forms|agent-question-forms|markdown-rendering|doc-as-chat-from-scratch|message-only|require-at-toggle',
     '  --commands <list>          Extra commands to run before the final message; JSON array or ;; separated',
     '  --chat-id <oc_>            Existing real test group; skips /new creation',
-    '  --runtime <claude|codex|kimi|cursor|zcode> Runtime to validate after group creation',
+    '  --runtime <claude|codex|kimi|cursor|zcode|doubao> Runtime to validate after group creation',
     '  --cursor-model <model>    Cursor model for the isolated bridge; default gpt-5.3-codex',
-    '  --provider <name>          Codex/Claude: sdk|tmux; Kimi/Cursor/ZCode: tmux. Default tmux.',
+    '  --doubao-model <model>    Doubao model for the isolated bridge; default follows Doubao CLI',
+    '  --provider <name>          Codex/Claude: sdk|tmux; Kimi/ZCode: tmux; Cursor: acp|tmux; Doubao: acp.',
     '  --channel-type <id>        Bridge channel type, default feishu-env',
     '  --workdir <path>           Working directory for /new',
     '  --message <text>           Test message to send as user',
@@ -1472,6 +1496,7 @@ function providerMatrixForScenario(scenario: ScenarioDefinition): string[] {
       `${scenario.testNamePrefix}::kimi-tmux`,
       `${scenario.testNamePrefix}::cursor-tmux`,
       `${scenario.testNamePrefix}::zcode-tmux`,
+      `${scenario.testNamePrefix}::doubao-acp`,
     ];
   }
   if (scenario.providerCoverage === 'representative-provider') {
@@ -1560,8 +1585,8 @@ function listScenarioMetadata(): unknown[] {
 function parseRuntimeProviderFromTestName(testName: string): { runtime?: RuntimeName; provider?: ProviderName } {
   const suffix = testName.split('::').pop() || '';
   const [runtime, provider] = suffix.split('-');
-  if ((runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode')
-    && (provider === 'sdk' || provider === 'tmux')) {
+  if ((runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao')
+    && (provider === 'sdk' || provider === 'tmux' || provider === 'acp')) {
     return { runtime, provider };
   }
   return {};
@@ -1569,7 +1594,7 @@ function parseRuntimeProviderFromTestName(testName: string): { runtime?: Runtime
 
 function coverageEntriesForScenario(scenario: ScenarioDefinition): Omit<CoverageMatrixEntry, 'evidence'>[] {
   if (scenario.providerCoverage === 'runtime-neutral') {
-    const matchingTestNames = ['codex', 'claude', 'kimi', 'cursor', 'zcode'].map((runtime) => `${scenario.testNamePrefix}::${runtime}`);
+    const matchingTestNames = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'].map((runtime) => `${scenario.testNamePrefix}::${runtime}`);
     return [{
       scenario: scenario.name,
       testName: `${scenario.testNamePrefix}::runtime-neutral`,
@@ -2094,17 +2119,30 @@ function isPathInside(parentPath: string, childPath: string): boolean {
 }
 
 function realFeishuTmuxTempDir(options: Pick<CliOptions, 'runRoot'>): string {
-  return path.join(options.runRoot, 'tmux');
+  // macOS caps Unix socket paths at 104 bytes. The default TMPDIR prefix is
+  // ~49 bytes and runRoot names add another ~50+, so
+  // <runRoot>/tmux/tmux-<uid>/default (~109 bytes) cannot host a tmux server.
+  // Use a short private root under /tmp keyed by the run directory inode; the
+  // kill-server cleanup resolves the same path through this function.
+  const explicit = process.env.CODELARK_REAL_FEISHU_TMUX_DIR;
+  if (explicit) return path.resolve(explicit);
+  let inode = '';
+  try {
+    inode = String(fs.statSync(options.runRoot).ino);
+  } catch {
+    inode = String(process.pid);
+  }
+  return path.join('/tmp', `clk-rf-tmux-${inode}`);
 }
 
 function hasOwnedIsolatedTmuxRoot(options: Pick<CliOptions, 'runRoot'>): boolean {
-  const runRoot = path.resolve(options.runRoot);
+  // The tmux root is now a short /tmp directory derived from the run root
+  // inode, not a child of runRoot, so ownership is a marker file written by
+  // launchBridgeChild when it creates the directory.
   const tmuxTempDir = path.resolve(realFeishuTmuxTempDir(options));
-  if (!path.basename(runRoot).startsWith('clk-real-feishu-') || !isPathInside(runRoot, tmuxTempDir)) {
-    return false;
-  }
   try {
-    return fs.statSync(tmuxTempDir).isDirectory();
+    const marker = JSON.parse(fs.readFileSync(path.join(tmuxTempDir, '.clk-real-feishu-run'), 'utf-8')) as { runRoot?: unknown };
+    return typeof marker.runRoot === 'string' && path.resolve(marker.runRoot) === path.resolve(options.runRoot);
   } catch {
     return false;
   }
@@ -2128,14 +2166,17 @@ function isolatedTmuxChildEnv(
 }
 
 async function stopIsolatedTmuxServer(options: Pick<CliOptions, 'runRoot'>): Promise<void> {
+  const tmuxTempDir = realFeishuTmuxTempDir(options);
   if (!hasOwnedIsolatedTmuxRoot(options)) return;
   try {
-    await execFileAsync('tmux', ['-S', path.join(realFeishuTmuxTempDir(options), `tmux-${process.getuid?.() ?? 0}`, 'default'), 'kill-server'], {
+    await execFileAsync('tmux', ['-S', path.join(tmuxTempDir, `tmux-${process.getuid?.() ?? 0}`, 'default'), 'kill-server'], {
       env: isolatedTmuxChildEnv(options),
       timeout: 5_000,
     });
   } catch {
     // No tmux server was started for this run, or tmux is unavailable.
+  } finally {
+    fs.rmSync(tmuxTempDir, { recursive: true, force: true });
   }
 }
 
@@ -3084,6 +3125,11 @@ function prepareRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
     codexAuthSource = 'env-api-key';
   } else if (codexApiKey) {
     writeCodexApiKeyAuth(options.codexHome, codexApiKey);
+    // auth.json alone is not enough: the model_provider/base_url live in
+    // config.toml. Copy the host config so the key authenticates against the
+    // same LiteLLM endpoint (or whatever the host points at).
+    const hostCodexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    copyFileIfExists(path.join(hostCodexHome, 'config.toml'), path.join(options.codexHome, 'config.toml'));
     codexAuthSource = 'env-api-key';
   } else {
     const hostCodexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
@@ -3140,7 +3186,7 @@ function prepareRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
 
   return {
     runtimeHome: options.runtimeHome,
-    bridgeHome: options.runtime === 'cursor' ? os.homedir() : options.runtimeHome,
+    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' ? os.homedir() : options.runtimeHome,
     codexHome: options.codexHome,
     claudeHome: options.claudeHome,
     kimiHome: options.kimiHome,
@@ -3174,7 +3220,7 @@ function plannedRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
     : resolveKimiExecutablePath();
   return {
     runtimeHome: options.runtimeHome,
-    bridgeHome: options.runtime === 'cursor' ? os.homedir() : options.runtimeHome,
+    bridgeHome: options.runtime === 'cursor' || options.runtime === 'doubao' ? os.homedir() : options.runtimeHome,
     codexHome: options.codexHome,
     claudeHome: options.claudeHome,
     kimiHome: options.kimiHome,
@@ -3199,44 +3245,63 @@ function plannedRuntimeEnvironment(options: CliOptions): RuntimeEnvironmentPlan 
   };
 }
 
-function initializeIsolatedLarkCliConfig(options: CliOptions): RuntimeEnvironmentPlan['larkCliConfigSource'] {
-  if (options.dryRun || !options.launchBridge) return 'not-needed';
-  if (!options.testFeishuAppId || !options.testFeishuAppSecret) return 'missing';
+function copySeedLarkCliConfig(seedHome: string, runtimeHome: string): boolean {
+  const seedLarkCliDir = path.join(seedHome, '.lark-cli');
+  const seedKeychainDir = path.join(seedHome, 'Library', 'Application Support', 'lark-cli');
+  if (!fs.existsSync(path.join(seedLarkCliDir, 'config.json'))) return false;
+  const runtimeLarkCliDir = path.join(runtimeHome, '.lark-cli');
+  fs.mkdirSync(runtimeLarkCliDir, { recursive: true, mode: 0o700 });
+  fs.cpSync(seedLarkCliDir, runtimeLarkCliDir, { recursive: true });
+  if (fs.existsSync(seedKeychainDir)) {
+    const runtimeKeychainDir = path.join(runtimeHome, 'Library', 'Application Support', 'lark-cli');
+    fs.mkdirSync(runtimeKeychainDir, { recursive: true, mode: 0o700 });
+    fs.cpSync(seedKeychainDir, runtimeKeychainDir, { recursive: true });
+  }
+  return true;
+}
+
+function softInitializeIsolatedLarkCliConfig(options: CliOptions): void {
+  // Creates the isolated runtime directories and copies a keychain-downgraded
+  // seed when one is configured. Missing/invalid seeds are NOT fatal here: the
+  // user-authorization preflight must still run (its failure messages are the
+  // documented gate), and assertIsolatedLarkCliConfigReady enforces the seed
+  // before the bridge actually starts.
+  if (options.dryRun || !options.launchBridge) return;
   fs.mkdirSync(options.runtimeHome, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(options.runtimeHome, '.local', 'share'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(options.runtimeHome, '.config'), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(options.runtimeHome, '.cache'), { recursive: true, mode: 0o700 });
   const larkCliConfigPath = path.join(options.runtimeHome, '.lark-cli', 'config.json');
   const existingConfig = readJsonIfExists<{ apps?: Array<{ appId?: string }> }>(larkCliConfigPath, {});
-  if (!existingConfig.apps?.some((app) => app.appId === options.testFeishuAppId)) {
-    execFileSync(
-      'npx',
-      [
-        'lark-cli',
-        'config',
-        'init',
-        '--app-id',
-        options.testFeishuAppId,
-        '--brand',
-        options.feishuSite,
-        '--app-secret-stdin',
-      ],
-      {
-        cwd: process.cwd(),
-        env: sanitizedChildEnv({
-          HOME: options.runtimeHome,
-          USERPROFILE: options.runtimeHome,
-          XDG_DATA_HOME: path.join(options.runtimeHome, '.local', 'share'),
-          XDG_CONFIG_HOME: path.join(options.runtimeHome, '.config'),
-          XDG_CACHE_HOME: path.join(options.runtimeHome, '.cache'),
-        }),
-        input: options.testFeishuAppSecret,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      },
+  if (existingConfig.apps?.some((app) => app.appId === options.testFeishuAppId)) return;
+  if (options.larkCliSeedHome && copySeedLarkCliConfig(options.larkCliSeedHome, options.runtimeHome)) {
+    process.stderr.write(
+      `[real-feishu-e2e] Seeded isolated lark-cli config from ${options.larkCliSeedHome} into HOME=${options.runtimeHome} app=${options.testFeishuAppId} (no keychain access)\n`,
     );
-    process.stderr.write(`[real-feishu-e2e] Initialized isolated lark-cli config in HOME=${options.runtimeHome} app=${options.testFeishuAppId}\n`);
   }
-  return 'test-env-app';
+}
+
+function assertIsolatedLarkCliConfigReady(options: CliOptions): void {
+  const larkCliConfigPath = path.join(options.runtimeHome, '.lark-cli', 'config.json');
+  const config = readJsonIfExists<{ apps?: Array<{ appId?: string }> }>(larkCliConfigPath, {});
+  if (config.apps?.some((app) => app.appId === options.testFeishuAppId)) return;
+  throw new Error(
+    '[real-feishu-e2e] isolated lark-cli config for the test app is not initialized, and spawning '
+      + '`lark-cli config init` would write the macOS Keychain and raise a system prompt. '
+      + 'Provide a keychain-downgraded seed via --lark-cli-seed-home or CODELARK_REAL_FEISHU_AUTH_HOME '
+      + '(run `lark-cli config keychain-downgrade` once on that profile from an interactive session).',
+  );
+}
+
+// Kept for prepareRuntimeEnvironment(): idempotent, throws the seed error only
+// if the post-preflight assertion somehow did not run.
+function initializeIsolatedLarkCliConfig(options: CliOptions): RuntimeEnvironmentPlan['larkCliConfigSource'] {
+  if (options.dryRun || !options.launchBridge) return 'not-needed';
+  if (!options.testFeishuAppId || !options.testFeishuAppSecret) return 'missing';
+  softInitializeIsolatedLarkCliConfig(options);
+  const larkCliConfigPath = path.join(options.runtimeHome, '.lark-cli', 'config.json');
+  const existingConfig = readJsonIfExists<{ apps?: Array<{ appId?: string }> }>(larkCliConfigPath, {});
+  return existingConfig.apps?.some((app) => app.appId === options.testFeishuAppId) ? 'test-env-app' : 'missing';
 }
 
 function isolatedLarkCliEnv(options: CliOptions): Record<string, string> {
@@ -3457,6 +3522,11 @@ function hasBotReplyToMessageMatching(
     const content = messageContent(message);
     if (forbiddenTexts.some((forbiddenText) => content.includes(forbiddenText))) return false;
     if (requiredTexts.length === 0) return true;
+    if (expectation.matchAnyText) {
+      // Split across multiple replies (e.g. an immediate ack followed by a
+      // background tmux-view readiness notice): any key phrase in any reply.
+      return requiredTexts.some((requiredText) => containsGeneratedReplyTexts(content, sourceText, [requiredText]));
+    }
     return containsGeneratedReplyTexts(content, sourceText, requiredTexts);
   });
 }
@@ -4561,7 +4631,7 @@ function unexpectedMirrorIssues(options: CliOptions, report: ReturnType<typeof l
   const mirrorKeys = report.streamKeys.filter((key) => key.startsWith('mirror:'));
   const directKeys = report.streamKeys.filter((key) => key.startsWith('im:'));
   const issues: string[] = [];
-  const directProvider = options.provider === 'sdk' || options.runtime === 'cursor' || options.runtime === 'zcode';
+  const directProvider = options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao';
   if (directProvider && mirrorKeys.length > 0) {
     issues.push(`${options.runtime}-${options.provider} direct provider produced mirror streams: ${mirrorKeys.join(', ')}`);
   }
@@ -4587,7 +4657,7 @@ function providerOutputPathIssues(options: CliOptions, report: ReturnType<typeof
   if (options.scenario === 'require-at-toggle') return [];
 
   const issues: string[] = [];
-  if (options.provider === 'sdk' || options.runtime === 'cursor' || options.runtime === 'zcode') {
+  if (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao') {
     if (directKeys.length === 0) {
       issues.push(`${options.runtime}-${options.provider} direct provider did not produce a direct IM stream; streamKeys=${report.streamKeys.join(', ') || '[none]'}`);
     }
@@ -4921,12 +4991,14 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'kimi') return ['当前 Kimi Code 模型'];
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 模型'];
     if (options.runtime === 'zcode') return ['当前 ZCode 模型'];
+    if (options.runtime === 'doubao') return ['当前 Doubao 模型'];
     return ['当前模型'];
   }
   if (command === '/mode') {
     if (options.runtime === 'kimi') return ['Kimi Code 模式固定'];
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 模式'];
     if (options.runtime === 'zcode') return ['当前 ZCode 模式'];
+    if (options.runtime === 'doubao') return ['当前 Doubao 模式'];
     return ['当前模式', 'Runtime', options.runtime];
   }
   if (command === '/provider') {
@@ -4934,6 +5006,7 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'kimi') return ['当前 Kimi Provider'];
     if (options.runtime === 'cursor') return ['当前 Cursor Provider'];
     if (options.runtime === 'zcode') return ['当前 ZCode Provider'];
+    if (options.runtime === 'doubao') return ['当前 Doubao Provider'];
     return ['当前 Codex Provider'];
   }
   if (command === '/sandbox') {
@@ -4941,6 +5014,7 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'kimi') return ['Kimi Code 不支持 Bridge 沙箱设置'];
     if (options.runtime === 'cursor') return ['Cursor Agent 不支持 Bridge 沙箱设置'];
     if (options.runtime === 'zcode') return ['ZCode 不支持 Bridge 沙箱设置'];
+    if (options.runtime === 'doubao') return ['Doubao 不支持 Bridge 沙箱设置'];
     return ['当前 Codex 沙箱'];
   }
   if (command === '/network') {
@@ -4948,6 +5022,7 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'kimi') return ['Kimi Code 不支持 Bridge 网络开关'];
     if (options.runtime === 'cursor') return ['Cursor Agent 不支持 Bridge 网络开关'];
     if (options.runtime === 'zcode') return ['ZCode 不支持 Bridge 网络开关'];
+    if (options.runtime === 'doubao') return ['Doubao 不支持 Bridge 网络开关'];
     return ['当前 Codex 网络'];
   }
   if (command === '/reasoning') {
@@ -4955,6 +5030,7 @@ function commandStateExpectedTexts(options: CliOptions, text: string): string[] 
     if (options.runtime === 'kimi') return ['当前 Kimi Code Thinking 模式'];
     if (options.runtime === 'cursor') return ['当前 Cursor Agent 思考级别'];
     if (options.runtime === 'zcode') return ['ZCode 思考级别由模型管理'];
+    if (options.runtime === 'doubao') return ['当前 Doubao 思考级别'];
     return ['当前思考级别'];
   }
   if (command === '//goal' && options.runtime === 'zcode') {
@@ -5011,6 +5087,11 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
   const command = text.trim();
   if (command === `/runtime ${options.runtime}`) return ['Runtime', options.runtime];
   if (command === `/p ${options.provider}`) {
+    if (options.runtime === 'codex' && options.provider === 'tmux') {
+      // Same shared-thread/tmux-view phrasing as runtime-message; may split
+      // across two replies, hence the OR match flag at expectation build time.
+      return [runtimeProviderCommandTitle(options.runtime), '共享 Codex 线程已就绪', '已建立 tmux 查看入口'];
+    }
     return [
       runtimeProviderCommandTitle(options.runtime),
       options.provider,
@@ -5022,6 +5103,7 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
     if (options.runtime === 'kimi') return ['已更新全局配置', 'runtime.kimi.provider', 'tmux'];
     if (options.runtime === 'cursor') return ['已更新全局配置', 'runtime.cursor.provider', 'tmux'];
     if (options.runtime === 'zcode') return ['已更新全局配置', 'runtime.zcode.provider', 'tmux'];
+    if (options.runtime === 'doubao') return ['已更新全局配置', 'runtime.doubao.provider', 'acp'];
     return ['已更新全局配置', 'runtime.claude.provider', options.runtime === 'claude' ? options.provider : 'tmux'];
   }
   if (command === `/new mgmt-${options.runId} ${options.workDir}`) {
@@ -5058,7 +5140,7 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
       'runtime',
       runtimeDisplayLabel(options.runtime),
       runtimeIdentityFieldName(options.runtime),
-      ...(options.runtime === 'claude' || options.runtime === 'kimi' || options.runtime === 'cursor' || options.runtime === 'zcode' ? ['runtime_cwd'] : []),
+      ...(options.runtime === 'claude' || options.runtime === 'kimi' || options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' ? ['runtime_cwd'] : []),
     ];
   }
   if (command === '/t') return ['本地会话'];
@@ -5069,6 +5151,7 @@ function sessionManagementExpectedTexts(options: CliOptions, text: string): stri
     if (options.runtime === 'kimi') return ['已归档本地 Kimi Code 会话'];
     if (options.runtime === 'cursor') return ['已归档本地 Cursor Agent 会话'];
     if (options.runtime === 'zcode') return ['已归档本地 ZCode 会话'];
+    if (options.runtime === 'doubao') return ['已归档本地 Doubao 会话'];
     return ['已归档本地 Codex 会话'];
   }
   return [];
@@ -5097,8 +5180,15 @@ function runtimeProviderSeedExpectedTexts(options: CliOptions, text: string): st
   const command = text.trim();
   if (command === `/runtime ${options.runtime}`) return ['Runtime', options.runtime];
   if (command === `/p ${options.provider}`) {
-    if (options.codexAppServer && options.provider === 'tmux') {
-      return ['共享 Codex 线程已就绪', '可直接发送消息'];
+    if (options.runtime === 'codex' && options.provider === 'tmux') {
+      if (options.codexAppServer) {
+        // The response may arrive as one card or split into an immediate ack
+        // plus a background tmux-view readiness notice.
+        return ['共享 Codex 线程已就绪', '已建立 tmux 查看入口'];
+      }
+      // tmux execution path: either the switch card or the shared-thread
+      // readiness phrasing depending on backend state.
+      return [runtimeProviderCommandTitle(options.runtime), '共享 Codex 线程已就绪', '已建立 tmux 查看入口'];
     }
     return [
       runtimeProviderCommandTitle(options.runtime),
@@ -5106,6 +5196,14 @@ function runtimeProviderSeedExpectedTexts(options: CliOptions, text: string): st
     ];
   }
   return [];
+}
+
+// Codex `/p tmux` can split its answer across an immediate ack and a separate
+// background notice, so its key phrases must match across replies with OR.
+function runtimeProviderSeedMatchesAnyReply(options: CliOptions, text: string): boolean {
+  return options.runtime === 'codex'
+    && options.provider === 'tmux'
+    && text.trim() === `/p ${options.provider}`;
 }
 
 function newSessionRuntimeExpectedTexts(options: CliOptions, command: string): string[] {
@@ -5186,7 +5284,11 @@ function expectedReplyForMessage(options: CliOptions, text: string, label: strin
       || options.scenario === 'agent-question-forms'
     )
   ) {
-    return { ...empty, texts: runtimeSeedTexts };
+    return {
+      ...empty,
+      texts: runtimeSeedTexts,
+      matchAnyText: runtimeProviderSeedMatchesAnyReply(options, text),
+    };
   }
   if (options.scenario === 'card-forms') {
     const command = text.trim();
@@ -5241,7 +5343,9 @@ function expectedReplyForMessage(options: CliOptions, text: string, label: strin
   }
   if (options.scenario === 'markdown-rendering') {
     const seedTexts = runtimeProviderSeedExpectedTexts(options, text);
-    if (seedTexts.length > 0) return { ...empty, texts: seedTexts };
+    if (seedTexts.length > 0) {
+      return { ...empty, texts: seedTexts, matchAnyText: runtimeProviderSeedMatchesAnyReply(options, text) };
+    }
   }
   if (options.scenario === 'markdown-rendering' && label.includes('final message')) {
     return { ...empty, texts: markdownRenderingExpectedTexts(options) };
@@ -5250,7 +5354,7 @@ function expectedReplyForMessage(options: CliOptions, text: string, label: strin
     const semanticTexts = basicDialogueExpectedTexts(options, text, label);
     if (semanticTexts.length > 0) return { ...empty, texts: semanticTexts };
   }
-  if (label.includes('final message') && (options.provider === 'sdk' || options.runtime === 'cursor')) {
+  if (label.includes('final message') && (options.provider === 'sdk' || options.provider === 'acp' || options.runtime === 'cursor' || options.runtime === 'doubao')) {
     return { ...empty, texts: [expectedRuntimePromptResponseText(options, text)].filter(Boolean) };
   }
   if (options.scenario === 'command-state') {
@@ -5269,7 +5373,9 @@ function expectedReplyForMessage(options: CliOptions, text: string, label: strin
   }
   if (options.scenario === 'session-management') {
     const semanticTexts = sessionManagementExpectedTexts(options, text);
-    if (semanticTexts.length > 0) return { ...empty, texts: semanticTexts };
+    if (semanticTexts.length > 0) {
+      return { ...empty, texts: semanticTexts, matchAnyText: runtimeProviderSeedMatchesAnyReply(options, text) };
+    }
   }
   if (options.scenario === 'session-management' && text.trim() === '/his 5') {
     return { ...empty, texts: [options.message] };
@@ -5457,6 +5563,7 @@ function commandReplyExpectations(options: CliOptions): CommandReplyExpectation[
       return {
         command,
         expectedTexts: expectation.texts,
+        ...(expectation.matchAnyText ? { matchAnyText: true } : {}),
         ...(expectation.forbiddenTexts.length > 0 ? { expectedForbiddenTexts: expectation.forbiddenTexts } : {}),
         expectedReplyMessageTypes: expectation.messageTypes,
         expectedReplyContentKeys: expectation.contentKeys,
@@ -5555,7 +5662,7 @@ function plannedSuccessCheckNames(options: CliOptions): string[] {
   if (scenarioRequiresRuntimeOutput(options)) {
     names.push('provider_output_path');
   }
-  if (scenarioRequiresRuntimeOutput(options) && options.provider !== 'sdk' && options.runtime !== 'cursor' && options.runtime !== 'zcode') {
+  if (scenarioRequiresRuntimeOutput(options) && options.provider !== 'sdk' && options.provider !== 'acp' && options.runtime !== 'cursor' && options.runtime !== 'zcode' && options.runtime !== 'doubao') {
     names.push('mirror_final_not_duplicated_in_direct_reply');
   }
   if (options.scenario === 'doc-as-chat-from-scratch') {
@@ -5882,7 +5989,9 @@ function automatedSuccessChecks(params: {
   const finalExpectedText = expectedFinalResponseText(params.options);
   const directMirrorDuplicate = Boolean(
     params.options.provider !== 'sdk'
+    && params.options.provider !== 'acp'
     && params.options.runtime !== 'cursor'
+    && params.options.runtime !== 'doubao'
     && finalObservation?.sentMessageId
     && finalExpectedText
     && directReplyToContainsText(
@@ -5956,7 +6065,7 @@ function automatedSuccessChecks(params: {
     },
   ];
 
-  if (scenarioRequiresRuntimeOutput(params.options) && params.options.provider !== 'sdk' && params.options.runtime !== 'cursor' && params.options.runtime !== 'zcode') {
+  if (scenarioRequiresRuntimeOutput(params.options) && params.options.provider !== 'sdk' && params.options.provider !== 'acp' && params.options.runtime !== 'cursor' && params.options.runtime !== 'zcode' && params.options.runtime !== 'doubao') {
     checks.push({
       name: 'mirror_final_not_duplicated_in_direct_reply',
       ok: !directMirrorDuplicate,
@@ -6087,8 +6196,10 @@ function shouldObserveFinalPromptByMirrorEvidence(options: CliOptions, label: st
   }
   return label.includes('final message')
     && options.provider !== 'sdk'
+    && options.provider !== 'acp'
     && options.runtime !== 'cursor'
     && options.runtime !== 'zcode'
+    && options.runtime !== 'doubao'
     && (isEmptyReplyExpectation(expectation) || scenarioCommandsIncludeFinalMessage(options));
 }
 
@@ -6107,7 +6218,7 @@ function providerStreamTerminalStateInDump(
 ) {
   const logText = dump.logWindow?.text || '';
   if (!logText) return undefined;
-  const streamPrefix = options.runtime === 'cursor' || options.runtime === 'zcode' ? 'im:' : 'mirror:';
+  const streamPrefix = options.runtime === 'cursor' || options.runtime === 'zcode' || options.runtime === 'doubao' ? 'im:' : 'mirror:';
   return findLatestProviderStreamTerminalState({
     streamKeys: dump.streamKeys,
     logText,
@@ -6279,6 +6390,11 @@ function writeIsolatedBridgeConfig(options: CliOptions): void {
           ? { model: process.env.CODELARK_ZCODE_MODEL }
           : {}),
       },
+      doubao: {
+        provider: 'acp',
+        mode: 'normal',
+        ...(options.doubaoModel ? { model: options.doubaoModel } : {}),
+      },
     },
     channels: [{
       id: options.channelType,
@@ -6351,6 +6467,11 @@ async function launchBridgeChild(options: CliOptions, runtimeEnvironment: Runtim
   if (!options.launchBridge || options.dryRun) return null;
   writeIsolatedBridgeConfig(options);
   fs.mkdirSync(realFeishuTmuxTempDir(options), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(realFeishuTmuxTempDir(options), '.clk-real-feishu-run'),
+    JSON.stringify({ runRoot: options.runRoot }),
+    { mode: 0o600 },
+  );
   process.stderr.write(`[real-feishu-e2e] Launching isolated bridge with CODELARK_HOME=${options.codelarkHome} CODEX_HOME=${options.codexHome} KIMI_CODE_HOME=${options.kimiHome} CURSOR_CONFIG_DIR=${options.cursorConfigDir} CURSOR_DATA_DIR=${options.cursorDataDir} ZCODE_SESSION_DB_PATH=${options.zcodeSessionDbPath} HOME=${runtimeEnvironment.bridgeHome} claude=${options.claudeExecutable}\n`);
   const child = spawn(
     process.execPath,
@@ -6359,12 +6480,23 @@ async function launchBridgeChild(options: CliOptions, runtimeEnvironment: Runtim
       cwd: process.cwd(),
       env: isolatedTmuxChildEnv(options, {
         CODELARK_HOME: options.codelarkHome,
+        // The isolated HOME is a long /var/folders/... path; Codex Desktop's
+        // Unix socket must be under 104 bytes, so remote sharing is impossible
+        // in the harness (same guard the whitespace acceptance script hits).
+        // Force the bundled CLI app-server instead of probing Desktop.
+        CODELARK_CODEX_DESKTOP_REMOTE: '0',
         ...(options.codexAppServerEndpoint ? { CODELARK_CODEX_APP_SERVER_URL: options.codexAppServerEndpoint } : {}),
         HOME: runtimeEnvironment.bridgeHome,
         USERPROFILE: runtimeEnvironment.bridgeHome,
-        XDG_DATA_HOME: path.join(runtimeEnvironment.runtimeHome, '.local', 'share'),
-        XDG_CONFIG_HOME: path.join(runtimeEnvironment.runtimeHome, '.config'),
-        XDG_CACHE_HOME: path.join(runtimeEnvironment.runtimeHome, '.cache'),
+        XDG_DATA_HOME: options.runtime === 'doubao'
+          ? (process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'))
+          : path.join(runtimeEnvironment.runtimeHome, '.local', 'share'),
+        XDG_CONFIG_HOME: options.runtime === 'doubao'
+          ? (process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'))
+          : path.join(runtimeEnvironment.runtimeHome, '.config'),
+        XDG_CACHE_HOME: options.runtime === 'doubao'
+          ? (process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'))
+          : path.join(runtimeEnvironment.runtimeHome, '.cache'),
         CODEX_HOME: runtimeEnvironment.codexHome,
         CODELARK_CLAUDE_HOME: runtimeEnvironment.claudeHome,
         KIMI_CODE_HOME: runtimeEnvironment.kimiHome,
@@ -6382,6 +6514,12 @@ async function launchBridgeChild(options: CliOptions, runtimeEnvironment: Runtim
         CODELARK_CLAUDE_PROVIDER: options.runtime === 'claude' ? options.provider : (process.env.CODELARK_CLAUDE_PROVIDER || 'tmux'),
         CODELARK_KIMI_PROVIDER: 'tmux',
         CODELARK_ZCODE_PROVIDER: 'tmux',
+        ...(process.env.CODELARK_DOUBAO_EXECUTABLE
+          ? { CODELARK_DOUBAO_EXECUTABLE: process.env.CODELARK_DOUBAO_EXECUTABLE }
+          : {}),
+        ...(process.env.DOUBAO_EXECUTABLE
+          ? { DOUBAO_EXECUTABLE: process.env.DOUBAO_EXECUTABLE }
+          : {}),
         ...(usesFakeKimiBackend(options)
           ? {
             KIMI_MODEL_NAME: 'clk-fake-kimi',
@@ -7437,12 +7575,19 @@ async function main(): Promise<void> {
   const messageObservations: MessageObservation[] = [];
   try {
     if (options.launchBridge && !options.dryRun) {
-      initializeIsolatedLarkCliConfig(options);
+      // Host Kimi credentials are copied before the lark-cli preflight so that a
+      // preflight failure still leaves the environment populated for debugging.
+      // The lark-cli seed is applied softly here; the hard requirement is
+      // checked after the user-authorization preflight passes.
+      softInitializeIsolatedLarkCliConfig(options);
       if (!usesFakeKimiBackend(options)) {
         copyHostKimiConfig(os.homedir(), options.kimiHome);
       }
     }
     const userAuthorization = await assertLarkCliUserAuthorizationPreflight(options);
+    if (options.launchBridge && !options.dryRun) {
+      assertIsolatedLarkCliConfigReady(options);
+    }
     startupChatCleanup = await cleanupRegisteredTestChats(options);
     appLock = acquireAppLock(options);
     if (options.scenario === 'app-server-lifecycle' && !options.dryRun) {

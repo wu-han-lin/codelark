@@ -2,12 +2,14 @@ import type { LLMProvider, StreamChatParams } from '../contracts.js';
 import type { PendingPermissions } from '../permission-gateway.js';
 import type { RuntimeProviderChoice } from '../../domain/session.js';
 import { isRuntimeProviderChoice } from '../../domain/session-runtime.js';
-import { ClaudePtyProvider } from '../../runtime/claude/pty-provider.js';
-import { ClaudeSdkProvider } from '../../runtime/claude/sdk-provider.js';
-import { ClaudeTmuxProvider } from '../../runtime/claude/tmux-provider.js';
-import { KimiTmuxProvider } from '../../runtime/kimi/tmux-provider.js';
-import { CursorTmuxProvider } from '../../runtime/cursor/provider.js';
-import { ZcodeTmuxProvider } from '../../runtime/zcode/tmux-provider.js';
+import { ClaudePtyProvider } from '../claude/pty-provider.js';
+import { ClaudeSdkProvider } from '../claude/sdk-provider.js';
+import { ClaudeTmuxProvider } from '../claude/tmux-provider.js';
+import { KimiTmuxProvider } from '../kimi/tmux-provider.js';
+import { CursorDesktopTransport } from '../cursor/desktop-provider.js';
+import { CursorAcpProvider } from '../cursor/acp-provider.js';
+import { ZcodeTmuxProvider } from '../zcode/tmux-provider.js';
+import { DoubaoAcpProvider } from '../doubao/acp-provider.js';
 import { CodexTmuxProvider } from './tmux-provider.js';
 import { streamCodexAppServer } from './app-server-provider.js';
 
@@ -21,8 +23,10 @@ export class CodexRoutingProvider implements LLMProvider {
   private readonly claudeSdkProvider: LLMProvider;
   private readonly claudeTmuxProvider: LLMProvider;
   private readonly kimiTmuxProvider: LLMProvider;
-  private readonly cursorTmuxProvider: LLMProvider;
+  private readonly cursorDesktopProvider: LLMProvider;
+  private readonly cursorAcpProvider: LLMProvider;
   private readonly zcodeTmuxProvider: LLMProvider;
+  private readonly doubaoAcpProvider: LLMProvider;
 
   constructor(pendingPerms?: PendingPermissions, _legacyDefaultProvider?: unknown) {
     this.tmuxProvider = new CodexTmuxProvider(pendingPerms);
@@ -30,11 +34,21 @@ export class CodexRoutingProvider implements LLMProvider {
     this.claudeSdkProvider = new ClaudeSdkProvider();
     this.claudeTmuxProvider = new ClaudeTmuxProvider(pendingPerms);
     this.kimiTmuxProvider = new KimiTmuxProvider();
-    this.cursorTmuxProvider = new CursorTmuxProvider();
+    this.cursorDesktopProvider = new CursorDesktopTransport();
+    this.cursorAcpProvider = new CursorAcpProvider(pendingPerms);
     this.zcodeTmuxProvider = new ZcodeTmuxProvider();
+    this.doubaoAcpProvider = new DoubaoAcpProvider(pendingPerms);
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
+    if (params.runtime === 'doubao') {
+      console.log('[codex-routing-provider] Route Doubao request:', {
+        bridge_session_id: params.sessionId,
+        runtime: params.runtime,
+        provider: params.doubaoProvider || 'acp',
+      });
+      return this.doubaoAcpProvider.streamChat(params);
+    }
     if (params.runtime === 'zcode') {
       console.log('[codex-routing-provider] Route ZCode request:', {
         bridge_session_id: params.sessionId,
@@ -44,13 +58,14 @@ export class CodexRoutingProvider implements LLMProvider {
       return this.zcodeTmuxProvider.streamChat(params);
     }
     if (params.runtime === 'cursor') {
+      const isDesktop = params.cursorTransport === 'desktop';
       console.log('[codex-routing-provider] Route Cursor Agent request:', {
         bridge_session_id: params.sessionId,
         runtime: params.runtime,
-        provider: 'tmux',
-        transport: params.cursorTransport || 'cli',
+        provider: isDesktop ? 'desktop' : 'acp',
+        transport: isDesktop ? 'desktop' : 'cli',
       });
-      return this.cursorTmuxProvider.streamChat(params);
+      return (isDesktop ? this.cursorDesktopProvider : this.cursorAcpProvider).streamChat(params);
     }
     if (params.runtime === 'kimi') {
       console.log('[codex-routing-provider] Route Kimi Code request:', {

@@ -7,6 +7,8 @@ description: Use when an agent runs through CodeLark and needs to send Feishu/La
 
 Use completed/final responses for CodeLark control blocks. Keep ordinary user-facing prose outside the blocks. Do not expose control-block implementation details unless the user asks.
 
+当前群的正常回复、进度说明和最终回答由 CodeLark 自动同步到对话卡片，直接回复正文即可。不要为了“确保用户看见”再调用 `codelark send message` 或 `<clk-send>` 向当前群补发同一回答；只有用户明确要求另发消息、发送附件或向其他群汇报时，才使用相应发送能力。读取群历史遇到权限错误只代表无法读取，不能据此判断卡片没有送达或触发补发。当前 Cursor 群的 CLI text/post 补发会被拒绝；只有用户明确要求独立消息时才传 `--separate-message`，不得为绕过普通回复自动同步而使用该选项。
+
 ## Distinguish CodeLark agents from runtime subagents
 
 A CodeLark delegated agent is an independent IM group plus Bridge session. A runtime-native subagent is a private worker created by tools such as Codex `multi_agent`. They are different systems:
@@ -54,7 +56,11 @@ Upload a local image or file with CodeLark's `local_path` extension. The path mu
 <clk-send>{"msg_type":"file","local_path":"/absolute/report.pdf"}</clk-send>
 ```
 
-When the user asks to receive, see, or be sent a local image or file, complete the delivery with `<clk-send>` in the final response. Calling `view_image` or showing a local path is only local inspection. CodeLark also delivers local Markdown images (`![caption](/absolute/image.png)`) as native images, but ordinary Markdown links never upload files. Do not claim that the artifact was sent before CodeLark accepts the control block.
+When displaying, listing, or referencing local files, use ordinary Markdown links in the response, for example `[report.pdf](/absolute/report.pdf)` or `[report.pdf](</absolute/path with spaces/report.pdf>)`. Requests such as “展示文件”, “看看这个文件”, or “给我文件链接” call for links or reading and explaining the content. Use a file `<clk-send>` only when the user asks to send, upload, attach, or receive the file itself. Creating or updating a file does not by itself call for attachment delivery; do not add a file send alongside a link unless requested.
+
+Source locations such as `[runner.py](/project/src/runner.py:193)` are links, including `:line:column` and `#L193` variants. Keep the location in the link; never put it in an attachment path or strip the line number to upload the source file.
+
+Local links are classified by file extension, case-insensitively: PNG, JPEG, GIF, WebP, BMP, ICO, and TIFF are delivered as native images with either `[caption](/absolute/image.png)` or `![caption](/absolute/image.png)`. Image delivery is additional: always retain the original link, label, target, and surrounding text in streaming and final answers, whether upload succeeds or fails. Local `![]` becomes an ordinary link with the same label and target in the card. All other file links keep their labels and paths in the answer, with or without line numbers; even `![]` pointing to a non-image becomes an ordinary link. Explicit `<clk-send>` also supports native image delivery. Calling `view_image` is only local inspection. Do not claim that an image or file was sent before CodeLark accepts the delivery.
 
 Check that the local path exists before sending, but do not call `view_image` by default. If the user reports that an image is wrong, broken, stale, or visually incorrect, inspect that image and subsequent corrected images with `view_image` before sending them again during that task.
 

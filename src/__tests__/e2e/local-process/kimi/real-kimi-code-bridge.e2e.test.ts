@@ -9,8 +9,8 @@ import { promisify } from 'node:util';
 
 import type { StructuredStreamingUiMetadata } from '../../../../channels/contracts.js';
 import { _testOnly, registerAdapter } from '../../../../bridge/host/manager.js';
-import { resetRuntimeTmuxInputStatesForTests } from '../../../../bridge/tmux/input-state-machine.js';
-import { claudeTmuxSessionName } from '../../../../bridge/tmux/runtime.js';
+import { resetRuntimeTmuxInputStatesForTests } from '../../../../runtime/tmux/input-state-machine.js';
+import { claudeTmuxSessionName } from '../../../../runtime/tmux/runtime.js';
 import { streamClaudeTmuxTui } from '../../../../runtime/claude/tmux-provider.js';
 import { listClaudeSessionJsonlSummaries } from '../../../../runtime/claude/session-jsonl.js';
 import { findKimiSessionFileById } from '../../../../runtime/kimi/session-index.js';
@@ -291,7 +291,13 @@ describe('real Kimi Code bridge e2e', () => {
       assert.equal(
         await waitForCondition(() => {
           const wire = fs.readFileSync(sessionFile.filePath, 'utf-8');
-          return wire.includes('"type":"turn.steer"') && wire.includes(steerText);
+          return wire.split(/\r?\n/).some(line => {
+            try {
+              const event = JSON.parse(line);
+              return ['turn.steer', 'prompt.steered'].includes(event.type)
+                && line.includes(JSON.stringify(steerText));
+            } catch { return false; }
+          });
         }, 5_000, 50),
         true,
       );

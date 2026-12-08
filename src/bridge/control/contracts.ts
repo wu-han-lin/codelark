@@ -29,6 +29,8 @@ export interface ManualInputRequest {
   text: string;
   source: AgentMessageSource;
   idempotencyKey?: string;
+  /** Real platform message that owns this input's output topic. */
+  replyToMessageId?: string;
 }
 
 export interface AgentSendInstruction {
@@ -48,6 +50,7 @@ export interface AgentInputRequest {
 
 export interface PlatformMessageRequest {
   targetInternalChatId: string;
+  replyToMessageId?: string;
   platformMessage: OutboundPlatformMessage;
   idempotencyKey?: string;
 }

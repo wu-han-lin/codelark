@@ -702,10 +702,10 @@ describe('feishu adapter card e2e', () => {
       assert.equal(scriptedModel.emittedSteps.length, 10);
       assert.equal(scriptedModel.lastError, null);
       const markdown = recordedStreamingCardMarkdown(calls);
-      assert.match(markdown, /读取 `src\/app\.ts`/);
+      assert.match(markdown, /读取 `app\.ts`/);
       assert.match(markdown, /搜索 `oldValue`/);
-      assert.match(markdown, /修改 `src\/app\.ts`/);
-      assert.match(markdown, /```typescript\n\*\*\* Begin Patch[\s\S]*\*\*\* End Patch\n```/);
+      assert.match(markdown, /修改 `app\.ts`/);
+      assert.match(markdown, /```typescript\n\*\*\* Begin Patch\n\*\*\* Update File: src\/app\.ts[\s\S]*\*\*\* End Patch\n```/);
       assert.match(markdown, /运行 `npm test`/);
       assert.doesNotMatch(markdown, /73 tests passed/);
       assert.doesNotMatch(markdown, /Script completed|Wall time|\bSuccess\b|\bCompleted\b|长输出/);
@@ -721,6 +721,90 @@ describe('feishu adapter card e2e', () => {
       assert.equal(toolPanels.some((panel) => findCardElementsByTag(panel.elements, 'collapsible_panel').length > 0), false);
       assert.ok(store.getChannelChat(address.channelType, address.chatId));
     } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      _testOnly.resetStateForTests();
+    }
+  });
+
+  it('delivers tools and a rewritten final answer after the model snapshot spans multiple cards', async () => {
+    resetBridgeTestState({ cleanCodexHome: true });
+    _testOnly.resetStateForTests();
+    createConfigService({ migrate: false, env: {} }).set(
+      { kind: 'home' }, { runtime: { codex: { provider: 'sdk', yoloMode: 'on' } } },
+    );
+    const calls: RecordedFeishuMessageCall[] = [];
+    const model = new ScriptedToolModelProvider({ steps: [
+      ...scriptedToolCall('inspect', 'Read', { path: 'src/app.ts' }, 'checked'),
+      { type: 'text_snapshot', text: 'INTERIM_SNAPSHOT_BEGIN ' + 'draft '.repeat(7_000) + ' INTERIM_SNAPSHOT_END' },
+      { type: 'delay', ms: 250 },
+      { type: 'text_snapshot', text: 'FINAL_REVISION_BEGIN 完整的最终回答 FINAL_REVISION_END' },
+      { type: 'result', data: {} },
+    ] });
+    initBridgeTestContext({ settings: makeBridgeSettings({ bridge_default_provider: 'sdk' }), llm: model });
+    const adapter = createRecordingFeishuAdapter(calls, { streamingEnabled: true });
+    registerAdapter(adapter);
+    (globalThis as unknown as Record<string, any>).__bridge_manager__.running = true;
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-revised-card-work-'));
+    const address = { channelType: 'feishu', chatId: 'chat-revised-card-e2e' } as const;
+    try {
+      await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear revisions ${workDir}`, 'revision-clear'));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '检查代码并回答', 'revision-prompt'));
+      assert.equal(model.requests.length, 1, 'UI recovery must not repeat the model request');
+      assert.equal(model.lastError, null);
+      const creates = calls.filter(c => c.kind === 'card-create');
+      assert.ok(creates.length >= 3, 'the interim snapshot must actually cross page boundaries');
+      assert.match(recordedStreamingCardMarkdown(calls), /读取 `app\.ts`/);
+      const final = calls.filter(c => c.kind === 'card-update').at(-1)!;
+      const body = JSON.parse(final.payload.data.card.data);
+      const markdown = findCardElementsByTag(body, 'markdown').map(e => e.content || '').join('\n');
+      assert.match(markdown, /FINAL_REVISION_BEGIN 完整的最终回答 FINAL_REVISION_END/);
+      assert.doesNotMatch(markdown, /INTERIM_SNAPSHOT|draft/);
+      assert.notEqual(body.config.streaming_mode, true);
+      const stopButtons = findCardElementsByTag(body, 'button').filter(button => /停止/.test(button.text?.content || ''));
+      assert.ok(stopButtons.every(button => button.disabled === true), JSON.stringify(stopButtons));
+      assert.equal((adapter as any).activeCards.size, 0);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      _testOnly.resetStateForTests();
+    }
+  });
+
+  it('stops a tool-using turn without repeating the existing answer as a stop diagnostic', async () => {
+    resetBridgeTestState({ cleanCodexHome: true });
+    _testOnly.resetStateForTests();
+    createConfigService({ migrate: false, env: {} }).set(
+      { kind: 'home' }, { runtime: { codex: { provider: 'sdk', yoloMode: 'on' } } },
+    );
+    const calls: RecordedFeishuMessageCall[] = [];
+    const answer = 'MODEL_OUTPUT_ONCE 已经读取文件，正在核对结果。';
+    const model = new ScriptedToolModelProvider({ steps: [
+      ...scriptedToolCall('inspect', 'Read', { path: 'src/app.ts' }, 'checked'),
+      { type: 'text_snapshot', text: answer },
+      { type: 'delay', ms: 750 },
+      { type: 'result', data: {} },
+    ] });
+    initBridgeTestContext({ settings: makeBridgeSettings({ bridge_default_provider: 'sdk' }), llm: model });
+    const adapter = createRecordingFeishuAdapter(calls, { streamingEnabled: true });
+    registerAdapter(adapter);
+    (globalThis as unknown as Record<string, any>).__bridge_manager__.running = true;
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-stop-answer-work-'));
+    const address = { channelType: 'feishu', chatId: 'chat-stop-answer-e2e' } as const;
+    try {
+      await _testOnly.handleMessage(adapter, inboundMessage(address, `/clear stop-answer ${workDir}`, 'stop-answer-clear'));
+      const turn = _testOnly.handleMessage(adapter, inboundMessage(address, '检查并解释', 'stop-answer-prompt'));
+      await waitForRecordedCall(() => recordedStreamingCardMarkdown(calls).includes(answer));
+      await _testOnly.handleMessage(adapter, inboundMessage(address, '/stop', 'stop-answer-stop'));
+      await turn;
+      await waitForRecordedCall(() => calls.some(c => c.kind === 'card-update'));
+      const final = calls.filter(c => c.kind === 'card-update').at(-1)!;
+      const body = JSON.parse(final.payload.data.card.data);
+      const markdown = findCardElementsByTag(body, 'markdown').map(e => e.content || '').join('\n');
+      assert.equal(markdown.split('MODEL_OUTPUT_ONCE').length - 1, 1, 'the model output must occur exactly once after stop');
+      assert.match(markdown, /停止/);
+      assert.equal(model.requests.length, 1);
+      assert.equal((adapter as any).activeCards.size, 0);
+    } finally {
+      await new Promise(resolve => setTimeout(resolve, 800));
       fs.rmSync(workDir, { recursive: true, force: true });
       _testOnly.resetStateForTests();
     }

@@ -15,7 +15,8 @@ import { consumeMirrorRecords, hasPendingMirrorWork } from '../../../../bridge/m
 import { buildCommandCallbackData, parseCommandCallbackData } from '../../../../bridge/command/callbacks.js';
 import { setSessionActiveRuntimeUpdate, setSessionCursorIdentityUpdate } from '../../../../domain/session-runtime.js';
 import { buildRichCardContent } from '../../../../channels/feishu/markdown.js';
-import { createCursorMirrorJsonlSource } from '../../../../runtime/cursor/session-index.js';
+import { beginMirrorSuppression, filterSuppressedMirrorRecords } from '../../../../bridge/mirror/suppression.js';
+import { parseCursorTranscriptRecords, createCursorMirrorJsonlSource } from '../../../../runtime/cursor/session-index.js';
 
 const NOW = Date.parse('2026-10-09T15:40:00.000Z');
 const stamp = (offset: number) => new Date(NOW + offset).toISOString();
@@ -72,6 +73,68 @@ it('persists the cursor before notifying; restart and duplicate polls cannot rep
   assert.equal(f.notices.length, 1);
   assert.equal(again.hold, true);
   assert.ok(f.command('').richCard, 'manual /sync-history can reopen the choice');
+});
+
+it('keeps an unanswered history choice scoped to old turns across restart while new output and retries continue', async () => {
+  const f = fixture();
+  await (await f.gate(f.subscription, [reply(1)])).notify?.();
+  f.restart();
+  f.setNow(NOW + 3 * 24 * 60 * 60_000);
+  const fresh = reply(2, 3 * 24 * 60 * 60_000 - 60_000);
+  const mixed = await f.gate(f.subscription, [reply(1), fresh], stamp(0), true);
+  assert.equal(mixed.hold, false, 'an old unanswered choice must not swallow the recovered current reply');
+  assert.deepEqual(mixed.records, [fresh]);
+  assert.equal(f.state().status, 'pending', 'do not choose a history option on the user’s behalf');
+  assert.deepEqual(f.state().previews.map(p => p.text), ['回答 1']);
+  f.subscription.pendingDeliveries = [{ streamKey: 'new-turn', signature: fresh.signature,
+    text: fresh.content, timestamp: fresh.timestamp, status: 'completed', userText: null }];
+  assert.equal((await f.gate(f.subscription, [], stamp(0))).hold, false, 'a failed fresh delivery must remain retryable');
+  assert.equal(f.notices.length, 1);
+});
+
+it('separates fresh minute-precision output from an old backlog in the same poll', async () => {
+  const f = fixture();
+  const fresh = reply(2, -30_000);
+  const mixed = await f.gate(f.subscription, [reply(1), fresh]);
+  assert.equal(mixed.hold, false);
+  assert.deepEqual(mixed.records, [fresh]);
+  assert.deepEqual(f.state().previews.map(p => p.text), ['回答 1']);
+  await mixed.notify?.();
+  assert.equal(f.notices.length, 1);
+});
+
+it('renews an unanswered choice for a later backlog without swallowing fresh output or repeating the notice', async () => {
+  const f = fixture();
+  await (await f.gate(f.subscription, [reply(1)])).notify?.();
+  const oldId = f.state().id;
+  f.restart();
+  const later = 3 * 24 * 60 * 60_000;
+  f.setNow(NOW + later);
+  const backlog = Array.from({ length: 12 }, (_, n) => reply(n + 10, later - 60 * 60_000 + n * 1000));
+  const fresh = reply(99, later - 1000);
+  // A saved pending choice must not bypass the burst check, even without a
+  // source reset and even if the read checkpoint itself is recent.
+  const result = await f.gate(f.subscription, [...backlog, fresh], stamp(later - 1000));
+  assert.deepEqual(result.records, [fresh]);
+  assert.equal(result.hold, false);
+  assert.notEqual(f.state().id, oldId);
+  assert.match(f.command(`skip ${oldId}`).response, /已失效/);
+  assert.equal(f.state().status, 'pending');
+  await result.notify?.();
+  assert.equal(f.notices.length, 2);
+  const notice = JSON.stringify(f.notices[1]);
+  assert.match(notice, /12 条记录.*12 条回复/);
+  assert.match(notice, /2026-10-12 14:40:00/);
+  assert.match(notice, /2026-10-12 14:40:11/);
+  assert.match(notice, /UTC/);
+  assert.ok(f.state().previews.some(p => p.text === '回答 1'), 'retain previously held previews');
+  const id = f.state().id;
+  f.restart();
+  await (await f.gate(f.subscription, backlog, stamp(later - 1000), true)).notify?.();
+  await (await f.gate(f.subscription, [], stamp(later))).notify?.();
+  assert.equal(f.state().id, id);
+  assert.equal(f.notices.length, 2);
+  assert.deepEqual(f.command('').richCard, f.notices[1], 'reopen retains batch summary after an empty poll');
 });
 
 for (const count of [1, 3, 20]) {
@@ -237,9 +300,14 @@ it('uses the bound Desktop source without its discovery index, recovers from fal
   }
 });
 
-for (const sourceKind of ['snapshot', 'buffer', 'retry'] as const) {
-  it(`prevents a 60-reply flood from ${sourceKind} before any stream/delivery, then resumes one fresh turn`, async () => {
+for (const staleChoice of [false, true]) for (const sourceKind of ['snapshot', 'buffer', 'retry'] as const) {
+  it(`prevents a 60-reply flood from ${sourceKind}, stale choice=${staleChoice}, before any stream/delivery, then resumes one fresh turn`, async () => {
     const f = fixture();
+    if (staleChoice) f.store.updateSession(f.session.id, { mirror_history_sync: {
+      id: 'old-unanswered-choice', bindingId: f.binding.id, threadId: 'thread',
+      channelType: f.binding.channelType, chatId: f.binding.chatId, status: 'pending',
+      createdAt: stamp(-3 * 24 * 60 * 60_000), noticeAttempted: true, previews: [],
+    } });
     f.store.updateSession(f.session.id, { mirror_read_position: { threadId: 'thread', lastEventCount: 0, lastEventTimestamp: stamp(-60 * 60_000) } });
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-history-gate-'));
     const file = path.join(root, 'transcript.jsonl');
@@ -291,13 +359,14 @@ for (const sourceKind of ['snapshot', 'buffer', 'retry'] as const) {
       assert.equal(noticeCount, 1);
       assert.deepEqual(deliveries, []);
       assert.deepEqual(streamed, []);
-      f.command('skip');
+      // Leaving the historical choice unanswered must not pause future turns.
       const fresh = reply(61, 1000);
       records = [...records, { ...fresh, signature: 'new-start', type: 'task_started', content: '' }, fresh,
         { ...fresh, signature: 'new-end', type: 'task_complete' }];
       fs.appendFileSync(file, 'changed');
       await runtime.reconcileMirrorSubscriptions();
       assert.deepEqual(deliveries, ['回答 61']);
+      assert.equal(f.state().status, 'pending');
       assert.equal(noticeCount, 1);
       assert.ok(streamed.length > 0);
     } finally {
@@ -306,3 +375,29 @@ for (const sourceKind of ['snapshot', 'buffer', 'retry'] as const) {
     }
   });
 }
+
+it('does not turn a native catalog refresh into a tool backlog while an IM turn owns the output', async () => {
+  const f = fixture();
+  const lines = fs.readFileSync(path.resolve('src/__tests__/fixtures/runtime/cursor/context-catalog-refresh.jsonl'), 'utf8').trim().split('\n');
+  const suppression = { suppressions: new Map(), ignoredTurnIds: new Map() };
+  const config = { suppressionWindowMs: 60_000, promptMatchGraceMs: 60_000 };
+  beginMirrorSuppression(suppression, f.session.id, 'inspect', NOW);
+  const tools = Array.from({ length: 110 }, (_, i) => JSON.stringify({ role: 'assistant', message: { content: [
+    { type: 'tool_use', name: 'Read', input: { path: `file-${i}.md` } },
+  ] } }));
+  // The CLI keeps the original user timestamp even while new tools arrive.
+  const records = parseCursorTranscriptRecords([...lines.slice(0, 4), ...tools, ...lines.slice(4)].join('\n') + '\n');
+  f.setNow(Date.parse('2026-11-15T16:33:00.000Z'));
+  for (const record of records) {
+    const unclaimed = filterSuppressedMirrorRecords(suppression, f.session.id, [record], config, NOW);
+    const result = await f.gate(f.subscription, unclaimed, '2026-11-15T16:32:59.000Z');
+    await result.notify?.();
+    f.subscription.bufferedRecords.push(...result.records);
+  }
+  assert.deepEqual(f.notices, [], 'live tools must not ask the user to choose empty historical summaries');
+  assert.deepEqual(f.subscription.bufferedRecords, [], 'the direct turn owns all of this output');
+  assert.equal(f.state(), undefined);
+  // A subsequent local turn must still pass through suppression and mirror.
+  const local = parseCursorTranscriptRecords(lines[0]!.replace('inspect', 'local follow-up') + '\n' + lines[5] + '\n' + lines[6] + '\n');
+  assert.deepEqual(filterSuppressedMirrorRecords(suppression, f.session.id, local, config, NOW), local);
+});

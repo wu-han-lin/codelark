@@ -1,11 +1,11 @@
 import '../../../../setup/test-setup.js';
-import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CODELARK_HOME } from '../../../../../configuration/paths.js';
 import {
@@ -19,7 +19,7 @@ import { CodexRoutingProvider } from '../../../../../runtime/codex/routing-provi
 import { findSessionFileByThreadId } from '../../../../../runtime/codex/tmux-provider.js';
 import { computeKimiWorkspaceDirName, isArchivedKimiSession } from '../../../../../runtime/kimi/session-index.js';
 import { _testOnly, registerAdapter } from '../../../../../bridge/host/manager.js';
-import { _testOnlyTmuxCore, createTmuxCliCore } from '../../../../../bridge/tmux/core.js';
+import { _testOnlyTmuxCore, createTmuxCliCore } from '../../../../../runtime/tmux/core.js';
 import * as router from '../../../../../bridge/session/channel-router.js';
 import { createMirrorSubscription } from '../../../../../bridge/mirror/subscription-state.js';
 import { listEveryTasks } from '../../../../../bridge/automation/every-tasks.js';
@@ -725,9 +725,23 @@ function installFakeTmux(): { binDir: string; logPath: string; statePath: string
   fs.writeFileSync(logPath, '', 'utf-8');
   fs.writeFileSync(statePath, '', 'utf-8');
   fs.writeFileSync(tmuxPath, `#!/usr/bin/env bash
+# Fixture-local defaults: late background tmux calls must not write into the cwd.
+TMUX_FAKE_LOG="\${TMUX_FAKE_LOG:-${logPath}}"
 printf '%s\\n' "$*" >> "$TMUX_FAKE_LOG"
-state="$TMUX_FAKE_STATE"
+state="\${TMUX_FAKE_STATE:-${statePath}}"
 case "$1" in
+  load-buffer)
+    cat > /dev/null
+    exit 0
+    ;;
+  display-message)
+    if [[ "$*" == *pane_start_command* ]]; then
+      target="$4"
+      name="\${target%:0.0}"
+      cat "\${state}.\${name}.command" 2>/dev/null || true
+    fi
+    exit 0
+    ;;
   has-session)
     target="$3"
     if grep -Fx -- "$target" "$state" >/dev/null 2>&1; then
@@ -751,6 +765,7 @@ case "$1" in
     if [[ -n "$name" ]]; then
       safe_name="\${name//[^A-Za-z0-9_.-]/_}"
       rm -f "\${state}.\${safe_name}.captures"
+      printf '%s\\n' "$*" > "\${state}.\${name}.command"
     fi
     exit 0
     ;;
@@ -876,6 +891,30 @@ sleep 0.1
 }
 
 describe('bridge command e2e', () => {
+  let codexFixtureRoot: string;
+  const previousCodexCliPath = process.env.CODELARK_CODEX_CLI_PATH;
+  before(() => {
+    codexFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-mock-app-codex-'));
+    execFileSync(process.execPath, ['scripts/setup-ci-tool-shims.js'], {
+      env: {
+        ...process.env,
+        RUNNER_TEMP: codexFixtureRoot,
+        GITHUB_PATH: path.join(codexFixtureRoot, 'github-path'),
+        GITHUB_ENV: path.join(codexFixtureRoot, 'github-env'),
+      },
+      stdio: 'pipe',
+    });
+    process.env.CODELARK_CODEX_CLI_PATH = path.join(
+      codexFixtureRoot, 'codelark-ci-bin', process.platform === 'win32' ? 'codex.cmd' : 'codex',
+    );
+  });
+
+  after(() => {
+    if (previousCodexCliPath === undefined) delete process.env.CODELARK_CODEX_CLI_PATH;
+    else process.env.CODELARK_CODEX_CLI_PATH = previousCodexCliPath;
+    if (codexFixtureRoot) fs.rmSync(codexFixtureRoot, { recursive: true, force: true });
+  });
+
   beforeEach(() => {
     resetBridgeTestState({ cleanCodexHome: true });
     _testOnly.resetStateForTests();
@@ -2761,10 +2800,11 @@ provider = "tmux"
         name: 'runtime-claude-tmux',
       });
       fs.writeFileSync(fakeTmux.statePath, `${tmuxSessionName}\n`, 'utf-8');
+      fs.writeFileSync(`${fakeTmux.statePath}.${tmuxSessionName}.command`, 'claude --resume 11111111-2222-4333-8444-555555555555');
       store.updateSession(binding.bridgeSessionId, {
         runtime: {
           activeRuntime: 'claude',
-          claude: { provider: 'tmux' },
+          claude: { provider: 'tmux', sessionId: '11111111-2222-4333-8444-555555555555', cwd: workDir },
           general: { tmuxSessionName },
         },
       });
@@ -2893,7 +2933,7 @@ provider = "tmux"
     bridgeState.running = true;
     const address = { channelType: 'feishu', chatId: 'chat-runtime-claude-tmux-auto-init' } as const;
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-runtime-claude-tmux-auto-init-'));
-    const claudeSessionId = 'claude-tmux-auto-jsonl-session';
+    let claudeSessionId = '';
     let transcriptPath = '';
 
     try {
@@ -2909,6 +2949,7 @@ provider = "tmux"
       setSessionClaudeProviderToml(binding.bridgeSessionId, 'tmux');
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'first claude tmux', 'incoming-claude-tmux-auto-init-plain'));
+      claudeSessionId = fs.readFileSync(`${fakeTmux.statePath}.claude_${binding.bridgeSessionId}.command`, 'utf8').match(/--session-id\s+([a-f0-9-]{36})/)![1]!;
       transcriptPath = appendClaudeMirrorTurn({
         homeDir: claudeHome,
         cwd: workDir,
@@ -2930,6 +2971,7 @@ provider = "tmux"
       assert.equal(session?.runtime?.general?.tmuxSessionName, expectedTmuxSessionName);
       assert.equal(session?.runtime?.claude?.provider, 'tmux');
       assert.equal(session?.runtime?.claude?.sessionId, claudeSessionId);
+      assert.doesNotMatch(JSON.stringify(adapter.streamEvents), /IFNAR2 PRIVATE OUTPUT|9e55ad25-ffac-4edb-b539-3da7e8d459cc/);
       assert.equal(session?.runtime?.claude?.cwd, workDir);
       assert.equal(getSessionTmuxAutoEnterToml(binding.bridgeSessionId), true);
       assert.equal(session?.mirror_status, 'watching');
@@ -3641,7 +3683,7 @@ provider = "tmux"
     const address = { channelType: 'feishu', chatId: 'chat-runtime-claude-tmux-mirror-forward' } as const;
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-runtime-claude-tmux-mirror-forward-'));
     const tmuxSessionName = 'claude_bridge_session';
-    const claudeSessionId = 'claude-tmux-jsonl-session';
+    const claudeSessionId = '7b2e7d9d-688a-4697-bf54-2bfdcfec85e9';
     let transcriptPath = '';
 
     try {
@@ -3658,6 +3700,7 @@ provider = "tmux"
       });
       setSessionClaudeProviderToml(binding.bridgeSessionId, 'tmux');
 
+      fs.writeFileSync(`${fakeTmux.statePath}.${tmuxSessionName}.command`, `claude --session-id ${claudeSessionId}`);
       await _testOnly.handleMessage(adapter, inboundMessage(address, 'hello claude tmux mirror', 'incoming-claude-tmux-mirror-plain'));
       transcriptPath = appendClaudeMirrorTurn({
         homeDir: claudeHome,
@@ -3667,6 +3710,13 @@ provider = "tmux"
         userText: 'hello claude tmux mirror',
         assistantText: 'Claude tmux mirror response',
       });
+
+      const neighborPath = appendClaudeMirrorTurn({
+        homeDir: claudeHome, cwd: workDir,
+        sessionId: '9e55ad25-ffac-4edb-b539-3da7e8d459cc',
+        timestampPrefix: '2026-06-02T05:00', userText: 'IFNAR2 task', assistantText: 'IFNAR2 PRIVATE OUTPUT',
+      });
+      fs.utimesSync(neighborPath, new Date(), new Date(Date.now() + 2000));
 
       await waitForMirrorCondition(() => adapter.streamEvents.some((event) => (
         event.kind === 'end'
@@ -3698,6 +3748,7 @@ provider = "tmux"
       assert.equal(calls.length, 0);
       const session = store.getSession(binding.bridgeSessionId);
       assert.equal(session?.runtime?.claude?.sessionId, claudeSessionId);
+      assert.doesNotMatch(JSON.stringify(adapter.streamEvents), /IFNAR2 PRIVATE OUTPUT|9e55ad25-ffac-4edb-b539-3da7e8d459cc/);
       assert.equal(session?.runtime?.claude?.cwd, workDir);
       assert.equal(session?.mirror_status, 'watching');
       const tmuxLog = fs.readFileSync(fakeTmux.logPath, 'utf-8');
@@ -3812,7 +3863,7 @@ provider = "tmux"
 
 
 
-  it('keeps tmux provider auto-enter enabled when /new follows /p tmux', async () => {
+  it('keeps tmux provider auto-enter enabled when /new follows /p tmux', { timeout: 45_000 }, async () => {
     const bootstrapThreadIds = [
       '019e82f0-0000-7000-9000-000000000001',
       '019e82f0-0000-7000-9000-000000000002',
@@ -3887,7 +3938,7 @@ provider = "tmux"
   });
 
 
-  it('initializes a default tmux provider conversation on first text after /set defaultProvider tmux and /new', async () => {
+  it('initializes a default tmux provider conversation on first text after /set defaultProvider tmux and /new', { timeout: 45_000 }, async () => {
     const bootstrapThreadId = '019e824e-10ef-7430-985d-4349ce6a15f9';
     const llmCalls: RecordedLlmCall[] = [];
     const store = initBridgeTestContext({

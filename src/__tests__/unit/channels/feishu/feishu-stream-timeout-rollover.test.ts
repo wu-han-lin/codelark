@@ -496,7 +496,7 @@ function fixture(code = 200860, failContinuation = false) {
           requests.push({ kind: 'content', payload });
           if (!rejected && payload.path.card_id === 'card-1' && payload.path.element_id === 'streaming_content') {
             rejected = true;
-            return { code, msg: code === 200860 ? 'card content exceeds limit' : 'card streaming timeout' };
+            return { code, msg: 'card payload exceeds Feishu limit' };
           }
           return {};
         },
@@ -644,10 +644,13 @@ it('finalization waits for payload recovery and adopts the continuation with the
   const f = fixture();
   try {
     await f.internal.createStreamingCard(chat, undefined, stream);
+    f.adapter.onTaskEvent(chat, [{ text: '待办原状态', status: 'pending' }], stream);
+    assert.equal(await f.internal.awaitCardFlushCompletion(stream), true);
     f.adapter.onStreamText(chat, 'timeout', stream);
     await f.continuationStarted.promise;
     await nextTurn();
     f.adapter.onStreamText(chat, 'latest while creating', stream);
+    f.adapter.onTaskEvent(chat, [{ text: '待办最新状态', status: 'completed' }], stream);
     let finalized = false;
     const result = f.internal.finalizeCard(chat, 'completed', 'final response', stream).then((value: boolean) => {
       finalized = true; return value;
@@ -661,6 +664,10 @@ it('finalization waits for payload recovery and adopts the continuation with the
     assert.equal(final.payload.path.card_id, 'card-2');
     assert.match(final.payload.data.card.data, /latest while creating/);
     assert.match(final.payload.data.card.data, /final response/);
+    assert.match(final.payload.data.card.data, /待办最新状态/);
+    const oldCard = f.requests.find(r => r.kind === 'update' && r.payload.path?.card_id === 'card-1');
+    assert.ok(oldCard);
+    assert.doesNotMatch(oldCard.payload.data.card.data, /待办原状态|待办最新状态/);
   } finally { f.cleanup(); }
 });
 
@@ -668,6 +675,8 @@ it('releases the background request and retries the source card when continuatio
   const f = fixture(200860, true);
   try {
     await f.internal.createStreamingCard(chat, undefined, stream);
+    f.adapter.onTaskEvent(chat, [{ text: '续页失败仍需保留的待办', status: 'in_progress' }], stream);
+    assert.equal(await f.internal.awaitCardFlushCompletion(stream), true);
     f.adapter.onStreamText(chat, 'timeout', stream);
     await f.continuationStarted.promise;
     f.adapter.onStreamText(chat, 'latest after failed continuation', stream);
@@ -676,113 +685,8 @@ it('releases the background request and retries the source card when continuatio
       && JSON.stringify(r.payload).includes('latest after failed continuation')));
     assert.equal(await f.internal.awaitCardFlushCompletion(stream, 100), true);
     assert.equal(f.state().cardId, 'card-1');
-  } finally { f.cleanup(); }
-});
-
-for (const code of [200850, 300309]) for (const concise of [true, false]) {
-  it(`reopens the same card for ${code}, concise=${concise}, and keeps live updates running`, { timeout: 5_000 }, async () => {
-    const f = fixture(code);
-    try {
-      f.adapter.onStreamMetadata(chat, { concise, tags: ['codex', 'effort:high'] }, stream);
-      await f.internal.createStreamingCard(chat, undefined, stream);
-      const original = f.state();
-      const send = (n: number) => concise
-        ? f.adapter.onStreamHistory(chat, conciseProgressHistory(n), stream)
-        : f.adapter.onStreamText(chat, `progress ${n}`, stream);
-      send(1);
-      await until(() => f.requests.filter(r => r.kind === 'content').length >= 2
-        && !f.state().backgroundFlushInFlight);
-      for (let n = 2; n <= 4; n++) {
-        send(n);
-        await until(() => f.requests.some(r => r.kind === 'content'
-          && r.payload.data.content.includes(concise ? `工具调用 · ${n}` : `progress ${n}`)));
-        assert.equal(await f.internal.awaitCardFlushCompletion(stream, 100), true);
-      }
-      assert.equal(f.state(), original);
-      assert.equal(f.state().messageId, 'message-1');
-      assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
-      const settings = f.requests.filter(r => r.kind === 'settings');
-      assert.equal(settings.length, 1);
-      assert.deepEqual(JSON.parse(settings[0]!.payload.data.settings), { config: { streaming_mode: true } });
-      const sequences = f.requests.filter(r => r.payload.path?.card_id === 'card-1').map(r => r.payload.data.sequence);
-      assert.ok(sequences.every((value, i) => i === 0 || value > sequences[i - 1]!));
-      if (concise) f.adapter.onStreamHistory(chat, [{ type: 'markdown', role: 'assistant', content: 'final answer' }], stream);
-      assert.equal(await f.internal.finalizeCard(chat, 'completed', 'final answer', stream), true);
-      assert.match(f.requests.filter(r => r.kind === 'update').at(-1)!.payload.data.card.data, /final answer/);
-      assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
-    } finally { f.cleanup(); }
-  });
-}
-
-it('keeps recovery in flight and delivers input arriving while reopening before finalizing', { timeout: 5_000 }, async () => {
-  const f = fixture(200850);
-  const gate = deferred();
-  const settings = f.internal.restClient.cardkit.v1.card.settings;
-  f.internal.restClient.cardkit.v1.card.settings = async (payload: any) => {
-    await settings(payload);
-    if (JSON.parse(payload.data.settings).config?.streaming_mode) await gate.promise;
-    return {};
-  };
-  try {
-    await f.internal.createStreamingCard(chat, undefined, stream);
-    f.adapter.onStreamText(chat, 'first', stream);
-    await until(() => f.requests.some(r => r.kind === 'settings'));
-    assert.ok(f.state().backgroundFlushInFlight);
-    f.adapter.onStreamText(chat, 'latest during reopening', stream);
-    let finalized = false;
-    const final = f.internal.finalizeCard(chat, 'completed', 'done', stream).then((r: boolean) => { finalized = true; return r; });
-    await nextTurn();
-    assert.equal(finalized, false);
-    gate.resolve();
-    assert.equal(await final, true);
-    const body = f.requests.filter(r => r.kind === 'update').at(-1)!.payload.data.card.data;
-    assert.match(body, /latest during reopening/);
-    assert.equal(f.requests.filter(r => r.kind === 'create').length, 1);
-  } finally { gate.resolve(); f.cleanup(); }
-});
-
-it('does not retry or reopen after terminal cleanup overtakes a delayed recovery', { timeout: 5_000 }, async () => {
-  const f = fixture(200850);
-  const gate = deferred();
-  const settings = f.internal.restClient.cardkit.v1.card.settings;
-  f.internal.restClient.cardkit.v1.card.settings = async (payload: any) => {
-    await settings(payload);
-    if (JSON.parse(payload.data.settings).config?.streaming_mode) await gate.promise;
-    return {};
-  };
-  try {
-    await f.internal.createStreamingCard(chat, undefined, stream);
-    f.adapter.onStreamText(chat, 'first', stream);
-    await until(() => f.requests.some(r => r.kind === 'settings'));
-    const recovery = f.state().backgroundFlushInFlight;
-    f.internal.cardRequestTimeoutMs = 10;
-    assert.equal(await f.internal.finalizeCard(chat, 'completed', 'final', stream), true);
-    const requestsAtFinal = f.requests.length;
-    gate.resolve();
-    await recovery;
-    await nextTurn();
-    assert.equal(f.requests.length, requestsAtFinal);
-    assert.equal(f.state(), undefined);
-  } finally { gate.resolve(); f.cleanup(); }
-});
-
-it('bounds retry to one, and does not reopen for payload or unknown errors', async () => {
-  const f = fixture();
-  try {
-    await f.internal.createStreamingCard(chat, undefined, stream);
-    for (const code of [200850, 200860, 500]) {
-      let calls = 0;
-      const before = f.requests.filter(r => r.kind === 'settings').length;
-      await assert.rejects(f.internal.withStreamingCardRequest(stream, f.state(), 'card.update:streaming_refresh', async () => {
-        calls++; return { code, msg: 'rejected' };
-      }));
-      assert.equal(calls, code === 200850 ? 2 : 1);
-      assert.equal(f.requests.filter(r => r.kind === 'settings').length - before, code === 200850 ? 1 : 0);
-    }
-    f.state().closingStream = true;
-    const before = f.requests.length;
-    await assert.rejects(f.internal.withStreamingCardRequest(stream, f.state(), 'cardElement.content', async () => ({ code: 300309 })));
-    assert.equal(f.requests.length, before);
+    const sourceUpdate = f.requests.filter(r => r.kind === 'update' && r.payload.path?.card_id === 'card-1').at(-1);
+    assert.match(sourceUpdate?.payload.data.card.data || '', /续页失败仍需保留的待办/);
   } finally { f.cleanup(); }
 });
 
@@ -803,3 +707,46 @@ it('preserves the concise progress snapshot when a genuine payload limit still r
     assert.doesNotMatch(frozen, /Thinking/);
   } finally { f.cleanup(); }
 });
+
+for (const code of [200850, 300309]) {
+  it(`keeps one message when status updates outlive streaming mode (${code})`, { timeout: 5_000 }, async () => {
+    const f = fixture();
+    const api = f.internal.restClient.cardkit.v1;
+    let creates = 0, expired = false, staticUpdates = 0;
+    const writes: string[] = [];
+    api.card.create = async () => ({ data: { card_id: `card-${++creates}` } });
+    api.cardElement.content = async () => {
+      expired = true;
+      return { code, msg: code === 200850 ? 'card streaming timeout' : 'streaming mode is closed' };
+    };
+    api.card.update = async (payload: any) => {
+      const card = JSON.parse(payload.data.card.data);
+      if (expired) {
+        assert.notEqual(card.config.streaming_mode, true, 'expired cards must use ordinary updates');
+        staticUpdates++;
+      }
+      writes.push(payload.data.card.data);
+      return {};
+    };
+    try {
+      await f.internal.createStreamingCard(chat, undefined, stream);
+      f.adapter.onStreamActions(chat, [[{ text: '停止', callbackData: '/stop', type: 'danger' }]], stream);
+      await until(() => writes.some(text => text.includes('停止')));
+      f.adapter.onStreamStatus(chat, '等待输入确认 10 分钟', stream);
+      await until(() => staticUpdates > 0 || creates > 1);
+      assert.equal(creates, 1, 'a timer update must not send another message');
+      for (let index = 1; index <= 48; index++) {
+        const status = `等待输入确认 ${index * 10} 分钟`;
+        f.adapter.onStreamStatus(chat, status, stream);
+        await until(() => writes.some(text => text.includes(status)));
+      }
+      f.adapter.onStreamText(chat, '确认后产生的新输出', stream);
+      await until(() => writes.some(text => text.includes('确认后产生的新输出')));
+      assert.ok(writes.at(-1)!.includes('停止'), 'stop remains usable throughout the wait');
+      assert.equal(await f.internal.finalizeCard(chat, 'completed', '最终回答', stream), true);
+      assert.ok(writes.at(-1)!.includes('最终回答'));
+      assert.equal(creates, 1, 'updates and finalization must retain the original message');
+      assert.ok(!f.state()?.backgroundFlushInFlight);
+    } finally { f.cleanup(); }
+  });
+}

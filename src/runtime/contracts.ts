@@ -7,9 +7,16 @@ import type {
   CodexReasoningEffort,
   CodexSandboxMode,
   CursorTransport,
+  DoubaoMode,
+  DoubaoReasoningEffort,
   RuntimeProviderChoice,
 } from '../domain/session.js';
 import type { ClaudePermissionMode } from './options.js';
+
+/** Bridge shutdown detaches observers from persistent native sessions. */
+export const BRIDGE_SHUTDOWN_REASON = 'codelark:bridge-shutdown';
+/** A native observer already finalized the turn; only detach the stream reader. */
+export const RUNTIME_TURN_FINALIZED_REASON = 'codelark:runtime-turn-finalized';
 
 export interface SSEEvent {
   type: SSEEventType;
@@ -23,6 +30,8 @@ export type SSEEventType =
   | 'text'
   | 'text_snapshot'
   | 'history_item'
+  | 'history_replay_complete'
+  | 'native_turn'
   | 'tool_use'
   | 'tool_result'
   | 'tool_output'
@@ -61,14 +70,14 @@ export interface BridgeApiProvider {
 export interface StreamChatParams {
   prompt: string;
   sessionId: string;
-  runtime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode';
+  runtime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
   codexThreadId?: string;
   codexAppServerEndpoint?: string;
   claudeSessionId?: string;
   kimiSessionId?: string;
   kimiThinking?: boolean;
   cursorSessionId?: string;
-  cursorProvider?: 'tmux';
+  cursorProvider?: 'tmux' | 'acp';
   /** Internal connection selected from the bound conversation, not a provider preference. */
   cursorTransport?: CursorTransport;
   cursorForce?: boolean;
@@ -77,6 +86,10 @@ export interface StreamChatParams {
   cursorReasoningEffort?: string;
   zcodeSessionId?: string;
   zcodeMode?: 'build' | 'edit' | 'plan' | 'yolo';
+  doubaoSessionId?: string;
+  doubaoProvider?: 'acp';
+  doubaoMode?: DoubaoMode;
+  doubaoReasoningEffort?: DoubaoReasoningEffort;
   claudeExecutable?: ClaudeExecutable;
   claudeProvider?: ClaudeProviderChoice;
   model?: string;
@@ -98,6 +111,19 @@ export interface StreamChatParams {
   conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
   files?: FileAttachment[];
   onRuntimeStatusChange?: (status: string) => void;
+  /** Called after the runtime confirms that the submitted input left its editor. */
+  onInputAccepted?: () => void;
+  /** Optional channel/chat metadata persisted on durable ACP host turns for restart re-attach. */
+  acpTurnContext?: {
+    channelType?: string;
+    chatId?: string;
+    requestMessageId?: string;
+    userText?: string;
+  };
+  /** When re-attaching an existing turn on `acp-host` after bridge restart, pass its durable turnId. */
+  reattachAcpTurnId?: string;
+  /** Called as soon as a durable ACP host turn is started or re-attached, so card checkpoints can be synced. */
+  onHostedAcpTurn?: (turnId: string) => void;
 }
 
 export interface LLMProvider {
@@ -105,6 +131,8 @@ export interface LLMProvider {
 }
 
 export interface BridgeMirrorRecord {
+  /** Actual observation time for independently persisted runtime activity. */
+  activityAt?: string;
   signature: string;
   type: 'message' | 'reasoning' | 'plan_update' | 'task_started' | 'task_complete' | 'task_aborted' | 'tool_started' | 'tool_finished' | 'context_usage' | 'goal_status';
   role?: 'user' | 'assistant' | 'commentary' | 'system';
@@ -114,6 +142,8 @@ export interface BridgeMirrorRecord {
   userPrompt?: string;
   timestamp: string;
   turnId?: string;
+  /** Input turn that initiated a runtime-generated background continuation. */
+  inputTurnId?: string;
   /** Stable identity for content that supersedes an earlier revision in the same turn. */
   replacementKey?: string;
   toolId?: string;

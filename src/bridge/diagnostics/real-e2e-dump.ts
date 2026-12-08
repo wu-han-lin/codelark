@@ -11,6 +11,10 @@ import { findKimiSessionFileById, readKimiSessionMessagesByFilePath } from '../.
 import { findCursorSessionFileById } from '../../runtime/cursor/session-index.js';
 import { findZcodeSessionById } from '../../runtime/zcode/session-index.js';
 import {
+  PATCH_DETAIL_PREVIEW_CHAR_LIMIT,
+  PATCH_DETAIL_PREVIEW_LINE_LIMIT,
+} from '../../shared/progress/tool-call-details.js';
+import {
   getSessionActiveRuntime,
   getSessionClaudeCwd,
   getSessionClaudeSessionId,
@@ -21,6 +25,8 @@ import {
   getSessionKimiSessionId,
   getSessionZcodeCwd,
   getSessionZcodeSessionId,
+  getSessionDoubaoCwd,
+  getSessionDoubaoSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 
@@ -137,6 +143,8 @@ export interface RealE2eRuntimeSlotReport {
   zcodeSessionId?: string;
   zcodeCwd?: string;
   zcodeSessionDbPath?: string;
+  doubaoSessionId?: string;
+  doubaoCwd?: string;
 }
 
 export interface RealE2eDumpReport {
@@ -159,6 +167,7 @@ export interface RealE2eDumpReport {
   cursorStorePath?: string;
   zcodeSessionId?: string;
   zcodeSessionDbPath?: string;
+  doubaoSessionId?: string;
   messages: BridgeMessage[];
   audit: StoredAuditLogEntry[];
   streamKeys: string[];
@@ -552,8 +561,8 @@ export function scriptedKimiToolCardIssues(
     }
     for (const fence of panel.fences) {
       if (!fence.closed) issues.push(`${phase.providerKey}: ${panel.elementId} contains an unclosed ${fence.language || 'plain'} fence.`);
-      if (fence.chars > 8_000) issues.push(`${phase.providerKey}: ${panel.elementId} fence exceeded 8000 characters.`);
-      if (fence.lines > 160) issues.push(`${phase.providerKey}: ${panel.elementId} fence exceeded 160 lines.`);
+      if (fence.chars > PATCH_DETAIL_PREVIEW_CHAR_LIMIT) issues.push(`${phase.providerKey}: ${panel.elementId} fence exceeded ${PATCH_DETAIL_PREVIEW_CHAR_LIMIT} characters.`);
+      if (fence.lines > PATCH_DETAIL_PREVIEW_LINE_LIMIT) issues.push(`${phase.providerKey}: ${panel.elementId} fence exceeded ${PATCH_DETAIL_PREVIEW_LINE_LIMIT} lines.`);
     }
   }
 
@@ -573,11 +582,11 @@ export function scriptedKimiToolCardIssues(
   }
   const patchChars = patchFences.reduce((total, fence) => total + fence.chars, 0);
   const patchLines = patchFences.reduce((total, fence) => total + fence.lines, 0);
-  if (patchChars > 8_000) {
-    issues.push(`${phase.providerKey}: multi-file patch fences exceeded the shared 8000-character budget.`);
+  if (patchChars > PATCH_DETAIL_PREVIEW_CHAR_LIMIT) {
+    issues.push(`${phase.providerKey}: multi-file patch fences exceeded the shared ${PATCH_DETAIL_PREVIEW_CHAR_LIMIT}-character budget.`);
   }
-  if (patchLines !== 160) {
-    issues.push(`${phase.providerKey}: scripted multi-file patch should exercise the shared 160-line cap, got ${patchLines} lines.`);
+  if (patchLines !== PATCH_DETAIL_PREVIEW_LINE_LIMIT) {
+    issues.push(`${phase.providerKey}: scripted multi-file patch should exercise the shared ${PATCH_DETAIL_PREVIEW_LINE_LIMIT}-line cap, got ${patchLines} lines.`);
   }
   if (!panels.some((panel) => panel.fences.some((fence) => fence.language === 'bash'))) {
     issues.push(`${phase.providerKey}: no bash command fence was present in the final tool card.`);
@@ -808,7 +817,7 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
   const binding = findBinding(bindings, input);
   const session = findSession(sessions, binding, input);
   const bridgeSessionId = input.bridgeSessionId || binding?.bridgeSessionId || session?.id;
-  const runtimeSlots = (['codex', 'claude', 'kimi', 'cursor', 'zcode'] as const)
+  const runtimeSlots = (['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const)
     .map((slotRuntime): RealE2eRuntimeSlotReport | null => {
       const slotBridgeSessionId = binding?.runtimeBridgeSessionIds?.[slotRuntime];
       if (!slotBridgeSessionId) return null;
@@ -822,6 +831,8 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
             ? getSessionCursorSessionId(slotSession)
             : slotRuntime === 'zcode'
               ? getSessionZcodeSessionId(slotSession)
+              : slotRuntime === 'doubao'
+                ? getSessionDoubaoSessionId(slotSession)
               : getSessionCodexThreadId(slotSession);
       const slotClaudeSessionId = slotRuntime === 'claude' ? getSessionClaudeSessionId(slotSession) : undefined;
       const slotClaudeCwd = slotRuntime === 'claude'
@@ -856,6 +867,10 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
           includeArchived: true,
         })
         : null;
+      const slotDoubaoSessionId = slotRuntime === 'doubao' ? getSessionDoubaoSessionId(slotSession) : undefined;
+      const slotDoubaoCwd = slotRuntime === 'doubao'
+        ? getSessionDoubaoCwd(slotSession) || getSessionWorkingDirectory(slotSession)
+        : undefined;
       return {
         runtime: slotRuntime,
         bridgeSessionId: slotBridgeSessionId,
@@ -876,6 +891,8 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
         ...(slotZcodeSessionId ? { zcodeSessionId: slotZcodeSessionId } : {}),
         ...(slotZcodeCwd ? { zcodeCwd: slotZcodeCwd } : {}),
         ...(slotZcodeSession?.dbPath ? { zcodeSessionDbPath: slotZcodeSession.dbPath } : {}),
+        ...(slotDoubaoSessionId ? { doubaoSessionId: slotDoubaoSessionId } : {}),
+        ...(slotDoubaoCwd ? { doubaoCwd: slotDoubaoCwd } : {}),
       };
     })
     .filter((slot): slot is RealE2eRuntimeSlotReport => slot !== null);
@@ -887,7 +904,7 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
     : [];
   const activeRuntime = getSessionActiveRuntime(session);
   const inferredRuntime = activeRuntime
-    || (getSessionZcodeSessionId(session) ? 'zcode' : getSessionCursorSessionId(session) ? 'cursor' : getSessionKimiSessionId(session) ? 'kimi' : getSessionClaudeSessionId(session) ? 'claude' : getSessionCodexThreadId(session) ? 'codex' : undefined);
+    || (getSessionDoubaoSessionId(session) ? 'doubao' : getSessionZcodeSessionId(session) ? 'zcode' : getSessionCursorSessionId(session) ? 'cursor' : getSessionKimiSessionId(session) ? 'kimi' : getSessionClaudeSessionId(session) ? 'claude' : getSessionCodexThreadId(session) ? 'codex' : undefined);
   const runtime = inferredRuntime;
   const runtimeThreadId = runtime === 'claude'
     ? getSessionClaudeSessionId(session)
@@ -897,6 +914,8 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
         ? getSessionCursorSessionId(session)
         : runtime === 'zcode'
           ? getSessionZcodeSessionId(session)
+          : runtime === 'doubao'
+            ? getSessionDoubaoSessionId(session)
           : getSessionCodexThreadId(session);
   const claudeSessionId = runtime === 'claude' ? getSessionClaudeSessionId(session) : undefined;
   const claudeCwd = runtime === 'claude'
@@ -931,6 +950,7 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
       includeArchived: true,
     })
     : null;
+  const doubaoSessionId = runtime === 'doubao' ? getSessionDoubaoSessionId(session) : undefined;
   const auditNeedles = [
     input.runId,
     input.messageId,
@@ -976,6 +996,8 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
               ? Boolean(cursorSessionId)
               : runtime === 'zcode'
                 ? Boolean(zcodeSessionId)
+                : runtime === 'doubao'
+                  ? Boolean(doubaoSessionId)
                 : false,
       detail: runtimeThreadId || 'No local runtime identity is bound.',
     },
@@ -1038,6 +1060,7 @@ export function collectRealE2eDump(input: RealE2eDumpInput = {}): RealE2eDumpRep
     ...(cursorTranscript?.storePath ? { cursorStorePath: cursorTranscript.storePath } : {}),
     ...(zcodeSessionId ? { zcodeSessionId } : {}),
     ...(zcodeSession?.dbPath ? { zcodeSessionDbPath: zcodeSession.dbPath } : {}),
+    ...(doubaoSessionId ? { doubaoSessionId } : {}),
     messages: messages.slice(-messageLimit),
     audit: relevantAudit.slice(-auditLimit),
     streamKeys,

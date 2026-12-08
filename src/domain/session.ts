@@ -5,24 +5,29 @@ export type CodexReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhig
 export type KimiThinkingMode = 'default' | 'on' | 'off';
 export type CursorReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ZcodeMode = 'build' | 'edit' | 'plan' | 'yolo';
+export type DoubaoMode = 'normal' | 'plan' | 'yolo';
+export type DoubaoReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type RuntimeProviderChoice = 'sdk' | 'pty' | 'tmux';
 export type ClaudeProviderChoice = RuntimeProviderChoice;
 export type KimiProviderChoice = 'tmux';
-export type CursorProviderChoice = 'tmux';
+export type CursorProviderChoice = 'tmux' | 'acp';
 export type CursorTransport = 'cli' | 'desktop';
 export type ZcodeProviderChoice = 'tmux';
-export type RuntimeAgent = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode';
+export type DoubaoProviderChoice = 'acp';
+export type RuntimeAgent = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
 export type RuntimeProviderIdentity =
   | `${'codex' | 'claude'}:${RuntimeProviderChoice}`
   | `kimi:${KimiProviderChoice}`
   | `cursor:${CursorProviderChoice}`
-  | `zcode:${ZcodeProviderChoice}`;
+  | `zcode:${ZcodeProviderChoice}`
+  | `doubao:${DoubaoProviderChoice}`;
 export type ClaudeExecutable = 'claude' | 'ccr';
 
 export type BridgeSessionHealthStatus =
   | 'idle'
   | 'running_active'
   | 'waiting_tool'
+  | 'waiting_input'
   | 'slow_observed'
   | 'suspected_stall'
   | 'suspected_stream_ui_stall'
@@ -40,6 +45,14 @@ export interface MirrorReadPosition {
   lastEventRole?: 'user' | 'assistant' | 'commentary' | 'system';
   lastEventTurnId?: string;
   lastEventCount: number;
+  /** Cursor 当前轮已读取的稳定事件签名，防止快照中间插入漏读；不含正文。 */
+  seenTurnSignatures?: string[];
+  /** 已由直接流负责的原生轮次；身份不会因沉默、steer 或重启而过期。 */
+  directTurnIds?: string[];
+  /** 未完成的直接轮次在进程恢复时交给 mirror 继续观察。 */
+  directActiveTurnId?: string;
+  /** 当前原生轮次的已确认平台来源；输出接管不能改变话题。 */
+  replyTarget?: { turnId: string; channelType: string; chatId: string; messageId: string };
 }
 
 /** A bounded, durable choice about missed mirror output; never the full transcript. */
@@ -52,6 +65,7 @@ export interface MirrorHistorySyncState {
   status: 'pending' | 'resolved';
   createdAt: string;
   noticeAttempted: boolean;
+  backlog?: { recordCount: number; replyCount: number; earliestAt: string; latestAt: string };
   ignoreBefore?: string;
   selectedCount?: number;
   previews: Array<{ key: string; text: string; timestamp: string }>;
@@ -78,10 +92,12 @@ export interface BridgeSession {
   hidden?: boolean;
   parent_session_id?: string;
   expires_at?: string;
-  runtime_status?: 'idle' | 'running' | 'queued';
+  runtime_status?: 'idle' | 'running' | 'queued' | 'unknown';
   queued_count?: number;
   last_runtime_update_at?: string;
   health_status?: BridgeSessionHealthStatus;
+  /** 原生问卷仍在等待用户回答；由交互观察器清除。 */
+  pending_user_input?: string;
   health_reason?: string;
   last_progress_at?: string;
   last_progress_type?: string;
@@ -108,7 +124,8 @@ export type BridgeSessionRuntimeState =
   | BridgeSessionClaudeRuntimeContainer
   | BridgeSessionKimiRuntimeContainer
   | BridgeSessionCursorRuntimeContainer
-  | BridgeSessionZcodeRuntimeContainer;
+  | BridgeSessionZcodeRuntimeContainer
+  | BridgeSessionDoubaoRuntimeContainer;
 
 export interface BridgeSessionCodexRuntimeContainer {
   activeRuntime?: 'codex';
@@ -117,6 +134,7 @@ export interface BridgeSessionCodexRuntimeContainer {
   kimi?: never;
   cursor?: never;
   zcode?: never;
+  doubao?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -127,6 +145,7 @@ export interface BridgeSessionClaudeRuntimeContainer {
   kimi?: never;
   cursor?: never;
   zcode?: never;
+  doubao?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -137,6 +156,7 @@ export interface BridgeSessionKimiRuntimeContainer {
   kimi?: BridgeSessionKimiRuntimeState;
   cursor?: never;
   zcode?: never;
+  doubao?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -147,6 +167,7 @@ export interface BridgeSessionCursorRuntimeContainer {
   kimi?: never;
   cursor?: BridgeSessionCursorRuntimeState;
   zcode?: never;
+  doubao?: never;
   general?: BridgeSessionGeneralState;
 }
 
@@ -157,6 +178,18 @@ export interface BridgeSessionZcodeRuntimeContainer {
   kimi?: never;
   cursor?: never;
   zcode?: BridgeSessionZcodeRuntimeState;
+  doubao?: never;
+  general?: BridgeSessionGeneralState;
+}
+
+export interface BridgeSessionDoubaoRuntimeContainer {
+  activeRuntime: 'doubao';
+  codex?: never;
+  claude?: never;
+  kimi?: never;
+  cursor?: never;
+  zcode?: never;
+  doubao?: BridgeSessionDoubaoRuntimeState;
   general?: BridgeSessionGeneralState;
 }
 
@@ -192,6 +225,16 @@ export interface BridgeSessionKimiRuntimeState {
 
 export interface BridgeSessionCursorRuntimeState {
   sessionId?: string;
+  /** 该原生 ID 所属协议；缺失表示历史 tmux / Desktop 会话。 */
+  sessionProvider?: CursorProviderChoice;
+  /** 切换协议前的原生绑定，仅保存身份，便于回查原历史。 */
+  previousSession?: {
+    sessionId: string;
+    provider: CursorProviderChoice;
+    cwd?: string;
+    transport?: CursorTransport;
+    tmuxSessionName?: string;
+  };
   cwd?: string;
   model?: string;
   /** `desktop` is accepted only when reading legacy session state. */
@@ -207,6 +250,15 @@ export interface BridgeSessionZcodeRuntimeState {
   model?: string;
   provider?: ZcodeProviderChoice;
   mode?: ZcodeMode;
+}
+
+export interface BridgeSessionDoubaoRuntimeState {
+  sessionId?: string;
+  cwd?: string;
+  model?: string;
+  provider?: DoubaoProviderChoice;
+  mode?: DoubaoMode;
+  reasoningEffort?: DoubaoReasoningEffort;
 }
 
 export interface BridgeSessionGeneralState {
@@ -226,6 +278,7 @@ export type BridgeSessionUpdate = Omit<Partial<BridgeSession>, 'runtime'> & {
 	    kimi?: Partial<BridgeSessionKimiRuntimeState>;
 	    cursor?: Partial<BridgeSessionCursorRuntimeState>;
 	    zcode?: Partial<BridgeSessionZcodeRuntimeState>;
+	    doubao?: Partial<BridgeSessionDoubaoRuntimeState>;
 	    general?: Partial<BridgeSessionGeneralState>;
 	  };
 	};

@@ -10,6 +10,7 @@ import {
   buildDeferredGlobalNpmUninstallLaunch,
   installCodexIntegration,
   isCodexIntegrationInstalled,
+  startBridge,
   warnIfLarkCliUserAuthMissing,
 } from '../../../local-service/manager.js';
 import { tryAcquireBridgeInstanceLock } from '../../../local-service/instance-lock.js';
@@ -237,6 +238,7 @@ describe('service-manager startup config and daemon env', () => {
       'LARKSUITE_CLI_CONFIG_DIR',
       'PATH',
       'CLAUDECODE',
+      'CLAUDE_CODE_CHILD_SESSION',
     ];
     const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 
@@ -244,6 +246,7 @@ describe('service-manager startup config and daemon env', () => {
       for (const key of envKeys) delete process.env[key];
       process.env.CODELARK_AGENT = 'user-env-agent';
       process.env.CLAUDECODE = 'legacy-flag';
+      process.env.CLAUDE_CODE_CHILD_SESSION = '1';
       process.env.LARK_CHANNEL = '1';
       process.env.LARK_CHANNEL_HOME = home;
       process.env.LARK_CHANNEL_CONFIG = path.join(home, 'runtime', 'lark-cli-source', 'config.json');
@@ -303,6 +306,7 @@ describe('service-manager startup config and daemon env', () => {
       assert.equal(pathEntries.includes(runtimeBinDir), false);
       assert.notEqual(pathEntries[0], runtimeBinDir);
       assert.equal(env.CLAUDECODE, undefined);
+      assert.equal(env.CLAUDE_CODE_CHILD_SESSION, undefined);
     } finally {
       if (previousToml === null) fs.rmSync(configTomlPath, { force: true });
       else fs.writeFileSync(configTomlPath, previousToml, 'utf-8');
@@ -424,6 +428,23 @@ describe('service-manager startup config and daemon env', () => {
     );
   });
 
+  it('launches long-lived services outside the replaceable package directory', () => {
+    const managerSource = fs.readFileSync(path.join(process.cwd(), 'src', 'local-service', 'manager.ts'), 'utf-8');
+    const bridgeStart = managerSource.slice(
+      managerSource.indexOf('export async function startBridge'),
+      managerSource.indexOf('export async function stopBridge'),
+    );
+    const uiStart = managerSource.slice(
+      managerSource.indexOf('export async function ensureUiServerRunning'),
+      managerSource.indexOf('export async function stopUiServer'),
+    );
+
+    assert.match(bridgeStart, /cwd: os\.homedir\(\)/);
+    assert.match(uiStart, /cwd: os\.homedir\(\)/);
+    assert.doesNotMatch(bridgeStart, /cwd: packageRoot/);
+    assert.doesNotMatch(uiStart, /cwd: packageRoot/);
+  });
+
   it('does not maintain an isolated lark-cli runtime anymore', () => {
     const managerSource = fs.readFileSync(path.join(process.cwd(), 'src', 'local-service', 'manager.ts'), 'utf-8');
 
@@ -514,6 +535,38 @@ describe('service-manager warnIfLarkCliUserAuthMissing', () => {
 });
 
 describe('service-manager Codex skill integration', () => {
+  it('repairs stale and missing local skills during cold startup, and fails on an unresolved install lock', async () => {
+    const previousCodexHome = process.env.CODEX_HOME;
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-cold-skill-upgrade-'));
+    process.env.CODEX_HOME = codexHome;
+    const skillsDir = path.join(codexHome, 'skills');
+    fs.mkdirSync(path.join(skillsDir, 'codelark'), { recursive: true });
+    const installed = path.join(skillsDir, 'codelark', 'SKILL.md');
+    fs.writeFileSync(installed, 'old guidance');
+    fs.mkdirSync(path.join(skillsDir, 'personal'));
+    fs.writeFileSync(path.join(skillsDir, 'personal', 'SKILL.md'), 'user-owned');
+    // No channels: exercise real cold-start preparation, then stop at preflight
+    // without starting a daemon or touching any production service.
+    const startupProjection = _testOnly.loadStartupProjection();
+    startupProjection.config.channels = [];
+    try {
+      await assert.rejects(startBridge({ startupProjection }), /未配置任何通道/u);
+      for (const name of ['codelark', 'condition-monitor']) {
+        assert.equal(fs.readFileSync(path.join(skillsDir, name, 'SKILL.md'), 'utf8'),
+          fs.readFileSync(path.join(process.cwd(), 'skills', name, 'SKILL.md'), 'utf8'));
+      }
+      assert.equal(fs.readFileSync(path.join(skillsDir, 'personal', 'SKILL.md'), 'utf8'), 'user-owned');
+      const lock = path.join(skillsDir, '.codelark.install.lock');
+      fs.mkdirSync(lock);
+      fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid }));
+      await assert.rejects(startBridge({ startupProjection }), /skills could not be updated; startup is incomplete/u);
+    } finally {
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
   const fakeExternalSkillRunner = async (command: string, args: string[]) => ({
     name: 'lark-doc',
     command,

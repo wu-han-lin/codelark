@@ -36,12 +36,12 @@ import {
   _testOnlyTmuxCommandFormatting,
   _testOnlyTmuxScreenMonitors,
 } from '../../../../bridge/command/tmux.js';
-import { _testOnlyTmuxCore, createTmuxCliCore } from '../../../../bridge/tmux/core.js';
+import { tmuxCore, _testOnlyTmuxCore, createTmuxCliCore } from '../../../../runtime/tmux/core.js';
 import {
   getRuntimeTmuxInputState,
   resetRuntimeTmuxInputStatesForTests,
   transitionRuntimeTmuxInputState,
-} from '../../../../bridge/tmux/input-state-machine.js';
+} from '../../../../runtime/tmux/input-state-machine.js';
 import { buildCommandCallbackData, parseCommandCallbackData, THREAD_SELECT_CALLBACK_PREFIX, THEN_TASK_ACTION_CALLBACK_PREFIX, THEN_TASK_SELECT_CALLBACK_PREFIX } from '../../../../bridge/command/callbacks.js';
 import { forwardPermissionRequest, handlePermissionCallback } from '../../../../bridge/permission/broker.js';
 import * as router from '../../../../bridge/host/channel-router.js';
@@ -130,11 +130,12 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 1000): Pro
 }
 
 describe('runtime settings internals', () => {
-  it('pins synthetic bootstrap to the loopback OpenAI provider instead of a configured custom provider', () => {
-    const args = _testOnlyCodexThreadBootstrap.buildLocalBootstrapArgs({ mode: 'code' });
+  it('redirects synthetic bootstrap without changing the effective provider identity', () => {
+    const args = _testOnlyCodexThreadBootstrap.buildLocalBootstrapArgs({ mode: 'code' }, 'custom.provider');
     const config = args.flatMap((arg, index) => arg === '--config' ? [args[index + 1]] : []);
-    assert.ok(config.includes('model_provider="openai"'));
+    assert.ok(config.includes('model_provider="custom.provider"'));
     assert.ok(config.includes('openai_base_url="http://127.0.0.1:9/v1"'));
+    assert.ok(config.includes('model_providers={"custom.provider"={name="custom.provider",base_url="http://127.0.0.1:9/v1",wire_api="responses",requires_openai_auth=false}}'));
   });
 
   it('allows a loaded hosted runner enough time to start Codex bootstrap', () => {
@@ -500,6 +501,10 @@ function installFakeTmux(): { binDir: string; logPath: string } {
     return { binDir, logPath };
   }
   fs.writeFileSync(tmuxPath, `#!/usr/bin/env bash
+	# Bind the fake's state to this fixture's temp dir. Background monitors can
+	# call tmux after the test restored TMUX_FAKE_LOG; without this default the
+	# count/buffer files landed in the current working directory.
+	TMUX_FAKE_LOG="\${TMUX_FAKE_LOG:-${logPath}}"
 	printf '%s\\n' "$*" >> "$TMUX_FAKE_LOG"
 	state_file="${statePath}"
 	safe_name() {
@@ -939,6 +944,13 @@ function bootstrapThread(args) {
 
 const args = process.argv.slice(2);
 log(args);
+if (args[0] === 'app-server') {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const m = JSON.parse(line);
+    if (m.id) console.log(JSON.stringify({ id: m.id, result: m.method === 'config/read' ? { config: { model_provider: 'openai' } } : {} }));
+  });
+  return;
+}
 if (args[0] === '__codelark_fake_tui') {
   const command = args[1];
   const target = args[2];
@@ -1098,6 +1110,13 @@ const path = require('node:path');
 
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logPath)}, args.join(' ') + '\\n');
+if (args[0] === 'app-server') {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const m = JSON.parse(line);
+    if (m.id) console.log(JSON.stringify({ id: m.id, result: m.method === 'config/read' ? { config: { model_provider: 'openai' } } : {} }));
+  });
+  return;
+}
 if (args[0] !== 'exec' || !args.includes('--json')) {
   process.stderr.write('unexpected fake codex command\\n');
   process.exit(2);
@@ -2142,7 +2161,7 @@ describe('command-dispatch', () => {
     assert.deepEqual(card?.tags, ['codex', '019e7d66...card01']);
     assert.match(card?.title || '', /Codex Card title/);
     assert.equal(card?.selects?.[0]?.id, 'cur_runtime');
-    assert.deepEqual(card?.selects?.[0]?.options.map((option) => option.text), ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode']);
+    assert.deepEqual(card?.selects?.[0]?.options.map((option) => option.text), ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao']);
     assert.equal(parseCommandCallbackData(card?.selects?.[0]?.selectedCallbackData || '')?.commandText, '/current-runtime codex');
     assert.equal(card?.form?.layout, 'two_column');
     assert.equal(card?.form?.inputElementId, undefined);
@@ -2311,26 +2330,28 @@ describe('command-dispatch', () => {
     );
 
     assert.equal(store.getSession(claudeBinding.bridgeSessionId)?.name, claudeNameBeforeRuntimeSave);
+    const savedClaudeBinding = store.getChannelChat(address.channelType, address.chatId)!;
+    assert.equal(getSessionActiveRuntime(store.getSession(savedClaudeBinding.bridgeSessionId)), 'claude');
     assert.equal(createConfigService({ migrate: false, env: {} }).get('runtime.claude.yoloMode', {
       kind: 'session',
-      sessionId: claudeBinding.bridgeSessionId,
+      sessionId: savedClaudeBinding.bridgeSessionId,
     }), 'on');
-    assert.equal(resolveClaudeRuntimeConfig(store.getSession(claudeBinding.bridgeSessionId), claudeBinding).permissionMode, 'bypassPermissions');
+    assert.equal(resolveClaudeRuntimeConfig(store.getSession(savedClaudeBinding.bridgeSessionId), savedClaudeBinding).permissionMode, 'bypassPermissions');
     assert.equal(createConfigService({ migrate: false, env: {} }).get('runtime.claude.provider', {
       kind: 'session',
-      sessionId: claudeBinding.bridgeSessionId,
+      sessionId: savedClaudeBinding.bridgeSessionId,
     }), 'tmux');
     assert.equal(createConfigService({ migrate: false, env: {} }).get('runtime.claude.model', {
       kind: 'session',
-      sessionId: claudeBinding.bridgeSessionId,
+      sessionId: savedClaudeBinding.bridgeSessionId,
     }), 'test-model');
     assert.equal(createConfigService({ migrate: false, env: {} }).get('runtime.claude.reasoningEffort', {
       kind: 'session',
-      sessionId: claudeBinding.bridgeSessionId,
+      sessionId: savedClaudeBinding.bridgeSessionId,
     }), 'max');
     assert.equal(createConfigService({ migrate: false, env: {} }).get('runtime.claude.idleTimeoutMinutes', {
       kind: 'session',
-      sessionId: claudeBinding.bridgeSessionId,
+      sessionId: savedClaudeBinding.bridgeSessionId,
     }), 15);
     assert.deepEqual(adapter.renamedGroups, []);
     assert.equal(sent.at(-1)?.richCard?.form?.inputDefaultValue, undefined);
@@ -2357,7 +2378,7 @@ describe('command-dispatch', () => {
     );
     const codexBinding = store.getChannelChat(address.channelType, address.chatId);
     assert.ok(codexBinding);
-    assert.equal(getSessionActiveRuntime(store.getSession(codexBinding.bridgeSessionId)), 'codex');
+    assert.equal(getSessionActiveRuntime(store.getSession(codexBinding.bridgeSessionId)), 'claude');
     assert.equal(sent.at(-1)?.richCardUpdateMessageId, 'reply-5');
     assert.equal(sent.at(-1)?.richCard?.selects?.[0]?.selectedCallbackData, buildCommandCallbackData('/current-runtime codex'));
     assert.equal(getThreadTableMessageRecord(address, 'current')?.messageId, 'reply-5');
@@ -2458,16 +2479,16 @@ describe('command-dispatch', () => {
     const updatedBinding = store.getChannelChat(address.channelType, address.chatId);
     assert.ok(updatedBinding);
     const updated = store.getSession(updatedBinding.bridgeSessionId);
-    assert.equal(updated?.name, kimiNameBeforeRuntimeSave);
-    assert.equal(getSessionActiveRuntime(updated), 'codex');
+    assert.equal(store.getSession(kimiBinding.bridgeSessionId)?.name, kimiNameBeforeRuntimeSave);
+    assert.equal(getSessionActiveRuntime(updated), 'kimi');
     const config = createConfigService({ migrate: false, env: {} });
     assert.equal(config.get('runtime.kimi.model', { kind: 'session', sessionId: updatedBinding.bridgeSessionId }), 'moonshot-current-card');
     assert.equal(config.get('runtime.kimi.provider', { kind: 'session', sessionId: updatedBinding.bridgeSessionId }), 'tmux');
     assert.equal(config.get('runtime.kimi.thinkingMode', { kind: 'session', sessionId: updatedBinding.bridgeSessionId }), 'on');
-    const afterKimiForm = config.snapshot({ kind: 'session', sessionId: updatedBinding.bridgeSessionId }).config;
+    const afterKimiForm = config.snapshot({ kind: 'session', sessionId: kimiBinding.bridgeSessionId }).config;
     assert.deepEqual(afterKimiForm.runtime.codex, beforeKimiForm.runtime.codex);
     assert.deepEqual(afterKimiForm.runtime.claude, beforeKimiForm.runtime.claude);
-    assert.match(sent.at(-1)?.text || '', /已保存当前会话配置/);
+    assert.match(sent.at(-1)?.text || '', /已保存所选 runtime 的配置并切换/);
     assert.match(sent.at(-1)?.text || '', /runtime\.kimi\.model/);
     assert.match(sent.at(-1)?.text || '', /moonshot-current-card/);
     assert.doesNotMatch(sent.at(-1)?.text || '', /runtime\.codex\.provider|runtime\.claude\.provider/);
@@ -4578,7 +4599,7 @@ enabled = true
     assert.match(currentCard?.subtitle || '', /zcode_session_id: sess_current_zcode/);
     assert.deepEqual(
       currentCard?.selects?.[0]?.options.map((option) => option.text),
-      ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode'],
+      ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao'],
     );
 
     await handleBridgeCommand(adapter, { address, text: '/runtime codex', messageId: 'zcode-2' } as any, '/runtime codex', deps);
@@ -4928,53 +4949,30 @@ enabled = true
     assert.match(sent.at(-1)?.text || '', /已切换 ZCode Provider/);
   });
 
-  it('explains Cursor workspace indexing before /p tmux cold startup finishes', async () => {
+  it('interprets /p tmux on Cursor as /p acp without launching a tmux pane', async () => {
     const store = initTestContext();
     const sent: any[] = [];
     const adapter = createGroupCapableAdapter({ sent });
-    const address = { channelType: 'feishu', chatId: 'chat-cursor-provider-indexing' } as const;
-    const session = store.createSession('cursor-provider-indexing', 'test-model');
-    store.updateSession(session.id, { runtime: { activeRuntime: 'cursor' } });
-    store.upsertChannelChat({
-      channelType: address.channelType,
-      chatId: address.chatId,
-      bridgeSessionId: session.id,
-    });
-    const restartStarted = createDeferred<void>();
-    const releaseRestart = createDeferred<void>();
-
-    const provider = handleBridgeCommand(
-      adapter,
-      { address, text: '/p tmux', messageId: 'incoming-cursor-provider-indexing' } as any,
-      '/p tmux',
-      {
-        getActiveTask: () => undefined,
-        diagnoseSessionHealth: async () => null,
-        diagnoseAllActiveSessions: async () => [],
-        reconcileMirrorSubscriptions: async () => {},
-        restartCursorTmuxSession: async () => {
-          restartStarted.resolve();
-          await releaseRestart.promise;
-          return {
-            sessionName: `clk-cursor-${session.id}`,
-            targetPane: `clk-cursor-${session.id}:0.0`,
-            nextOffset: 0,
-            existed: false,
-          };
-        },
+    const address = { channelType: 'feishu', chatId: 'chat-cursor-tmux-alias' } as const;
+    const session = store.createSession('cursor-tmux-alias', 'test-model');
+    store.updateSession(session.id, { runtime_status: 'idle', runtime: {
+      activeRuntime: 'cursor', cursor: { sessionId: 'legacy-preserved' },
+    } });
+    store.upsertChannelChat({ ...address, bridgeSessionId: session.id });
+    let starts = 0;
+    const deps = {
+      getActiveTask: () => undefined, diagnoseSessionHealth: async () => null,
+      diagnoseAllActiveSessions: async () => [], reconcileMirrorSubscriptions: async () => {},
+      restartCursorTmuxSession: async () => {
+        starts++;
+        throw new Error('Cursor must not launch tmux');
       },
-    );
-    await restartStarted.promise;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-
-    assert.ok(
-      sent.some((message) => /首次打开工作区时可能需要先建立索引/.test(message.text || '')),
-      'the user must see why Cursor cold startup can take time before the provider command finishes',
-    );
-
-    releaseRestart.resolve();
-    await provider;
-    assert.match(sent.at(-1)?.text || '', /Cursor Provider · tmux 已启动/);
+    };
+    await handleBridgeCommand(adapter, { address, text: '/p tmux', messageId: 'cursor-p-tmux' } as any, '/p tmux', deps);
+    assert.equal(starts, 0);
+    assert.match(sent.at(-1)?.text || '', /已将 `\/p tmux` 解释为 `\/p acp`/);
+    assert.equal(store.getSession(session.id)?.runtime?.cursor?.sessionProvider, 'acp');
+    assert.equal(store.getSession(session.id)?.runtime?.cursor?.previousSession?.sessionId, 'legacy-preserved');
   });
 
   it('does not let a delayed provider tmux startup write back after clear rebinds the chat', async () => {
@@ -6661,7 +6659,7 @@ enabled = true
     assert.match(sent.at(-1)?.richCard?.footer?.[1] || '', /Provider.*tmux.*sdk/);
     assert.deepEqual(
       sent.at(-1)?.richCard?.selects?.[0]?.options.map((option: any) => option.text),
-      ['通用配置', 'Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Bridge', '通道配置（feishu-default）'],
+      ['通用配置', 'Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao', 'Bridge', '通道配置（feishu-default）'],
     );
     assert.deepEqual(sent.at(-1)?.richCard?.sections, []);
     assert.deepEqual(
@@ -7795,7 +7793,7 @@ enabled = true
     assert.equal(message?.richCard?.tableBlocks?.[0]?.table.rows.length, 20);
     assert.equal(message?.richCard?.tableBlocks?.[0]?.selects?.[0]?.options.length, 20);
     assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[1]?.options.map((option) => option.text), ['显示 20', '显示 50', '显示 100']);
-    assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[2]?.options.map((option) => option.text), ['Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode']);
+    assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[2]?.options.map((option) => option.text), ['Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao']);
     assert.deepEqual(
       message?.richCard?.tableBlocks?.[0]?.actions?.map((row) => row.map((action) => action.text)),
       [['接管', '归档', '新建'], ['解绑', '刷新']],
@@ -9992,6 +9990,76 @@ enabled = true
     }
   });
 
+  it('labels an app-server remote tmux as a view that cannot block protocol turns', async () => {
+    const store = initTestContext();
+    const fakeTmux = installFakeTmux();
+    const oldPath = process.env.PATH || '';
+    const oldFakeLog = process.env.TMUX_FAKE_LOG;
+    const oldCaptureText = process.env.TMUX_FAKE_CAPTURE_TEXT;
+    const oldExistingSessions = process.env.TMUX_FAKE_EXISTING_SESSIONS;
+
+    try {
+      const address = { channelType: 'feishu', chatId: 'chat-codex-app-server-view' } as const;
+      const binding = router.createBinding(address, '/tmp/codex-app-server-view');
+      const threadId = 'thread-view';
+      const viewName = `codex_${threadId}-view`;
+      process.env.PATH = `${fakeTmux.binDir}${path.delimiter}${oldPath}`;
+      process.env.TMUX_FAKE_LOG = fakeTmux.logPath;
+      process.env.TMUX_FAKE_EXISTING_SESSIONS = viewName;
+      process.env.TMUX_FAKE_CAPTURE_TEXT = [
+        'Resume paused goal?',
+        'Goal: continue the saved task',
+        '› 1. Resume goal   Mark it active and continue when idle',
+        '  2. Leave paused  Keep it paused; use /goal resume later',
+        'Press enter to confirm or esc to cancel',
+      ].join('\n');
+      store.updateSession(binding.bridgeSessionId, {
+        runtime: {
+          codex: { threadId, appServerEndpoint: 'unix:///tmp/codex-app-server-view.sock' },
+          general: { tmuxSessionName: viewName },
+        },
+      });
+      const sent: string[] = [];
+      const adapter: any = {
+        channelType: 'feishu',
+        send: async (message: { text: string }) => {
+          sent.push(message.text);
+          return { ok: true, messageId: `reply-app-server-view-${sent.length}` };
+        },
+      };
+
+      await handleBridgeCommand(
+        adapter,
+        { address, text: '/tmux-screen', messageId: 'incoming-app-server-view-screen' } as any,
+        '/tmux-screen',
+        {
+          getActiveTask: () => undefined,
+          diagnoseSessionHealth: async () => null,
+          diagnoseAllActiveSessions: async () => [],
+        },
+      );
+
+      const response = sent.at(-1) || '';
+      assert.match(response, /Codex app-server 查看屏幕/);
+      assert.match(response, /用途.*只读查看入口（非执行通道）/s);
+      assert.match(response, /不是消息执行通道/);
+      assert.match(response, /不会阻塞 app-server 请求/);
+      assert.match(response, /当前查看客户端停在 Codex goal selection prompt/);
+      assert.match(response, /只影响这个 view/);
+      assert.match(response, /Resume paused goal\?/);
+      assert.doesNotMatch(response, /tmux 当前屏幕状态/);
+    } finally {
+      process.env.PATH = oldPath;
+      if (oldFakeLog === undefined) delete process.env.TMUX_FAKE_LOG;
+      else process.env.TMUX_FAKE_LOG = oldFakeLog;
+      if (oldCaptureText === undefined) delete process.env.TMUX_FAKE_CAPTURE_TEXT;
+      else process.env.TMUX_FAKE_CAPTURE_TEXT = oldCaptureText;
+      if (oldExistingSessions === undefined) delete process.env.TMUX_FAKE_EXISTING_SESSIONS;
+      else process.env.TMUX_FAKE_EXISTING_SESSIONS = oldExistingSessions;
+      fs.rmSync(fakeTmux.binDir, { recursive: true, force: true });
+    }
+  });
+
   it('binds a tmux session, sends literal text and tmux-key special keys, and returns a capture', { timeout: 30_000 }, async () => {
     const store = initTestContext();
     const fakeTmux = installFakeTmux();
@@ -10055,6 +10123,9 @@ enabled = true
       );
       const binding = store.getChannelChat(address.channelType, address.chatId);
       assert.ok(binding);
+      // alpha represents an existing Codex TUI; its native thread already exists.
+      // Missing this identity would bootstrap the developer's installed CLI.
+      store.updateSessionCodexThreadId(binding.bridgeSessionId, '019e824e-10ef-7430-985d-4349ce6a15f9');
       const session = binding ? store.getSession(binding.bridgeSessionId) : null;
       assert.equal(session?.runtime?.general?.tmuxSessionName, 'alpha');
       assert.equal(getSessionTmuxSessionName(store.getSession(binding.bridgeSessionId)), 'alpha');
@@ -10204,6 +10275,7 @@ enabled = true
       assert.match(kimiSteerLogDelta, /send-keys -t alpha Enter/);
       assert.doesNotMatch(kimiSteerLogDelta, /send-keys -t alpha C-s/, 'unknown manual turn state must not force Kimi steer');
       store.updateSession(binding.bridgeSessionId, { runtime: { activeRuntime: 'codex' } });
+      store.updateSessionCodexThreadId(binding.bridgeSessionId, '019e824e-10ef-7430-985d-4349ce6a15f9');
 
       await handleBridgeCommand(
         adapter,
@@ -10604,6 +10676,9 @@ enabled = true
       );
       const binding = store.getChannelChat(address.channelType, address.chatId);
       assert.ok(binding);
+      // alpha represents an existing Codex TUI; its native thread already exists.
+      // Missing this identity would bootstrap the developer's installed CLI.
+      store.updateSessionCodexThreadId(binding.bridgeSessionId, '019e824e-10ef-7430-985d-4349ce6a15f9');
       transitionRuntimeTmuxInputState(
         'codex',
         'alpha',
@@ -11528,20 +11603,16 @@ enabled = true
       const tmuxSession = `codex_${threadId}`;
       store.updateSessionCodexThreadId(binding.bridgeSessionId, threadId);
 
-      await handleBridgeCommand(
-        adapter,
-        {
-          address,
-          text: '/tmux message should not be sent',
-          messageId: 'incoming-tmux-auto-forward-launch-failure',
-        } as any,
-        '/tmux message should not be sent',
-        deps,
-      );
+      const input = { address, text: '/tmux message should not be sent', messageId: 'incoming-tmux-auto-forward-launch-failure' } as any;
+      await assert.rejects(handleBridgeCommand(adapter, input, input.text, deps), /did not become ready after launch/);
+      assert.equal(sent.length, 0, 'auto-forward propagates failure to the host instead of reporting success');
+      // Explicit /tmux commands retain the detailed user-facing diagnostics.
+      await handleBridgeCommand(adapter, input, input.text, { ...deps, tmuxProviderAutoForward: false });
 
       assert.equal(autoForwarded, false);
-      assert.equal(sent.length, 1);
-      const responseText = sent[0]?.text || '';
+      const failures = sent.filter(message => /Codex tmux 启动失败/.test(message.text || ''));
+      assert.equal(failures.length, 1);
+      const responseText = failures[0]?.text || '';
       assert.match(responseText, /Codex tmux 启动失败/);
       assert.match(responseText, /未发送本次 tmux 输入/);
       assert.match(responseText, /原进程输出\*\*\s*```text[\s\S]*codex: command not found/);

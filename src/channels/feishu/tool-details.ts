@@ -17,7 +17,7 @@ function components(value: unknown): number {
 
 export function renderToolDetailsPage(id: string, view: ToolDetailsView): Record<string, unknown> {
   const callback = (action: string) => `${TOOL_DETAILS_CALLBACK_PREFIX}${id}:${view.version}:${action}`;
-  const content = (items: StreamingHistoryItem[]) => buildStreamingHistoryElementsFromItems('', items, 'tool_details')
+  const content = (items: StreamingHistoryItem[]) => buildStreamingHistoryElementsFromItems('', items, 'tool_details', { fullOutput: true })
     .flatMap(element => element.element_id === 'stream_history' ? element.elements as Record<string, unknown>[] : [element])
     .map(element => element.tag === 'collapsible_panel' ? { ...element, expanded: true } : element);
   const build = (items: StreamingHistoryItem[], hasMore: boolean) => ({
@@ -53,7 +53,7 @@ export function renderToolDetailsPage(id: string, view: ToolDetailsView): Record
   const page = buildHistoryPage(history, cursor, items => {
     const card = build(items, true);
     return Buffer.byteLength(JSON.stringify(card), 'utf8') <= PAGE_BYTES && components(card) <= 150;
-  });
+  }, true, true);
   if (page.hasMore) view.cursors[view.page + 1] = page.next;
   return build(page.items, page.hasMore);
 }

@@ -2,13 +2,15 @@ import '../../../setup/test-setup.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BaseChannelAdapter, type StructuredStreamingUiMetadata } from '../../../../channels/contracts.js';
+import { BaseChannelAdapter, type StructuredStreamingUiActionButton, type StructuredStreamingUiMetadata } from '../../../../channels/contracts.js';
 import { _testOnlyWaitForDeliveryQueuesForTests } from '../../../../channels/delivery/deliver.js';
 import { initBridgeContext } from '../../../../bridge/host/context.js';
 import {
   createMirrorFeedbackController,
+  formatMirrorTerminalErrorDetail,
   formatMirrorTerminalErrorStatus,
 } from '../../../../bridge/mirror/feedback-controller.js';
+import { buildCommandCallbackData, parseCommandCallbackData } from '../../../../bridge/command/callbacks.js';
 import { createMirrorSubscription } from '../../../../bridge/mirror/subscription-state.js';
 import { consumeMirrorRecords } from '../../../../bridge/mirror/turns.js';
 import type { InboundMessage, OutboundManualInput, OutboundMessage, RuntimeNoticeInfo, SendResult, StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../../../domain/index.js';
@@ -219,6 +221,8 @@ class FakeMirrorFeishuAdapter extends BaseChannelAdapter {
   onStreamInput(_chatId: string, messageId: string): void { this.inputBindings.push(messageId); }
   readonly channelType = 'feishu-default';
   readonly provider = 'feishu';
+  readonly actions: StructuredStreamingUiActionButton[][][] = [];
+  onStreamActions(_chatId: string, actions: StructuredStreamingUiActionButton[][]): void { this.actions.push(actions); }
   readonly texts: string[] = [];
   readonly statuses: string[] = [];
   readonly streamEnds: Array<{ status: 'completed' | 'interrupted' | 'error'; text: string }> = [];
@@ -229,6 +233,7 @@ class FakeMirrorFeishuAdapter extends BaseChannelAdapter {
   readonly sent: OutboundMessage[] = [];
   readonly metadata: Array<{ chatId: string; streamKey?: string; metadata: StructuredStreamingUiMetadata }> = [];
   streamEndResult = true;
+  readonly origins: Array<string | undefined> = [];
   private active = false;
 
   async start(): Promise<void> {}
@@ -254,7 +259,8 @@ class FakeMirrorFeishuAdapter extends BaseChannelAdapter {
     return this.active ? 'mirror-stream-message-1' : null;
   }
 
-  onMirrorStreamStart(): void {
+  onMirrorStreamStart(_chatId: string, _streamKey?: string, requestMessageId?: string): void {
+    this.origins.push(requestMessageId);
     this.active = true;
   }
 
@@ -319,6 +325,37 @@ class DelayedMirrorCardAdapter extends FakeMirrorFeishuAdapter {
 }
 
 describe('mirror-feedback-controller', () => {
+  for (const status of ['completed', 'interrupted', 'error'] as const) it(`exposes a scoped stop action during mirror output and settles it on ${status}`, async () => {
+    const adapter = new FakeMirrorFeishuAdapter();
+    const controller = createMirrorFeedbackController({
+      getReplyToMessageId: () => 'om_origin',
+      getAdapter: () => adapter, getThreadTitle: () => 'tb-science',
+      buildStopCallbackData: sessionId => buildCommandCallbackData('/stop', sessionId),
+      nowIso: () => '2026-11-14T00:00:00Z', eventBatchLimit: 10,
+      deliverResponse: async () => ({ ok: true }),
+    });
+    const subscription = createMirrorSubscription({
+      bindingId: 'binding-stop', sessionId: 'session-stop', channelType: 'feishu-default',
+      chatId: 'chat-stop', threadId: 'thread-stop', filePath: 'rollout.jsonl', lastDeliveredAt: null,
+    });
+    consumeMirrorRecords(subscription, [{
+      signature: 'output-stop', type: 'message', role: 'assistant', content: '正在执行工具',
+      timestamp: '2026-11-14T00:00:00Z', turnId: 'turn-stop',
+    }], controller.hooks);
+    const action = adapter.actions.at(-1)?.[0]?.[0];
+    assert.deepEqual(adapter.origins, ['om_origin']);
+    assert.ok(action, 'mirrored output must offer the same stop action as a direct turn');
+    assert.equal(action.text, '停止');
+    assert.equal(action.disabled, false);
+    assert.deepEqual(parseCommandCallbackData(action.callbackData), { commandText: '/stop', scopeSessionId: subscription.sessionId });
+    await controller.deliverMirrorTurns(subscription, [{
+      streamKey: subscription.pendingTurn!.streamKey, signature: 'end-stop', userText: '', text: '结果',
+      startedAt: '2026-11-14T00:00:00Z', timestamp: '2026-11-14T00:00:01Z', status,
+    }]);
+    if (status === 'completed') assert.deepEqual(adapter.actions.at(-1), []);
+    else assert.equal(adapter.actions.at(-1)?.[0]?.[0]?.disabled, true);
+  });
+
   it('resolves the completed lifecycle before rendering one terminal card state', async () => {
     const adapter = new FakeMirrorFeishuAdapter();
     const controller = createMirrorFeedbackController({
@@ -480,6 +517,27 @@ describe('mirror-feedback-controller', () => {
     assert.ok(formatted.endsWith('…'));
   });
 
+  it('explains no_db_connection as an upstream model error instead of a local CodeLark database failure', () => {
+    const error = JSON.stringify({
+      error: {
+        message: 'No connected db.',
+        type: 'no_db_connection',
+        param: null,
+        code: '400',
+      },
+    });
+
+    assert.equal(
+      formatMirrorTerminalErrorStatus(error),
+      '❌ 模型服务连接异常 · 400 · no_db_connection',
+    );
+    const detail = formatMirrorTerminalErrorDetail(error);
+    assert.match(detail, /Codex 的模型请求被上游服务拒绝/);
+    assert.match(detail, /不是 CodeLark 本地会话数据库断开/);
+    assert.match(detail, /400 · no_db_connection/);
+    assert.doesNotMatch(detail, /^\{/);
+  });
+
   it('builds mirror stream card title and tags from subscription metadata', () => {
     initBridgeContext({
       store: new JsonFileStore(new Map()),
@@ -538,6 +596,31 @@ describe('mirror-feedback-controller', () => {
     ]);
   });
 
+  it('preserves word boundaries in successive native assistant snapshots', () => {
+    const adapter = new FakeMirrorFeishuAdapter();
+    const controller = createMirrorFeedbackController({
+      getAdapter: () => adapter,
+      getThreadTitle: () => 'Whitespace regression',
+      nowIso: () => '2026-10-27T00:00:00.000Z',
+      eventBatchLimit: 10,
+      deliverResponse: async () => ({ ok: true }),
+    });
+    const subscription = createMirrorSubscription({
+      bindingId: 'binding-whitespace', sessionId: 'session-whitespace',
+      channelType: 'feishu-default', chatId: 'chat-whitespace',
+      threadId: 'thread-whitespace', filePath: 'rollout.jsonl', lastDeliveredAt: null,
+    });
+    for (const [index, content] of ['This sample', 'This sample keeps', 'This sample keeps the spaces.'].entries()) {
+      consumeMirrorRecords(subscription, [{
+        signature: `snapshot-${index}`, type: 'message', role: 'assistant',
+        replacementKey: 'same-assistant-item', content,
+        timestamp: '2026-10-27T00:00:00.000Z', turnId: 'turn-whitespace',
+      }], controller.hooks);
+      const rendered = (adapter.histories.at(-1) || []).flatMap(item => item.type === 'markdown' && item.role === 'assistant' ? [item.content] : []).join('');
+      assert.equal(rendered, content);
+    }
+  });
+
   it('never exposes final-only artifact protocol blocks in mirror card history', () => {
     const adapter = new FakeMirrorFeishuAdapter();
     const controller = createMirrorFeedbackController({
@@ -578,7 +661,7 @@ describe('mirror-feedback-controller', () => {
     assert.match(renderedText, /普通说明中的 `<clk-send>` 只是协议名称，必须完整显示。/);
     assert.match(renderedText, /终态不重复。/);
     assert.doesNotMatch(renderedText, /visible\.txt/);
-    assert.doesNotMatch(renderedText, /visible\.png/);
+    assert.ok(renderedText.includes('[本地图片](/tmp/visible.png)'), 'native image delivery must retain the original link in mirror history');
     assert.match(subscription.pendingTurn?.streamedText || '', /clk-send/);
   });
 

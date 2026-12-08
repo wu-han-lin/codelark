@@ -29,7 +29,7 @@ import {
   shouldUseCodexTmuxTui,
   waitForStableCodexTmuxInputPrompt,
 } from '../../../../runtime/codex/tmux-provider.js';
-import type { TmuxCore } from '../../../../bridge/tmux/core.js';
+import type { TmuxCore } from '../../../../runtime/tmux/core.js';
 import { PendingPermissions } from '../../../../runtime/permission-gateway.js';
 import {
   buildShellSnapshotLaunchCommand,
@@ -85,10 +85,12 @@ describe('codex-tmux-provider', () => {
       'Model changed to gpt-5.6 medium\nOpenAI Codex\n› Ask Codex to do anything\ngpt-5.6 medium',
     ];
     let captures = 0;
+    let finalScreenFirstSeenAt = 0;
     const core = {
       capturePane: async () => {
         const screen = screens[Math.min(captures, screens.length - 1)]!;
         captures += 1;
+        if (captures === screens.length) finalScreenFirstSeenAt = Date.now();
         return { command: `capture-${captures}`, screen };
       },
     } as Pick<TmuxCore, 'capturePane'>;
@@ -108,7 +110,8 @@ describe('codex-tmux-provider', () => {
         core,
       });
       assert.match(result.screen, /Model changed to gpt-5\.6 medium/);
-      assert.equal(captures >= 5, true);
+      assert.ok(captures > screens.length, 'the final screen must be observed again');
+      assert.ok(Date.now() - finalScreenFirstSeenAt >= 75, 'the final screen must remain stable for the configured interval');
     } finally {
       for (const [name, value] of previous) {
         if (value === undefined) delete process.env[name];
@@ -595,11 +598,11 @@ describe('codex-tmux-provider', () => {
     assert.equal(parseCodexTuiSelectionPrompt(screen.replace(`enter/esc continue · ${quitKey} quit`, 'quoted documentation')), null);
   });
 
-  it('reads the goal overlay above its still-visible composer and excludes moving background text', () => {
+  for (const background of ['      ', '    Wo']) it(`reads the goal overlay over background ${JSON.stringify(background)} and excludes the composer`, () => {
     const screen = [
       '• completed background response', '    Worked for <1s',
-      '        Replace goal?', '  • cl  New objective: b', '    Wo',
-      '      › 1. Replace current goal  Set the new objective and start it now',
+      `${background}  Replace goal?`, '  • cl  New objective: b', '    Wo',
+      `${background}› 1. Replace current goal  Set the new objective and start it now`,
       '  • cl  2. Cancel                Keep the current goal', '',
       '    Wo  enter select · esc back', '• Working (0s • esc to interrupt)',
       '› Ask Codex to do anything', 'GPT-6.1-Sol medium · Pursuing goal',

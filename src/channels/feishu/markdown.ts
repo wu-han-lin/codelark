@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   OutboundCardActionSelect,
   OutboundCardActionSelectOption,
@@ -12,6 +13,7 @@ import type { StructuredStreamingUiMetadata } from '../contracts.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
 import { conciseProgressText } from '../../shared/progress/concise.js';
 import { CONCISE_CONTEXT_BYTES } from './concise-window.js';
+import { maskMarkdownCode } from '../../shared/markdown/code-mask.js';
 import { formatStreamTagLabel } from '../../shared/streaming-metadata.js';
 import {
   buildToolProgressBlocks,
@@ -83,7 +85,7 @@ function resolveTitleTagColor(
 }
 
 function isRuntimeNameMetadataTag(normalized: string): boolean {
-  return normalized === 'codex' || normalized === 'claude' || normalized === 'kimi' || normalized === 'cursor' || normalized === 'zcode';
+  return normalized === 'codex' || normalized === 'claude' || normalized === 'kimi' || normalized === 'cursor' || normalized === 'zcode' || normalized === 'doubao';
 }
 
 function isRuntimeMetadataTag(tag: string): boolean {
@@ -314,10 +316,15 @@ function isFeishuMarkdownImageKey(value: string): boolean {
 }
 
 function rewriteUnsupportedFeishuMarkdownImages(text: string): string {
+  if (!text.includes('![')) return text;
+  const mask = maskMarkdownCode(text);
+  let offset = 0;
   const lines = text.split('\n');
   let fenceLength = 0;
 
   return lines.map((line) => {
+    const start = offset;
+    offset += line.length + 1;
     if (fenceLength > 0) {
       if (isFenceLine(line, fenceLength)) fenceLength = 0;
       return line;
@@ -330,7 +337,9 @@ function rewriteUnsupportedFeishuMarkdownImages(text: string): string {
     }
     if (/^(?: {4}|\t)/u.test(line)) return line;
 
-    return line.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/gu, (match, altText: string, destination: string) => {
+    return line.replace(/!\[([^\]\n]*)\]\(([^)\n]+)\)/gu, (match, altText: string, destination: string, index: number) => {
+      if (mask[start + index] !== '!') return match;
+      if ((/\\+$/u.exec(line.slice(0, index))?.[0].length || 0) % 2) return match;
       const normalizedDestination = destination.trim();
       if (isFeishuMarkdownImageKey(normalizedDestination)) return match;
       const label = altText.trim() || '图片';
@@ -1400,7 +1409,7 @@ function formatHistoryMarkdownContent(item: Extract<StreamingHistoryItem, { type
   if (item.variant === 'thinking_summary') {
     const trimmed = item.content.trim();
     const unwrapped = trimmed.match(/^(\*\*|__)([^\r\n]+)\1$/u)?.[2]?.trim() || trimmed;
-    return unwrapped.split(/\r?\n/u).map((line) => `> ${line}`).join('\n');
+    return unwrapped;
   }
   if (item.role !== 'user') return item.content;
   const trimmed = item.content.trim();
@@ -1471,11 +1480,12 @@ function buildHistoryItemElement(
     return { tag: 'markdown', content: `<font color='grey'>${formatted}</font>`,
       text_size: DEFAULT_FEISHU_TOOL_CALL_CARD_STYLE.outerPanel.titleTextSize, element_id: elementId };
   }
-  if (item.collapseTitle) {
+  const collapseTitle = item.collapseTitle || (item.variant === 'thinking_summary' ? '思考摘要' : undefined);
+  if (collapseTitle) {
     return {
       tag: 'collapsible_panel', expanded: false,
-      header: { title: { tag: 'markdown', content: item.collapseTitle } },
-      elements: [buildHistoryMarkdownElement(formatted)], element_id: elementId,
+      header: { title: { tag: 'markdown', content: collapseTitle } },
+      elements: [buildHistoryMarkdownElement(formatted, `sb_${createHash('sha256').update(elementId).digest('hex').slice(0, 16)}`)], element_id: elementId,
     };
   }
   if (
@@ -1675,6 +1685,7 @@ export function buildTaskProgressMarkdown(
 ): string {
   if (tasks.length === 0) return '';
   return tasks
+    .filter((task) => typeof task?.text === 'string' && task.text.trim())
     .map((task) => {
       const { icon, label } = getTaskProgressPresentation(task, options);
       return `${icon} ${task.text}（${label}）`;

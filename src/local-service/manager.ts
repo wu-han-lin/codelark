@@ -652,6 +652,7 @@ function buildDaemonEnv(
     if (key === `${legacyEnvPrefix}_HOME` || key.startsWith(`${legacyEnvPrefix}_`)) delete env[key];
   }
   delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_CHILD_SESSION;
   return env;
 }
 
@@ -812,11 +813,7 @@ export async function startBridge(options: ServiceConfigOverrideOptions = {}): P
   // the already-running fast path so `codelark start` still upgrades legacy config.
   const startup = startupProjectionFor(options);
   const config = startup.config;
-  try {
-    refreshBundledCodeLarkSkills();
-  } catch (error) {
-    console.warn('[service-manager] Failed to refresh bundled CodeLark skill:', error instanceof Error ? error.message : error);
-  }
+  refreshBundledCodeLarkSkills();
   const current = getBridgeStatus();
   const extraAlivePids = getTrackedBridgePids(current)
     .filter((pid) => pid !== current.pid && isProcessAlive(pid));
@@ -866,7 +863,10 @@ export async function startBridge(options: ServiceConfigOverrideOptions = {}): P
     const stderrFd = fs.openSync(path.join(logsDir, 'bridge-launcher.err.log'), 'a');
 
     const child = spawn(process.execPath, [daemonEntry], {
-      cwd: packageRoot,
+      // packageRoot can be atomically replaced by npm while this daemon stays
+      // alive. A long-lived service must not retain that release directory as
+      // its process cwd.
+      cwd: os.homedir(),
       detached: true,
       env: buildDaemonEnv(options),
       stdio: ['ignore', stdoutFd, stderrFd],
@@ -925,6 +925,25 @@ export async function stopBridge(): Promise<BridgeStatus> {
       return getBridgeStatus();
     }
     await sleep(300);
+  }
+
+  // Escalate to SIGKILL on POSIX if a hung bridge ignored SIGTERM so a restart
+  // never leaves the old daemon alive beside the new one.
+  if (process.platform !== 'win32') {
+    for (const pid of pids) {
+      if (isProcessAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const killStartedAt = Date.now();
+    while (Date.now() - killStartedAt < 3_000) {
+      if (pids.every((pid) => !isProcessAlive(pid))) break;
+      await sleep(150);
+    }
   }
 
   clearBridgePidFile();
@@ -1074,7 +1093,8 @@ export async function ensureUiServerRunning(options: ServiceConfigOverrideOption
   const stderrFd = fs.openSync(path.join(logsDir, 'ui-server.err.log'), 'a');
 
   const child = spawn(process.execPath, [serverEntry], {
-    cwd: packageRoot,
+    // Keep the UI alive across atomic npm package replacement as well.
+    cwd: os.homedir(),
     detached: true,
     env: buildUiServerEnv(options),
     stdio: ['ignore', stdoutFd, stderrFd],
@@ -1311,13 +1331,17 @@ function removeLegacyCodeLarkSkills(): void {
   }
 }
 
-function refreshBundledCodeLarkSkills(): void {
-  for (const name of REQUIRED_CODEX_SKILL_NAMES) {
-    const skill = BUNDLED_CODEX_SKILLS.find((candidate) => candidate.name === name);
-    if (!skill) throw new Error(`Bundled CodeLark skill is unavailable: ${name}`);
-    installBundledCodexSkill(skill);
+export function refreshBundledCodeLarkSkills(): void {
+  try {
+    for (const name of REQUIRED_CODEX_SKILL_NAMES) {
+      const skill = BUNDLED_CODEX_SKILLS.find((candidate) => candidate.name === name);
+      if (!skill) throw new Error(`Bundled CodeLark skill is unavailable: ${name}`);
+      installBundledCodexSkill(skill);
+    }
+    removeLegacyCodeLarkSkills();
+  } catch (error) {
+    throw new Error(`CodeLark bundled skills could not be updated; startup is incomplete: ${error instanceof Error ? error.message : error}`, { cause: error });
   }
-  removeLegacyCodeLarkSkills();
 }
 
 function runExternalSkillInstall(command: string, args: string[]): Promise<ExternalSkillInstallResult> {

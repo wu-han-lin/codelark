@@ -48,11 +48,11 @@ import {
   setSessionClaudeTmuxProviderUpdate,
   setSessionKimiIdentityUpdate,
 } from '../../../../domain/session-runtime.js';
-import { tmuxCore, type TmuxCore } from '../../../../bridge/tmux/runtime.js';
+import { tmuxCore, type TmuxCore } from '../../../../runtime/tmux/runtime.js';
 import {
   getRuntimeTmuxInputState,
   resetRuntimeTmuxInputStatesForTests,
-} from '../../../../bridge/tmux/input-state-machine.js';
+} from '../../../../runtime/tmux/input-state-machine.js';
 import type { OutboundMessage, OutboundRichCard, PermissionGateway, SendResult } from '../../../../domain/index.js';
 import type { LifecycleHooks, LLMProvider, StreamChatParams } from '../../../../runtime/contracts.js';
 import { writeCodexSessionJsonlFixture } from '../../../helpers/bridge/test-bridge-utils.js';
@@ -589,6 +589,7 @@ function installFakeTmux(): { binDir: string; logPath: string } {
   const tmuxPath = path.join(binDir, 'tmux');
   fs.writeFileSync(logPath, '', 'utf-8');
   fs.writeFileSync(tmuxPath, `#!/usr/bin/env bash
+TMUX_FAKE_LOG="\${TMUX_FAKE_LOG:-${logPath}}"
 printf '%s\\n' "$*" >> "$TMUX_FAKE_LOG"
 case "$1" in
   list-sessions)
@@ -1058,7 +1059,7 @@ describe('bridge-manager resolveCommandAlias', () => {
     assert.equal(_testOnly.toModelPromptText('//'), '/');
   });
 
-  it('keeps runtime switches behind conversation barriers and saves settings immediately', () => {
+  it('routes runtime switches and settings through the immediate control lane', () => {
     const store = new JsonFileStore(makeSettings());
     initBridgeContext({
       store,
@@ -1095,8 +1096,7 @@ describe('bridge-manager resolveCommandAlias', () => {
       });
     }
 
-    for (const text of ['/p', '/provider@CodeLark ', '/runtime', '/m yolo', '/yolo', '/r 5', '/sb workspace-write', '/net on', '/model gpt-5.4', '/cd ~/work', '/require_at on']) {
-      assert.equal(_testOnly.adapterSessionLane(inbound(text) as any, 'command'), null);
+    for (const text of ['/p', '/p acp', '/provider sdk', '/provider@CodeLark ', '/runtime', '/runtime claude', '/m yolo', '/yolo', '/r 5', '/sb workspace-write', '/net on', '/model gpt-5.4', '/cd ~/work', '/require_at on']) {
       const lane = _testOnly.adapterImmediateLane(inbound(text) as any, 'command');
       assert.equal(lane?.laneKey, `job:settings:${binding.bridgeSessionId}`);
       assert.equal(lane?.waitForConversationBarrier, false);
@@ -1107,9 +1107,9 @@ describe('bridge-manager resolveCommandAlias', () => {
 
     assert.equal(_testOnly.adapterSessionLane(inbound('/provider tmux') as any, 'command'), null);
     assert.deepEqual(_testOnly.adapterImmediateLane(inbound('/provider tmux') as any, 'command'), {
-      laneKey: `job:provider-tmux:${address.channelType}:${address.chatId}`,
+      laneKey: `job:settings:${binding.bridgeSessionId}`,
       laneKind: 'job',
-      jobKind: 'command:provider-tmux',
+      jobKind: 'command:provider',
       waitForConversationBarrier: false,
       blocksConversation: false,
       serialize: true,
@@ -2429,13 +2429,15 @@ agent = "claude"
       onStreamEnd: async () => true,
     });
 
-    const subscription = {
-      pendingTurn: null,
+    const subscription = createMirrorSubscription({
+      bindingId: 'binding-1',
       sessionId: 'session-1',
       threadId: 'thread-1',
       channelType: 'feishu',
       chatId: 'chat-1',
-    } as { pendingTurn: any; threadId: string };
+      filePath: null,
+      lastDeliveredAt: null,
+    });
 
     const originalDateNow = Date.now;
     Date.now = () => Date.parse('2026-03-25T08:00:00.700Z');
@@ -2466,10 +2468,10 @@ agent = "claude"
 
       assert.equal(subscription.pendingTurn?.streamStarted, true);
       assert.deepEqual(streamEvents, [
-        'metadata:mirror:session-1:turn-1:本地会话:codex,effort:medium,model:test-model,bridge_id:session-,mirror',
-        'start:mirror:session-1:turn-1',
-        'text:mirror:session-1:turn-1:**我:** codex prompt\n\n**codex:**',
-        `status:mirror:session-1:turn-1:${formatFooterClockTime(Date.parse('2026-03-25T08:00:00.700Z'))} · 已运行 0s · 上次响应 0s`,
+        'metadata:mirror:session-1:binding-1:turn-1:本地会话:codex,effort:medium,model:test-model,bridge_id:session-,mirror',
+        'start:mirror:session-1:binding-1:turn-1',
+        'text:mirror:session-1:binding-1:turn-1:**我:** codex prompt\n\n**codex:**',
+        `status:mirror:session-1:binding-1:turn-1:${formatFooterClockTime(Date.parse('2026-03-25T08:00:00.700Z'))} · 已运行 0s · 上次响应 0s`,
       ]);
     } finally {
       Date.now = originalDateNow;
@@ -2499,13 +2501,15 @@ agent = "claude"
       onStreamEnd: async () => true,
     });
 
-    const subscription = {
-      pendingTurn: null,
+    const subscription = createMirrorSubscription({
+      bindingId: 'binding-1',
       sessionId: 'session-1',
       threadId: 'thread-1',
       channelType: 'feishu',
       chatId: 'chat-1',
-    } as { pendingTurn: any; threadId: string };
+      filePath: null,
+      lastDeliveredAt: null,
+    });
 
     const originalDateNow = Date.now;
     Date.now = () => Date.parse('2026-03-25T08:00:00.700Z');
@@ -2531,10 +2535,10 @@ agent = "claude"
 
       assert.equal(subscription.pendingTurn?.userText, '（基于 Review findings）\nok,当前调整已经可以收尾了吗');
       assert.deepEqual(streamEvents, [
-        'metadata:mirror:session-1:turn-1:本地会话:codex,effort:medium,model:test-model,bridge_id:session-,mirror',
-        'start:mirror:session-1:turn-1',
-        'text:mirror:session-1:turn-1:**我:**\n（基于 Review findings）\nok,当前调整已经可以收尾了吗\n\n**codex:**',
-        `status:mirror:session-1:turn-1:${formatFooterClockTime(Date.parse('2026-03-25T08:00:00.700Z'))} · 已运行 0s · 上次响应 0s`,
+        'metadata:mirror:session-1:binding-1:turn-1:本地会话:codex,effort:medium,model:test-model,bridge_id:session-,mirror',
+        'start:mirror:session-1:binding-1:turn-1',
+        'text:mirror:session-1:binding-1:turn-1:**我:**\n（基于 Review findings）\nok,当前调整已经可以收尾了吗\n\n**codex:**',
+        `status:mirror:session-1:binding-1:turn-1:${formatFooterClockTime(Date.parse('2026-03-25T08:00:00.700Z'))} · 已运行 0s · 上次响应 0s`,
       ]);
     } finally {
       Date.now = originalDateNow;
@@ -3396,6 +3400,35 @@ agent = "claude"
     assert.deepEqual(filtered, []);
   });
 
+  it('waits for the Cursor native terminal even when recovered tool timestamps predate card creation', () => {
+    const store = getBridgeContext().store;
+    const session = store.createSession('Cursor recovery', 'test-model', undefined, '/tmp/cursor-recovery');
+    store.updateSession(session.id, setSessionActiveRuntimeUpdate('cursor'));
+    const timestamp = '2026-03-25T08:00:00.000Z';
+    const now = Date.parse('2026-03-25T09:00:00.000Z');
+    const subscription = createMirrorSubscription({
+      bindingId: 'cursor-recovery-binding', sessionId: session.id,
+      channelType: 'missing-test-adapter', chatId: 'cursor-recovery-chat',
+      threadId: 'cursor-recovery-thread', filePath: null, lastDeliveredAt: null,
+    });
+    subscription.pendingTurn = createMirrorTurnState(session.id, timestamp, 'cursor:turn');
+    subscription.bufferedRecords = [
+      { type: 'tool_started', signature: 'cursor:tool-start', content: '', timestamp, turnId: 'cursor:turn', toolId: 'read-1', toolName: 'Read', toolInput: { path: '/work/config.py' } },
+      { type: 'tool_finished', signature: 'cursor:tool-finish', content: 'configuration', timestamp, turnId: 'cursor:turn', toolId: 'read-1', toolName: 'Read' },
+    ];
+    assert.deepEqual(_testOnly.consumeBufferedMirrorTurns(subscription, now), []);
+    assert.equal(subscription.pendingTurn?.toolCalls.get('read-1')?.status, 'complete');
+    assert.equal(subscription.pendingTurn?.streamStarted, false);
+    assert.equal(_testOnly.flushTimedOutMirrorTurn(subscription, now), null);
+    assert.deepEqual(_testOnly.consumeBufferedMirrorTurns(subscription, now + 60_000), []);
+    subscription.bufferedRecords = [{ type: 'task_complete', signature: 'cursor:terminal', content: 'finished', timestamp, turnId: 'cursor:turn' }];
+    const final = _testOnly.consumeBufferedMirrorTurns(subscription, now + 120_000);
+    assert.equal(final.length, 1);
+    assert.equal(final[0]?.status, 'completed');
+    assert.equal(final[0]?.timedOut, undefined);
+    assert.equal(subscription.pendingTurn, null);
+  });
+
   it('flushes a buffered mirror turn after the idle timeout', () => {
     const subscription = {
       sessionId: 'session-1',
@@ -3452,12 +3485,12 @@ describe('bridge-manager stop handling', () => {
     _testOnly.resetStateForTests();
   });
 
-  it('aborts the active IM task only when /stop is received', async () => {
-    const sent: string[] = [];
+  for (const entry of ['text', 'runtime warning button']) it(`stops the active IM task through ${entry} and permits a runtime switch`, async () => {
+    const sent: OutboundMessage[] = [];
     const adapter: any = {
       channelType: 'feishu',
-      send: async (message: { text: string }) => {
-        sent.push(message.text);
+      send: async (message: OutboundMessage) => {
+        sent.push(message);
         return { ok: true, messageId: 'msg-stop' };
       },
     };
@@ -3480,16 +3513,40 @@ describe('bridge-manager stop handling', () => {
       mirrorSuppressionId: null,
     });
 
+    let callbackData: string | undefined;
+    if (entry === 'runtime warning button') {
+      await _testOnly.handleMessage(adapter, { address, text: '/runtime claude', messageId: 'blocked-runtime', timestamp: Date.now() });
+      await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+      callbackData = sent.at(-1)?.richCard?.actions?.flat().find(action => action.text === '停止')?.callbackData;
+      assert.ok(callbackData, 'the blocked runtime card must provide a working stop callback');
+      assert.equal(abortController.signal.aborted, false);
+      assert.equal(_testOnly.adapterImmediateLane({ address, text: '', callbackData } as any, 'callback')?.laneKind, 'control');
+    }
     await _testOnly.handleMessage(adapter, {
       messageId: 'incoming-stop',
       address,
-      text: '/stop',
+      text: callbackData ? '' : '/stop',
+      callbackData,
       timestamp: Date.now(),
     });
 
     assert.equal(abortController.signal.aborted, true);
     assert.equal(state.activeTasks.has(binding.bridgeSessionId), false);
-    assert.match(sent[0] || '', /已请求停止当前任务/);
+    await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    assert.match(sent.at(-1)?.text || '', /已请求停止当前任务/);
+    await _testOnly.handleMessage(adapter, { address, text: '/runtime claude', messageId: 'retry-runtime', timestamp: Date.now() });
+    await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    const nextBinding = getBridgeContext().store.getChannelChat(address.channelType, address.chatId)!;
+    assert.notEqual(nextBinding.bridgeSessionId, binding.bridgeSessionId, 'stopping allows the requested switch');
+    if (callbackData) {
+      const nextAbort = new AbortController();
+      state.activeTasks.set(nextBinding.bridgeSessionId, { abortController: nextAbort });
+      await _testOnly.handleMessage(adapter, { address, text: '', callbackData, messageId: 'stale-stop', timestamp: Date.now() });
+      await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+      assert.equal(nextAbort.signal.aborted, false, 'an old stop button cannot stop the newly bound session');
+      assert.match(sent.at(-1)?.text || '', /已不再绑定/);
+      state.activeTasks.delete(nextBinding.bridgeSessionId);
+    }
   });
 
 });

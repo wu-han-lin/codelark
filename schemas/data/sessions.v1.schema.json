@@ -140,6 +140,9 @@
         },
         {
           "$ref": "#/$defs/zcodeSessionRuntime"
+        },
+        {
+          "$ref": "#/$defs/doubaoSessionRuntime"
         }
       ]
     },
@@ -189,6 +192,9 @@
           "not": {}
         },
         "zcode": {
+          "not": {}
+        },
+        "doubao": {
           "not": {}
         },
         "general": {
@@ -244,6 +250,9 @@
         "zcode": {
           "not": {}
         },
+        "doubao": {
+          "not": {}
+        },
         "general": {
           "$ref": "#/$defs/sessionRuntimeGeneral"
         }
@@ -290,6 +299,9 @@
         "zcode": {
           "not": {}
         },
+        "doubao": {
+          "not": {}
+        },
         "general": {
           "$ref": "#/$defs/sessionRuntimeGeneral"
         }
@@ -318,6 +330,24 @@
             "sessionId": {
               "type": "string"
             },
+            "sessionProvider": {
+              "enum": ["tmux", "acp"]
+            },
+            "previousSession": {
+              "type": "object",
+              "required": ["sessionId", "provider"],
+              "properties": {
+                "sessionId": { "type": "string" },
+                "provider": { "enum": ["tmux", "acp"] },
+                "cwd": { "type": "string" },
+                "transport": { "enum": ["cli", "desktop"] },
+                "tmuxSessionName": { "type": "string" }
+              },
+              "additionalProperties": false
+            },
+            "transport": {
+              "enum": ["cli", "desktop"]
+            },
             "cwd": {
               "type": "string"
             },
@@ -325,7 +355,7 @@
               "type": "string"
             },
             "provider": {
-              "const": "tmux"
+              "enum": ["tmux", "acp"]
             },
             "reasoningEffort": {
               "enum": ["low", "medium", "high", "xhigh", "max"]
@@ -337,6 +367,9 @@
           "additionalProperties": true
         },
         "zcode": {
+          "not": {}
+        },
+        "doubao": {
           "not": {}
         },
         "general": {
@@ -381,6 +414,61 @@
             },
             "mode": {
               "enum": ["build", "edit", "plan", "yolo"]
+            }
+          },
+          "additionalProperties": true
+        },
+        "doubao": {
+          "not": {}
+        },
+        "general": {
+          "$ref": "#/$defs/sessionRuntimeGeneral"
+        }
+      },
+      "additionalProperties": true
+    },
+    "doubaoSessionRuntime": {
+      "type": "object",
+      "required": ["activeRuntime"],
+      "properties": {
+        "activeRuntime": {
+          "const": "doubao"
+        },
+        "codex": {
+          "not": {}
+        },
+        "claude": {
+          "not": {}
+        },
+        "kimi": {
+          "not": {}
+        },
+        "cursor": {
+          "not": {}
+        },
+        "zcode": {
+          "not": {}
+        },
+        "doubao": {
+          "type": "object",
+          "properties": {
+            "sessionId": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "provider": {
+              "const": "acp"
+            },
+            "mode": {
+              "enum": ["normal", "plan", "yolo"]
+            },
+            "reasoningEffort": {
+              "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             }
           },
           "additionalProperties": true

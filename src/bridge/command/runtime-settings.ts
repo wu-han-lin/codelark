@@ -33,10 +33,17 @@ import {
   resolveKimiRuntimeConfig,
   resolveCursorRuntimeConfig,
   resolveZcodeRuntimeConfig,
+  resolveDoubaoRuntimeConfig,
   resolveSessionWorkingDirectoryPath,
 } from '../session/support.js';
 import type { BridgeSession, BridgeStore } from '../../domain/index.js';
-import type { CursorReasoningEffort, KimiThinkingMode, ZcodeMode } from '../../domain/session.js';
+import type { CursorReasoningEffort, DoubaoMode, DoubaoReasoningEffort, KimiThinkingMode, ZcodeMode } from '../../domain/session.js';
+import { listDoubaoModels, resolveDoubaoModelChoice, type DoubaoModelInfo } from '../../runtime/doubao/models.js';
+import {
+  buildDoubaoModelPickerCard,
+  DOUBAO_MODEL_REFRESH_ARG,
+  formatDoubaoModelDisplay,
+} from './doubao-model-picker.js';
 import { parseMode } from '../../shared/security/validators.js';
 import {
   getSessionActiveRuntime,
@@ -47,6 +54,7 @@ import {
 } from '../../domain/session-runtime.js';
 import { getGlobalCodexModel } from '../session/global-config.js';
 import type { ChannelChat, InboundMessage } from '../../domain/index.js';
+import { requestDirectoryCreation } from './directory-confirmation.js';
 import type { OutboundRichCard } from '../../domain/index.js';
 import { listCursorAvailableModels, type CursorAvailableModel } from '../../runtime/cursor/models.js';
 import { getCursorDesktopModels, setCursorDesktopModel, CursorDesktopModelControlUnavailable } from '../../runtime/cursor/desktop-bridge-client.js';
@@ -87,11 +95,12 @@ export {
 } from './runtime-session.js';
 
 const MODE_OPTIONS_TEXT = '可选：`normal`（普通执行，默认） `yolo`（YOLO模式：允许 agent 无需审批绕过沙箱）。';
-const RUNTIME_OPTIONS_TEXT = '可选：`codex`（OpenAI Codex，默认） `claude`（Claude Code） `kimi`（Kimi Code） `cursor`（Cursor Agent） `zcode`（ZCode）。`/provider` 选择使用何种方式运行 agent，不切换 runtime。';
+const RUNTIME_OPTIONS_TEXT = '可选：`codex`（OpenAI Codex，默认） `claude`（Claude Code） `kimi`（Kimi Code） `cursor`（Cursor Agent） `zcode`（ZCode） `doubao`（Doubao CLI）。`/provider` 选择使用何种方式运行 agent，不切换 runtime。';
 const REASONING_OPTIONS_TEXT = '可选：`1=minimal` `2=low` `3=medium` `4=high` `5=xhigh` `6=max` `7=ultra`；`m=max`，`u=ultra`。';
 const CLAUDE_REASONING_OPTIONS_TEXT = '可选：`1=low` `2=medium` `3=high` `4=xhigh` `5=max`；`m` 等同于 `max`，`minimal` 会映射为 Claude Code `low`。';
 const KIMI_THINKING_OPTIONS_TEXT = 'Kimi Code 只支持 Thinking 开关：`on`、`off`、`default`；`high` 等同于 `on`。';
 const CURSOR_REASONING_OPTIONS_TEXT = 'Cursor 的 effort 是模型参数，可选：`low`、`medium`、`high`、`xhigh`、`max`；实际可用值由所选模型和账号决定。';
+const DOUBAO_REASONING_OPTIONS_TEXT = 'Doubao 思考级别可选：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 或 `default`；ACP 会话会在下一轮自动热更新。';
 const SANDBOX_OPTIONS_TEXT = '可选：`read-only` `workspace-write` `danger-full-access` `default`（回到全局默认）';
 const NETWORK_OPTIONS_TEXT = '可选：`on`/`true` 开启网络，`off`/`false` 关闭网络，`default` 回到全局默认。';
 const CLAUDE_PTY_RUNTIME_UPDATE_NOTE = '已保存为当前会话的 Claude Code 启动配置；如果 Claude Code pty 已经启动，不会向运行中的 TUI 注入切换命令，下一条普通消息会按新参数启动或重启 Claude Code pty。';
@@ -155,6 +164,13 @@ function parseCursorReasoningCommandArg(raw: string): CursorReasoningEffort | un
   const normalized = raw.trim().toLowerCase();
   return ['low', 'medium', 'high', 'xhigh', 'max'].includes(normalized)
     ? normalized as CursorReasoningEffort
+    : undefined;
+}
+
+function parseDoubaoReasoningCommandArg(raw: string): DoubaoReasoningEffort | undefined {
+  const normalized = raw.trim().toLowerCase();
+  return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(normalized)
+    ? normalized as DoubaoReasoningEffort
     : undefined;
 }
 
@@ -336,6 +352,41 @@ function setSessionZcodeModeToml(sessionId: string, mode: ZcodeMode): void {
   );
 }
 
+function setSessionDoubaoModelToml(sessionId: string, model: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { doubao: { model } } },
+  );
+}
+
+function clearSessionDoubaoModelToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.doubao.model',
+  );
+}
+
+function setSessionDoubaoModeToml(sessionId: string, mode: DoubaoMode): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { doubao: { mode } } },
+  );
+}
+
+function setSessionDoubaoReasoningToml(sessionId: string, reasoningEffort: DoubaoReasoningEffort): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { doubao: { reasoningEffort } } },
+  );
+}
+
+function clearSessionDoubaoReasoningToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.doubao.reasoningEffort',
+  );
+}
+
 function clearSessionKimiModelToml(sessionId: string): void {
   createConfigService({ migrate: false }).unset(
     { kind: 'session', sessionId },
@@ -393,12 +444,21 @@ export function handleReasoningCommand(options: {
     return CURSOR_DESKTOP_MODEL_CONTROL_NOTICE;
   }
   if (!options.args) {
+    if (activeRuntime === 'doubao') {
+      const doubaoConfig = resolveDoubaoRuntimeConfig(session, options.binding);
+      return buildCommandFields(
+        '当前 Doubao 思考级别',
+        [['级别', doubaoConfig.reasoningEffort || 'default'], ['模型', doubaoConfig.model || 'default']],
+        [DOUBAO_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
     if (activeRuntime === 'cursor') {
       const cursorConfig = resolveCursorRuntimeConfig(session, options.binding);
       return buildCommandFields(
         '当前 Cursor Agent 思考级别',
         [['级别', cursorConfig.reasoningEffort || 'default'], ['模型', cursorConfig.model || 'default']],
-        [CURSOR_REASONING_OPTIONS_TEXT, 'CodeLark 会把设置合并为 Cursor 参数化模型的 `effort`，不会把 `force` 当作思考级别。'],
+        [CURSOR_REASONING_OPTIONS_TEXT, 'CodeLark 会通过 Cursor ACP `session/set_config_option` 应用思考级别（`xhigh` 会自动兼容 `extra-high`）；部分模型已在模型名后缀自带档位。'],
         options.markdown,
       );
     }
@@ -429,12 +489,21 @@ export function handleReasoningCommand(options: {
     );
   }
   if (options.args.trim().toLowerCase() === 'default' || options.args.trim().toLowerCase() === 'reset') {
+    if (activeRuntime === 'doubao') {
+      clearSessionDoubaoReasoningToml(session.id);
+      return buildCommandFields(
+        '已恢复默认 Doubao 思考级别',
+        [['级别', resolveDoubaoRuntimeConfig(options.store.getSession(session.id), options.binding).reasoningEffort || 'default']],
+        ['当前会话已清除 Doubao effort 覆盖值，后续将跟随全局默认或 Doubao CLI 默认配置。'],
+        options.markdown,
+      );
+    }
     if (activeRuntime === 'cursor') {
       clearSessionCursorReasoningToml(session.id);
       return buildCommandFields(
         '已恢复默认 Cursor Agent 思考级别',
         [['级别', resolveCursorRuntimeConfig(options.store.getSession(session.id), options.binding).reasoningEffort || 'default']],
-        ['当前会话已清除 Cursor effort 覆盖值，后续启动会跟随全局 CodeLark 默认值；如果全局也为 default，则不向模型字符串添加 `effort`。'],
+        ['当前会话已清除 Cursor effort 覆盖值，下一轮发消息时 ACP 会恢复模型默认思考级别。'],
         options.markdown,
       );
     }
@@ -465,6 +534,24 @@ export function handleReasoningCommand(options: {
       options.markdown,
     );
   }
+  if (activeRuntime === 'doubao') {
+    const doubaoReasoning = parseDoubaoReasoningCommandArg(options.args);
+    if (!doubaoReasoning) {
+      return buildCommandFields(
+        'Doubao 思考级别用法',
+        [['命令', '`/reasoning none|minimal|low|medium|high|xhigh|max|default`']],
+        [DOUBAO_REASONING_OPTIONS_TEXT],
+        options.markdown,
+      );
+    }
+    setSessionDoubaoReasoningToml(session.id, doubaoReasoning);
+    return buildCommandFields(
+      '已更新 Doubao 思考级别',
+      [['级别', doubaoReasoning], ['Provider', 'acp']],
+      ['下一轮发消息时 Doubao ACP 会通过 `session/set_config_option` 自动热更新思考级别。'],
+      options.markdown,
+    );
+  }
   if (activeRuntime === 'cursor') {
     const cursorReasoning = parseCursorReasoningCommandArg(options.args);
     if (!cursorReasoning) {
@@ -480,8 +567,7 @@ export function handleReasoningCommand(options: {
       '已更新 Cursor Agent 思考级别',
       [['级别', cursorReasoning]],
       [
-        `后续 Cursor tmux 启动会把模型写成 \`model[effort=${cursorReasoning}]\`；具体模型不支持该值时 Cursor CLI 会明确报错。`,
-        '如果 Cursor TUI 已启动，发送 `/p tmux`，确认“结束并重启”后生效。',
+        `下一轮发消息时 Cursor ACP 会通过 \`session/set_config_option\` 设置思考强度 \`${cursorReasoning}\`（\`xhigh\` 自动兼容 \`extra-high\`）；若所选模型不支持该档位（或仅支持思考开关）会明确报错。`,
       ],
       options.markdown,
     );
@@ -559,6 +645,28 @@ export function handleModeCommand(options: {
   const session = options.store.getSession(binding.bridgeSessionId);
   const activeRuntime = getSessionActiveRuntime(session) || 'codex';
   const mode = formatSessionRuntimeMode(binding, session);
+  if (activeRuntime === 'doubao') {
+    const current = resolveDoubaoRuntimeConfig(session, binding).mode;
+    if (!options.args) {
+      return buildCommandFields(
+        '当前 Doubao 模式',
+        [['Runtime', 'doubao'], ['模式', current], ['Provider', 'acp']],
+        ['可选：`normal`（默认审批）、`plan`（只读规划）、`yolo`（跳过权限审批）。Doubao ACP 支持运行期热切换，下一轮对话自动生效。'],
+        options.markdown,
+      );
+    }
+    const requested = options.args.trim().toLowerCase();
+    if (requested !== 'normal' && requested !== 'plan' && requested !== 'yolo') {
+      return buildCommandFields('Doubao 模式用法', [['命令', '`/mode normal|plan|yolo`']], [], options.markdown);
+    }
+    setSessionDoubaoModeToml(session!.id, requested);
+    return buildCommandFields(
+      '已更新 Doubao 模式',
+      [['模式', requested], ['Provider', 'acp']],
+      ['下一轮发消息时 Doubao ACP 会通过 `session/set_mode` 自动热更新权限模式，无需重启进程。'],
+      options.markdown,
+    );
+  }
   if (activeRuntime === 'zcode') {
     const current = resolveZcodeRuntimeConfig(session, binding).mode;
     if (!options.args) {
@@ -590,12 +698,17 @@ export function handleModeCommand(options: {
     );
   }
   if (activeRuntime === 'cursor') {
+    const cursorConfig = resolveCursorRuntimeConfig(session, binding);
     if (!options.args) {
-      const cursorConfig = resolveCursorRuntimeConfig(session, binding);
       return buildCommandFields(
         '当前 Cursor Agent 模式',
-        [['Runtime', 'cursor'], ['模式', cursorConfig.force ? 'yolo' : 'normal'], ['Provider', 'tmux']],
-        [MODE_OPTIONS_TEXT, '发送 `/mode normal` 或 `/mode yolo` 切换；修改从下一次 Cursor tmux 启动开始生效。'],
+        [['Runtime', 'cursor'], ['模式', cursorConfig.force ? 'yolo' : 'normal'], ['Provider', cursorConfig.provider]],
+        [
+          MODE_OPTIONS_TEXT,
+          cursorConfig.provider === 'acp'
+            ? '发送 `/mode normal` 或 `/mode yolo` 切换；ACP 会在下一次消息时按新权限模式启动或重建进程。'
+            : '发送 `/mode normal` 或 `/mode yolo` 切换；修改从下一次 Cursor tmux 启动开始生效。',
+        ],
         options.markdown,
       );
     }
@@ -606,8 +719,14 @@ export function handleModeCommand(options: {
     setSessionCursorForceToml(session!.id, requestedMode === 'yolo');
     return buildCommandFields(
       '已切换 Cursor Agent 模式',
-      [['模式', requestedMode], ['Provider', 'tmux']],
-      ['后续 Cursor tmux 启动会按此设置决定是否传 `--force`。'],
+      [['模式', requestedMode], ['Provider', cursorConfig.provider]],
+      [
+        cursorConfig.provider === 'acp'
+          ? requestedMode === 'yolo'
+            ? '后续 Cursor ACP 启动会传入 `--force`（下一次发消息自动按新模式重建进程）。'
+            : '后续 Cursor ACP 启动不再传入 `--force`（若当前原生会话已开启 yolo，需 `/clear` 新建会话才能降权）。'
+          : '后续 Cursor tmux 启动会按此设置决定是否传 `--force`。',
+      ],
       options.markdown,
     );
   }
@@ -691,6 +810,7 @@ export function handleChangeDirectoryCommand(options: {
   currentBinding: ChannelChat | null;
   store: BridgeStore;
   markdown: boolean;
+  richCard?: (card: OutboundRichCard) => void;
 }): string {
   const binding = options.currentBinding || router.resolve(options.msg.address);
   const session = options.store.getSession(binding.bridgeSessionId);
@@ -724,6 +844,11 @@ export function handleChangeDirectoryCommand(options: {
       return `切换目录失败：目标不是目录：${resolved.workDir}`;
     }
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const result = requestDirectoryCreation({ address: options.msg.address, binding, session, directory: resolved.workDir, command: `/cd ${resolved.workDir}` });
+      options.richCard?.(result.richCard);
+      return result.response;
+    }
     return `切换目录失败：${error instanceof Error ? error.message : String(error)}`;
   }
   setSessionWorkspaceToml(session.id, resolved.workDir);
@@ -739,12 +864,14 @@ export function handleChangeDirectoryCommand(options: {
 }
 
 export function handleRuntimeCommand(options: {
+  richCard?: (card: OutboundRichCard) => void;
   msg: InboundMessage;
   args: string;
   currentBinding: ChannelChat | null;
   store: BridgeStore;
   deps?: RuntimeSettingsCommandDeps;
   markdown: boolean;
+  prepareSwitch?: (target: BridgeSession) => void;
 }): string {
   const binding = options.currentBinding || router.resolve(options.msg.address);
   const session = options.store.getSession(binding.bridgeSessionId);
@@ -761,16 +888,16 @@ export function handleRuntimeCommand(options: {
       options.markdown,
     );
   }
-  if (requested !== 'codex' && requested !== 'claude' && requested !== 'kimi' && requested !== 'cursor' && requested !== 'zcode') {
+  if (requested !== 'codex' && requested !== 'claude' && requested !== 'kimi' && requested !== 'cursor' && requested !== 'zcode' && requested !== 'doubao') {
     return buildCommandFields(
       'Runtime 用法',
-      [['命令', '`/runtime codex|claude|kimi|cursor|zcode`']],
+      [['命令', '`/runtime codex|claude|kimi|cursor|zcode|doubao`']],
       [RUNTIME_OPTIONS_TEXT],
       options.markdown,
     );
   }
   if (requested === currentRuntime) {
-    const label = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : 'Codex';
+    const label = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : 'Codex';
     return buildCommandFields(
       'Runtime 未变化',
       [['Runtime', currentRuntime]],
@@ -780,7 +907,8 @@ export function handleRuntimeCommand(options: {
   }
   if (sessionHasActiveRuntimeTurn(options.deps, session)) {
     return buildRuntimeSwitchWhileRunningResponse({
-      commandLabel: '`/runtime`',
+      sessionId: session.id, richCard: options.richCard,
+      commandLabel: `\`/runtime ${requested}\``,
       runtime: currentRuntime,
       markdown: options.markdown,
     });
@@ -806,6 +934,7 @@ export function handleRuntimeCommand(options: {
     [currentRuntime]: session.id,
     [targetRuntime]: nextSession.id,
   };
+  options.prepareSwitch?.(nextSession);
   options.store.updateChannelChat(binding.id, {
     bridgeSessionId: nextSession.id,
     runtimeBridgeSessionIds,
@@ -819,7 +948,7 @@ export function handleRuntimeCommand(options: {
       ['新 BridgeSession', nextSession.id],
       ['目录', getSessionWorkingDirectory(nextSession) || '-'],
     ],
-    [`当前聊天已切到独立 ${requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : 'Codex'} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode\` 会切回本聊天记住的对应 BridgeSession。`],
+    [`当前聊天已切到独立 ${requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : 'Codex'} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode|doubao\` 会切回本聊天记住的对应 BridgeSession。`],
     options.markdown,
   );
 }
@@ -837,8 +966,8 @@ export function handleSandboxCommand(options: {
     return '当前会话不存在。';
   }
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode') {
-    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : 'Claude Code';
+  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') {
+    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : 'Claude Code';
     return buildCommandFields(
       `${label} 不支持 Bridge 沙箱设置`,
       [['Runtime', activeRuntime]],
@@ -899,8 +1028,8 @@ export function handleNetworkCommand(options: {
     return '当前会话不存在。';
   }
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode') {
-    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : 'Claude Code';
+  if (activeRuntime === 'claude' || activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') {
+    const label = activeRuntime === 'kimi' ? 'Kimi Code' : activeRuntime === 'cursor' ? 'Cursor Agent' : activeRuntime === 'zcode' ? 'ZCode' : activeRuntime === 'doubao' ? 'Doubao' : 'Claude Code';
     return buildCommandFields(
       `${label} 不支持 Bridge 网络开关`,
       [['Runtime', activeRuntime]],
@@ -958,6 +1087,64 @@ export function handleUiCommand(options: {
   );
 }
 
+const MODEL_COMMAND_RUNTIMES = new Set<RuntimeName>(['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao']);
+
+function parseModelRuntimeArg(rawArgs: string): {
+  runtime?: RuntimeName;
+  args: string;
+  invalid: boolean;
+} {
+  const tokens = rawArgs.trim().split(/\s+/u).filter(Boolean);
+  let runtime: RuntimeName | undefined;
+  let invalid = false;
+  const remaining: string[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    const inline = token.match(/^--runtime=(.*)$/u);
+    if (inline) {
+      const candidate = inline[1]!.trim().toLowerCase() as RuntimeName;
+      if (runtime !== undefined || !MODEL_COMMAND_RUNTIMES.has(candidate)) invalid = true;
+      else runtime = candidate;
+      continue;
+    }
+    if (token === '--runtime') {
+      const candidate = (tokens[index + 1] || '').trim().toLowerCase() as RuntimeName;
+      if (runtime !== undefined || !MODEL_COMMAND_RUNTIMES.has(candidate)) invalid = true;
+      else runtime = candidate;
+      index += 1;
+      continue;
+    }
+    remaining.push(token);
+  }
+  return { ...(runtime ? { runtime } : {}), args: remaining.join(' '), invalid };
+}
+
+function resolveModelCommandTarget(options: {
+  store: BridgeStore;
+  binding: ChannelChat;
+  session: BridgeSession;
+  requestedRuntime?: RuntimeName;
+}): {
+  activeRuntime: RuntimeName;
+  targetRuntime: RuntimeName;
+  targetSession: BridgeSession;
+  crossRuntimeNote?: string;
+} {
+  const activeRuntime = (getSessionActiveRuntime(options.session) || 'codex') as RuntimeName;
+  const targetRuntime = options.requestedRuntime || activeRuntime;
+  if (targetRuntime === activeRuntime) {
+    return { activeRuntime, targetRuntime, targetSession: options.session };
+  }
+  const mappedId = mappedRuntimeSessionId(options.store, options.binding, targetRuntime);
+  const targetSession = (mappedId ? options.store.getSession(mappedId) : undefined) || options.session;
+  return {
+    activeRuntime,
+    targetRuntime,
+    targetSession,
+    crossRuntimeNote: `当前聊天仍在使用 \`${activeRuntime}\`，未修改 \`${activeRuntime}\` 的模型配置。`,
+  };
+}
+
 export function handleModelCommand(options: {
   msg: InboundMessage;
   args: string;
@@ -970,50 +1157,94 @@ export function handleModelCommand(options: {
   if (!session) {
     return '当前会话不存在。';
   }
-  const activeRuntime = getSessionActiveRuntime(session) || 'codex';
-  if (activeRuntime === 'zcode') {
-    const currentModel = resolveZcodeRuntimeConfig(session, binding).model || 'default';
-    if (!options.args) {
-      return buildCommandFields(
-        '当前 ZCode 模型',
-        [['模型', currentModel]],
-        ['发送 `/model <provider/model>` 可切换；发送 `/model default` 回到 ZCode 默认模型。'],
-        options.markdown,
-      );
-    }
-    const requestedModel = options.args.trim();
-    if (requestedModel === 'default') {
-      clearSessionZcodeModelToml(session.id);
-      return buildCommandFields(
-        '已恢复默认 ZCode 模型',
-        [['模型', resolveZcodeRuntimeConfig(options.store.getSession(session.id), binding).model || 'default']],
-        ['发送 `/p tmux`，确认“结束并重启”后应用 ZCode TUI 配置。'],
-        options.markdown,
-      );
-    }
-    setSessionZcodeModelToml(session.id, requestedModel);
+  const parsedRuntime = parseModelRuntimeArg(options.args);
+  if (parsedRuntime.invalid) {
     return buildCommandFields(
-      '已更新 ZCode 模型',
-      [['模型', requestedModel]],
-      [`后续 ZCode tmux 启动会传入 \`--model ${requestedModel}\`；请用 \`/p tmux\` 重启后生效。`],
+      '模型命令参数无效',
+      [['用法', '`/model [--runtime codex|claude|kimi|cursor|zcode|doubao] <model|default>`']],
+      ['请检查 `--runtime` 参数后重试；未修改任何模型配置。'],
       options.markdown,
     );
   }
-  if (activeRuntime === 'claude') {
-    if (!options.args) {
-      const currentModel = getSessionClaudeModel(session) || resolveClaudeRuntimeConfig(session, binding).model || 'default';
+  const effectiveArgs = parsedRuntime.args;
+  const { targetRuntime, targetSession, crossRuntimeNote } = resolveModelCommandTarget({
+    store: options.store,
+    binding,
+    session,
+    requestedRuntime: parsedRuntime.runtime,
+  });
+  const withCrossNote = (notes: string[]): string[] => crossRuntimeNote ? [...notes, crossRuntimeNote] : notes;
+  if (targetRuntime === 'doubao') {
+    const currentModel = resolveDoubaoRuntimeConfig(targetSession, binding).model || targetSession.runtime?.doubao?.model || 'default';
+    if (!effectiveArgs) {
+      return buildCommandFields(
+        '当前 Doubao 模型',
+        [['模型', currentModel], ['Provider', 'acp']],
+        withCrossNote(['发送 `/model <model-id|名称>` 可切换；发送 `/model default` 回到 Doubao 默认模型。Doubao ACP 支持下一轮热切换。']),
+        options.markdown,
+      );
+    }
+    const requestedModel = effectiveArgs.trim();
+    if (requestedModel === 'default') {
+      clearSessionDoubaoModelToml(targetSession.id);
+      return buildCommandFields(
+        '已恢复默认 Doubao 模型',
+        [['模型', resolveDoubaoRuntimeConfig(options.store.getSession(targetSession.id), binding).model || 'default'], ['Provider', 'acp']],
+        withCrossNote(['当前会话已清除 Doubao 模型覆盖值，后续将跟随全局默认或 Doubao CLI 默认配置。']),
+        options.markdown,
+      );
+    }
+    setSessionDoubaoModelToml(targetSession.id, requestedModel);
+    return buildCommandFields(
+      '已更新 Doubao 模型',
+      [['模型', requestedModel], ['Provider', 'acp']],
+      withCrossNote(['下一轮发消息时 Doubao ACP 会通过 `session/set_config_option` 自动热切换模型。']),
+      options.markdown,
+    );
+  }
+  if (targetRuntime === 'zcode') {
+    const currentModel = resolveZcodeRuntimeConfig(targetSession, binding).model || 'default';
+    if (!effectiveArgs) {
+      return buildCommandFields(
+        '当前 ZCode 模型',
+        [['模型', currentModel]],
+        withCrossNote(['发送 `/model <provider/model>` 可切换；发送 `/model default` 回到 ZCode 默认模型。']),
+        options.markdown,
+      );
+    }
+    const requestedModel = effectiveArgs.trim();
+    if (requestedModel === 'default') {
+      clearSessionZcodeModelToml(targetSession.id);
+      return buildCommandFields(
+        '已恢复默认 ZCode 模型',
+        [['模型', resolveZcodeRuntimeConfig(options.store.getSession(targetSession.id), binding).model || 'default']],
+        withCrossNote(['发送 `/p tmux`，确认“结束并重启”后应用 ZCode TUI 配置。']),
+        options.markdown,
+      );
+    }
+    setSessionZcodeModelToml(targetSession.id, requestedModel);
+    return buildCommandFields(
+      '已更新 ZCode 模型',
+      [['模型', requestedModel]],
+      withCrossNote([`后续 ZCode tmux 启动会传入 \`--model ${requestedModel}\`；请用 \`/p tmux\` 重启后生效。`]),
+      options.markdown,
+    );
+  }
+  if (targetRuntime === 'claude') {
+    if (!effectiveArgs) {
+      const currentModel = getSessionClaudeModel(targetSession) || resolveClaudeRuntimeConfig(targetSession, binding).model || 'default';
       return buildCommandFields(
         '当前 Claude Code 模型',
         [['模型', currentModel]],
-        [
+        withCrossNote([
           '发送 `/model sonnet`、`/model opus` 或完整 Claude 模型名可切换；发送 `/model default` 可回退到全局 Claude 默认模型。',
           '模型切换保存为后续 Claude Code pty 启动参数；不会向运行中的 TUI 注入模型切换命令。',
-        ],
+        ]),
         options.markdown,
       );
     }
 
-    const requestedModel = options.args.trim();
+    const requestedModel = effectiveArgs.trim();
     if (!requestedModel) {
       return buildCommandFields(
         'Claude Code 模型用法',
@@ -1023,39 +1254,39 @@ export function handleModelCommand(options: {
       );
     }
     if (requestedModel === 'default') {
-      clearSessionClaudeModelToml(session.id);
-      const updated = options.store.getSession(session.id);
+      clearSessionClaudeModelToml(targetSession.id);
+      const updated = options.store.getSession(targetSession.id);
       return buildCommandFields(
         '已恢复默认 Claude Code 模型',
         [['模型', resolveClaudeRuntimeConfig(updated, binding).model || 'default']],
-        ['后续启动 Claude Code pty 时会跟随全局 Claude 默认模型。', CLAUDE_PTY_RUNTIME_UPDATE_NOTE],
+        withCrossNote(['后续启动 Claude Code pty 时会跟随全局 Claude 默认模型。', CLAUDE_PTY_RUNTIME_UPDATE_NOTE]),
         options.markdown,
       );
     }
 
-    setSessionClaudeModelToml(session.id, requestedModel);
+    setSessionClaudeModelToml(targetSession.id, requestedModel);
     return buildCommandFields(
       '已更新 Claude Code 模型',
       [['模型', requestedModel]],
-      [`后续启动 Claude Code pty 时会传入 \`--model ${requestedModel}\`。`, CLAUDE_PTY_RUNTIME_UPDATE_NOTE],
+      withCrossNote([`后续启动 Claude Code pty 时会传入 \`--model ${requestedModel}\`。`, CLAUDE_PTY_RUNTIME_UPDATE_NOTE]),
       options.markdown,
     );
   }
-  if (activeRuntime === 'kimi') {
-    if (!options.args) {
-      const currentModel = resolveKimiRuntimeConfig(session, binding).model || 'default';
+  if (targetRuntime === 'kimi') {
+    if (!effectiveArgs) {
+      const currentModel = resolveKimiRuntimeConfig(targetSession, binding).model || 'default';
       return buildCommandFields(
         '当前 Kimi Code 模型',
         [['模型', currentModel]],
-        [
+        withCrossNote([
           '发送 `/model <kimi-model>` 可切换；发送 `/model default` 可回退到全局 Kimi 默认模型。',
           '模型切换保存为后续 Kimi Code tmux 启动参数；不会向运行中的 TUI 注入模型切换命令。',
-        ],
+        ]),
         options.markdown,
       );
     }
 
-    const requestedModel = options.args.trim();
+    const requestedModel = effectiveArgs.trim();
     if (!requestedModel) {
       return buildCommandFields(
         'Kimi Code 模型用法',
@@ -1065,100 +1296,109 @@ export function handleModelCommand(options: {
       );
     }
     if (requestedModel === 'default') {
-      clearSessionKimiModelToml(session.id);
-      const updated = options.store.getSession(session.id);
+      clearSessionKimiModelToml(targetSession.id);
+      const updated = options.store.getSession(targetSession.id);
       return buildCommandFields(
         '已恢复默认 Kimi Code 模型',
         [['模型', resolveKimiRuntimeConfig(updated, binding).model || 'default']],
-        ['后续启动 Kimi Code tmux 时会跟随全局 Kimi 默认模型。'],
+        withCrossNote(['后续启动 Kimi Code tmux 时会跟随全局 Kimi 默认模型。']),
         options.markdown,
       );
     }
 
-    setSessionKimiModelToml(session.id, requestedModel);
+    setSessionKimiModelToml(targetSession.id, requestedModel);
     return buildCommandFields(
       '已更新 Kimi Code 模型',
       [['模型', requestedModel]],
-      [`后续启动 Kimi Code tmux 时会传入 \`--model ${requestedModel}\`。`],
+      withCrossNote([`后续启动 Kimi Code tmux 时会传入 \`--model ${requestedModel}\`。`]),
       options.markdown,
     );
   }
-  if (activeRuntime === 'cursor') {
-    if (resolveCursorCapabilities(session).modelConfiguration === 'external') {
+  if (targetRuntime === 'cursor') {
+    if (resolveCursorCapabilities(targetSession).modelConfiguration === 'external') {
       return CURSOR_DESKTOP_MODEL_CONTROL_NOTICE;
     }
-    if (!options.args) {
-      const currentModel = resolveCursorRuntimeConfig(session, binding).model || 'default';
+    if (!effectiveArgs) {
+      const currentModel = resolveCursorRuntimeConfig(targetSession, binding).model || 'default';
       return buildCommandFields(
         '当前 Cursor Agent 模型',
         [['模型', currentModel]],
-        ['发送 `/model <cursor-model>` 可切换；发送 `/model default` 可回退到 Cursor 默认模型。'],
+        withCrossNote(['发送 `/model <cursor-model>` 可切换；发送 `/model default` 可回退到 Cursor 默认模型。']),
         options.markdown,
       );
     }
-    const requestedModel = options.args.trim();
+    const requestedModel = effectiveArgs.trim();
+    const cursorProvider = resolveCursorRuntimeConfig(targetSession, binding).provider;
     if (requestedModel === 'default') {
-      clearSessionCursorModelToml(session.id);
+      clearSessionCursorModelToml(targetSession.id);
       return buildCommandFields(
         '已恢复默认 Cursor Agent 模型',
-        [['模型', resolveCursorRuntimeConfig(options.store.getSession(session.id), binding).model || 'default']],
-        ['后续 Cursor tmux 启动不再显式传 `--model`。'],
+        [['模型', resolveCursorRuntimeConfig(options.store.getSession(targetSession.id), binding).model || 'default']],
+        withCrossNote([
+          cursorProvider === 'acp'
+            ? '后续 Cursor ACP 启动不再显式传 `--model`（下一次发消息生效）。'
+            : '后续 Cursor tmux 启动不再显式传 `--model`。',
+        ]),
         options.markdown,
       );
     }
-    setSessionCursorModelToml(session.id, requestedModel);
+    setSessionCursorModelToml(targetSession.id, requestedModel);
     return buildCommandFields(
       '已更新 Cursor Agent 模型',
       [['模型', requestedModel]],
-      [`后续 Cursor tmux 启动会传入 \`--model ${requestedModel}\`。`],
+      withCrossNote([
+        cursorProvider === 'acp'
+          ? `后续 Cursor ACP 启动会传入 \`--model ${requestedModel}\`（下一次发消息生效）。`
+          : `后续 Cursor tmux 启动会传入 \`--model ${requestedModel}\`。`,
+      ]),
       options.markdown,
     );
   }
 
-  if (!options.args) {
-    const currentModel = resolveCommandCodexModel(binding, session);
+  if (!effectiveArgs) {
+    const currentModel = resolveCommandCodexModel(binding, targetSession);
     return buildCommandFields(
       '当前模型',
       [['模型', formatDisplayedModel(currentModel)]],
-      [
+      withCrossNote([
         getAvailableModelChoicesText(),
         '发送 `/model <slug>` 可显式切换；发送 `/model default` 可让已有 thread 恢复使用自己的模型。',
-        hasBoundCodexAppServer(session) ? CODEX_APP_SERVER_UPDATE_NOTE : '模型切换只影响后续从 IM 发起的 Codex CLI 请求。',
-      ],
+        hasBoundCodexAppServer(targetSession) ? CODEX_APP_SERVER_UPDATE_NOTE : '模型切换只影响后续从 IM 发起的 Codex CLI 请求。',
+      ]),
       options.markdown,
     );
   }
 
-  const requestedModel = options.args.trim();
+  const requestedModel = effectiveArgs.trim();
   if (requestedModel === 'default') {
-    clearSessionCodexModelToml(session.id);
+    clearSessionCodexModelToml(targetSession.id);
     const updatedBinding = router.resolve(options.msg.address);
-    const updatedSession = options.store.getSession(updatedBinding.bridgeSessionId);
+    const updatedSession = options.store.getSession(targetSession.id) || options.store.getSession(updatedBinding.bridgeSessionId);
     const currentModel = resolveCommandCodexModel(updatedBinding, updatedSession);
     const hasExistingThread = Boolean(getSessionCodexThreadId(updatedSession));
     return buildCommandFields(
       '已恢复默认模型',
       [['模型', formatDisplayedModel(currentModel)]],
-      codexRuntimeUpdateNotes(updatedSession, updatedBinding, [hasExistingThread
+      withCrossNote(codexRuntimeUpdateNotes(updatedSession, updatedBinding, [hasExistingThread
         ? '后续从 IM 发起的 Codex 请求不再覆盖模型，由已有 thread 恢复自己的模型。'
-        : '后续新建 Codex thread 会跟随默认模型。']),
+        : '后续新建 Codex thread 会跟随默认模型。'])),
       options.markdown,
     );
   }
 
   const selectedModel = getSelectableCodexModel(requestedModel);
   const selectedSlug = selectedModel?.slug || requestedModel;
-  setSessionCodexModelToml(session.id, selectedSlug);
+  setSessionCodexModelToml(targetSession.id, selectedSlug);
   return buildCommandFields(
     '已更新模型',
     [['模型', formatDisplayedModel(selectedSlug)]],
-    [
+    withCrossNote([
       '后续从 IM 发起的 Codex CLI 请求会使用这个模型。',
-      ...codexRuntimeUpdateNotes(options.store.getSession(session.id), binding),
+      ...codexRuntimeUpdateNotes(options.store.getSession(targetSession.id), binding),
       ...(selectedModel && isCliOnlyCodexModel(selectedModel)
         ? ['这是仅 IM/CLI 模型，只能在 IM -> Codex CLI 调用中使用，Codex Native 不支持。']
         : []),
-    ],
+    ]),
     options.markdown,
   );
 }
@@ -1170,12 +1410,90 @@ export async function handleModelCommandRequest(options: {
   store: BridgeStore;
   markdown: boolean;
   listCursorModels?: () => Promise<CursorAvailableModel[]>;
+  listDoubaoModels?: (opts?: { forceRefresh?: boolean }) => Promise<DoubaoModelInfo[]>;
   desktopModels?: { get: typeof getCursorDesktopModels; set: typeof setCursorDesktopModel };
 }): Promise<{ response: string; richCard?: OutboundRichCard }> {
   const binding = options.currentBinding || router.resolve(options.msg.address);
   const session = options.store.getSession(binding.bridgeSessionId);
-  const pickerRequest = parseCursorModelPickerArgs(options.args);
-  if (!session || (getSessionActiveRuntime(session) || 'codex') !== 'cursor') {
+  const parsedRuntime = parseModelRuntimeArg(options.args);
+  if (parsedRuntime.invalid) {
+    return { response: handleModelCommand(options) };
+  }
+  const effectiveArgs = parsedRuntime.args;
+  if (!session) {
+    return { response: handleModelCommand(options) };
+  }
+  const { activeRuntime, targetRuntime, targetSession, crossRuntimeNote } = resolveModelCommandTarget({
+    store: options.store,
+    binding,
+    session,
+    requestedRuntime: parsedRuntime.runtime,
+  });
+  const crossRuntime = targetRuntime !== activeRuntime;
+  if (targetRuntime === 'doubao') {
+    const trimmed = effectiveArgs.trim();
+    const isPickerRequest = !trimmed || trimmed === DOUBAO_MODEL_REFRESH_ARG;
+    if (isPickerRequest) {
+      const currentModel = resolveDoubaoRuntimeConfig(targetSession, binding).model || targetSession.runtime?.doubao?.model || 'default';
+      try {
+        const models = await (options.listDoubaoModels || listDoubaoModels)(
+          trimmed === DOUBAO_MODEL_REFRESH_ARG ? { forceRefresh: true } : undefined,
+        );
+        const modelSummary = models.length > 0
+          ? `可用模型（${models.length}）：${models.map((m) => `\`${m.id}\` (${m.name})`).join('、')}`
+          : '未能获取到模型列表；仍可发送 `/model <model-id>` 直接指定模型。';
+        const response = buildCommandFields(
+          '当前 Doubao 模型',
+          [['模型', formatDoubaoModelDisplay(currentModel === 'default' ? undefined : currentModel, models)], ['Provider', 'acp']],
+          [
+            modelSummary,
+            '发送 `/model <model-id|名称>` 可切换，发送 `/model default` 恢复默认；Doubao ACP 下一轮自动热更新。',
+            ...(crossRuntimeNote ? [crossRuntimeNote] : []),
+          ],
+          options.markdown,
+        );
+        if (models.length > 0) {
+          const picker = buildDoubaoModelPickerCard({
+            session: targetSession,
+            address: options.msg.address,
+            models,
+            effectiveModel: currentModel === 'default' ? undefined : currentModel,
+            scopeSessionId: session.id,
+            ...(crossRuntime ? { targetRuntime: 'doubao' as const } : {}),
+          });
+          return { response, richCard: picker.card };
+        }
+        return { response };
+      } catch {
+        return { response: handleModelCommand({ ...options, args: parsedRuntime.runtime ? `--runtime ${parsedRuntime.runtime}` : '' }) };
+      }
+    }
+    if (trimmed !== 'default') {
+      try {
+        const models = await (options.listDoubaoModels || listDoubaoModels)();
+        const matched = resolveDoubaoModelChoice(trimmed, models);
+        if (matched) {
+          setSessionDoubaoModelToml(targetSession.id, matched.id);
+          return {
+            response: buildCommandFields(
+              '已更新 Doubao 模型',
+              [['模型', formatDoubaoModelDisplay(matched.id, models)], ['Provider', 'acp']],
+              [
+                '下一轮发消息时 Doubao ACP 会通过 `session/set_config_option` 自动热切换模型。',
+                ...(crossRuntimeNote ? [crossRuntimeNote] : []),
+              ],
+              options.markdown,
+            ),
+          };
+        }
+      } catch {
+        // Fallback to raw requested model ID.
+      }
+    }
+    return { response: handleModelCommand(options) };
+  }
+  const pickerRequest = parseCursorModelPickerArgs(effectiveArgs);
+  if (targetRuntime !== 'cursor') {
     return { response: handleModelCommand(options) };
   }
   if (pickerRequest.invalid) {
@@ -1188,11 +1506,11 @@ export async function handleModelCommandRequest(options: {
       ),
     };
   }
-  if (resolveCursorCapabilities(session).modelConfiguration === 'external') {
-    const threadId = getSessionCursorSessionId(session);
+  if (resolveCursorCapabilities(targetSession).modelConfiguration === 'external') {
+    const threadId = getSessionCursorSessionId(targetSession);
     const originalRoute = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId;
     const isCurrentTarget = () => {
-      const latest = options.store.getSession(session.id);
+      const latest = options.store.getSession(targetSession.id);
       return options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId === originalRoute
         && getSessionActiveRuntime(latest) === 'cursor'
         && getSessionCursorSessionId(latest) === threadId
@@ -1203,12 +1521,14 @@ export async function handleModelCommandRequest(options: {
       const api = options.desktopModels || { get: getCursorDesktopModels, set: setCursorDesktopModel };
       const desktop = pickerRequest.requested
         ? await api.get(threadId, isCurrentTarget)
-        : await api.set(threadId, options.args.trim(), isCurrentTarget);
+        : await api.set(threadId, effectiveArgs.trim(), isCurrentTarget);
       if (!isCurrentTarget()) throw new Error('Desktop 绑定已变化，请重新读取目标对话模型。');
       const picker = buildCursorModelPickerCard({
-        session, address: options.msg.address, desktop,
+        session: targetSession, address: options.msg.address, desktop,
         models: desktop.models.map((model) => ({ slug: model.id, name: model.name, current: false, default: false })),
         requestedPage: pickerRequest.page,
+        scopeSessionId: session.id,
+        ...(crossRuntime ? { targetRuntime: 'cursor' as const } : {}),
       });
       return {
         response: pickerRequest.requested
@@ -1233,10 +1553,12 @@ export async function handleModelCommandRequest(options: {
   try {
     const models = await (options.listCursorModels || listCursorAvailableModels)();
     const picker = buildCursorModelPickerCard({
-      session,
+      session: targetSession,
       address: options.msg.address,
       models,
       requestedPage: pickerRequest.page,
+      scopeSessionId: session.id,
+      ...(crossRuntime ? { targetRuntime: 'cursor' as const } : {}),
     });
     return {
       response: `Cursor Agent 模型目录包含 ${models.length} 项；当前显示第 ${picker.page}/${picker.pageCount} 页。目录不代表管理员已允许使用。`,

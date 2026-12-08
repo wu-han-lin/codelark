@@ -1,14 +1,17 @@
 import { stopCursorDesktopThread } from '../../runtime/cursor/desktop-bridge-client.js';
+import { interruptCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
+import { interruptDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
 import { resolveCursorTransport } from './cursor-transport.js';
 import type { BridgeSession, BridgeStore, ChannelChat } from '../../domain/index.js';
 import { getSessionCursorSessionId, getSessionClaudeSessionId, getSessionCodexThreadId, getSessionRuntimeTmuxSessionName } from '../../domain/session-runtime.js';
 import { kimiTmuxSessionName } from '../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
-import { claudeTmuxSessionName, codexTmuxSessionName, sendTmuxInterrupt } from '../tmux/runtime.js';
-import { invalidateRuntimeTmuxInputReadiness } from '../tmux/input-state-machine.js';
+import { claudeTmuxSessionName, codexTmuxSessionName, sendTmuxInterrupt } from '../../runtime/tmux/runtime.js';
+import { invalidateRuntimeTmuxInputReadiness } from '../../runtime/tmux/input-state-machine.js';
 import { resolveEffectiveRuntimeProvider } from './support.js';
 import { getCodexAppServerSession } from '../../runtime/codex/app-server-registry.js';
+import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-client.js';
 import { prepareCodexAppServerForBinding } from '../command/tmux.js';
 
 export interface StopRunningSessionDeps {
@@ -22,7 +25,7 @@ export interface StopRunningSessionDeps {
 export interface StopRunningSessionResult {
   /** A stop action was requested, not proof that the runtime reached a terminal state. */
   stopped: boolean;
-  method: 'active_task' | 'tmux_interrupt' | 'app_server_interrupt' | 'desktop_interrupt' | 'idle';
+  method: 'active_task' | 'tmux_interrupt' | 'app_server_interrupt' | 'acp_interrupt' | 'desktop_interrupt' | 'idle';
   detail: string;
   tmuxSessionName?: string;
   command?: string;
@@ -43,6 +46,7 @@ export function getProviderOwnedRuntimeTmuxTarget(
   // /tmux-attach shares the same storage field. Only names generated for this
   // runtime's own thread/session are ownership evidence; never match a prefix.
   const threadId = getSessionCodexThreadId(session);
+  if (provider.runtime === 'doubao') return undefined;
   const expected = provider.runtime === 'codex' ? (threadId ? [codexTmuxSessionName(threadId)] : [])
     : provider.runtime === 'claude' ? [claudeTmuxSessionName(session.id), claudeTmuxSessionName(getSessionClaudeSessionId(session) || session.id)]
       : provider.runtime === 'kimi' ? [kimiTmuxSessionName(session.id)]
@@ -51,14 +55,14 @@ export function getProviderOwnedRuntimeTmuxTarget(
   return expected.includes(sessionName) ? { sessionName, runtime: provider.runtime } : undefined;
 }
 
-function tmuxInterruptTarget(session: BridgeSession | null | undefined, binding: ChannelChat, hasActiveTask: boolean) {
+function tmuxInterruptTarget(session: BridgeSession | null | undefined, binding: ChannelChat, hasActiveTask: boolean): { sessionName: string; runtime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' } | undefined {
   const recorded = getProviderOwnedRuntimeTmuxTarget(session, binding);
   if (recorded) return recorded;
   // These providers own a deterministic session for each active IM task even
   // before its attachment metadata has been written. Do not infer an idle target.
   if (!session || session.id !== binding.bridgeSessionId || !hasActiveTask || getSessionRuntimeTmuxSessionName(session)) return undefined;
   const provider = resolveEffectiveRuntimeProvider(session, binding);
-  if (provider.provider !== 'tmux' || resolveCursorTransport(session) === 'desktop') return undefined;
+  if (provider.provider !== 'tmux' || provider.runtime === 'doubao' || resolveCursorTransport(session) === 'desktop') return undefined;
   const sessionName = provider.runtime === 'kimi' ? kimiTmuxSessionName(session.id)
     : provider.runtime === 'zcode' ? zcodeTmuxSessionName(session.id) : undefined;
   return sessionName ? { sessionName, runtime: provider.runtime } : undefined;
@@ -119,10 +123,47 @@ export async function stopRunningSession(options: {
         : 'Cursor Desktop 当前没有正在运行的轮次。',
     };
   }
+  if (session && resolveEffectiveRuntimeProvider(session, options.binding).identity === 'cursor:acp') {
+    const task = options.deps.getActiveTask(session.id);
+    task?.abortController.abort();
+    const interrupted = await interruptCursorAcpSession(session.id);
+    return { stopped: interrupted || Boolean(task), method: interrupted || task ? 'acp_interrupt' : 'idle',
+      detail: interrupted ? 'Cursor ACP 已确认中断当前轮次。' : task ? '已取消本次输入，等待连接收尾。' : 'Cursor ACP 当前没有正在运行的轮次。' };
+  }
+  if (session && resolveEffectiveRuntimeProvider(session, options.binding).identity === 'doubao:acp') {
+    const task = options.deps.getActiveTask(session.id);
+    task?.abortController.abort();
+    const interrupted = await interruptDoubaoAcpSession(session.id);
+    return { stopped: interrupted || Boolean(task), method: interrupted || task ? 'acp_interrupt' : 'idle',
+      detail: interrupted ? 'Doubao ACP 已确认中断当前轮次。' : task ? '已取消本次输入，等待连接收尾。' : 'Doubao ACP 当前没有正在运行的轮次。' };
+  }
   const registered = getCodexAppServerSession(options.binding.bridgeSessionId);
   if (session && resolveEffectiveRuntimeProvider(session, options.binding).runtime === 'codex'
     && (registered || session.runtime?.codex?.appServerEndpoint)) {
-    const protocol = registered || await prepareCodexAppServerForBinding(options.store, options.binding, session);
+    if (!registered && !getSessionCodexThreadId(session)) {
+      const task = options.deps.getActiveTask(session.id);
+      task?.abortController.abort();
+      return {
+        stopped: Boolean(task),
+        method: task ? 'active_task' : 'idle',
+        detail: task ? '已取消本次输入，等待连接收尾。' : '尚未创建 Codex 线程，当前没有正在运行的任务。',
+      };
+    }
+    let protocol = registered;
+    if (!protocol) {
+      try {
+        protocol = await prepareCodexAppServerForBinding(options.store, options.binding, session, { createIfMissing: false });
+      } catch (error) {
+        if (isCodexThreadNotFoundError(error)) {
+          return {
+            stopped: false,
+            method: 'idle',
+            detail: '该 Codex 线程的本地 rollout 已不存在，当前没有正在运行的协议轮次。',
+          };
+        }
+        throw error;
+      }
+    }
     if (!protocol) throw new Error('协议线程的后端尚未恢复，未向独立 TUI 发送停止指令。');
     if (!isCurrentBinding()) {
       return { stopped: false, method: 'idle', detail: '当前聊天已切换绑定，未向旧会话发送停止请求。' };

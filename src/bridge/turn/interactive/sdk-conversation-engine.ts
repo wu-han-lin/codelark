@@ -49,14 +49,17 @@ import {
   parseContextUsageInfo,
   type ContextUsageInfo,
 } from '../../../shared/progress/context-usage.js';
-import { resolveClaudeRuntimeConfig, resolveCodexInvocationModel, resolveCursorInvocationModel, resolveCursorRuntimeConfig, resolveKimiRuntimeConfig, resolveSessionRuntimeConfig, resolveZcodeRuntimeConfig } from '../../session/support.js';
+import { resolveClaudeRuntimeConfig, resolveCodexInvocationModel, resolveCursorInvocationModel, resolveCursorRuntimeConfig, resolveDoubaoRuntimeConfig, resolveKimiRuntimeConfig, resolveSessionRuntimeConfig, resolveZcodeRuntimeConfig } from '../../session/support.js';
+import { migrateLegacyCursorCliSessionToAcp } from '../../../runtime/cursor/acp-session-policy.js';
 import {
   getSessionActiveRuntime,
   getSessionClaudeSessionId,
   getSessionCodexThreadId,
   getSessionKimiSessionId,
   getSessionCursorSessionId,
+  getSessionCursorSessionIdForProvider,
   getSessionZcodeSessionId,
+  getSessionDoubaoSessionId,
   getSessionSystemPrompt,
   getSessionWorkingDirectory,
   setSessionClaudeSessionIdUpdate,
@@ -64,6 +67,7 @@ import {
   setSessionKimiIdentityUpdate,
   setSessionCursorIdentityUpdate,
   setSessionZcodeIdentityUpdate,
+  setSessionDoubaoIdentityUpdate,
 } from '../../../domain/session-runtime.js';
 import type { RuntimeAgent } from '../../../domain/session.js';
 
@@ -104,7 +108,7 @@ export type OnToolEvent = (
   },
 ) => void;
 export type OnTaskEvent = (tasks: TaskProgressInfo[]) => void;
-export type OnStatusNote = (note: string | null) => void;
+export type OnStatusNote = (note: string | null, activityAtMs?: number) => void;
 export type OnThinkingNote = (note: string) => void;
 export type OnHistoryItem = (item: Extract<StreamingHistoryItem, { type: 'markdown' }>) => void;
 export type OnContextUsage = (contextUsage: ContextUsageInfo) => void;
@@ -126,6 +130,10 @@ export interface ConversationResult {
   tokenUsage: TokenUsage | null;
   hasError: boolean;
   outcome?: RuntimeTurnOutcome;
+  /** True when the bridge cleanly detached from a still-running persistent ACP host turn on shutdown. */
+  detached?: boolean;
+  /** Durable turn ID on persistent `acp-host` when this turn ran on or re-attached to `acp-host`. */
+  hostedTurnId?: string;
   errorMessage: string;
   /** Permission request events that were forwarded during streaming */
   permissionRequests: PermissionRequestInfo[];
@@ -169,11 +177,17 @@ export async function processMessage(
     };
     onThinkingNote?: OnThinkingNote;
     onHistoryItem?: OnHistoryItem;
+    onHistoryReplayComplete?: () => void;
     /** Full accumulated answer text only; excludes thinking, status, and tool previews. */
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
     onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
+    onNativeTurn?: (threadId: string, turnId: string, completed: boolean) => Promise<void>;
+    onInputAccepted?: () => void;
+    acpTurnContext?: StreamChatParams['acpTurnContext'];
+    reattachAcpTurnId?: string;
+    onHostedAcpTurn?: (turnId: string) => void;
   },
   runtime?: SdkConversationRuntime,
 ): Promise<ConversationResult> {
@@ -219,7 +233,7 @@ export async function processMessage(
 
   try {
     // Resolve session early — needed for workingDirectory and provider resolution
-    const session = store.getSession(sessionId);
+    let session = store.getSession(sessionId);
     const workDir = getSessionWorkingDirectory(session) || '';
     const activeRuntime = getSessionActiveRuntime(session) || 'codex';
     const runtimeConfig = resolveSessionRuntimeConfig(binding, session);
@@ -227,9 +241,26 @@ export async function processMessage(
     const kimiRuntimeConfig = activeRuntime === 'kimi' ? resolveKimiRuntimeConfig(session, binding) : null;
     const cursorRuntimeConfig = activeRuntime === 'cursor' ? resolveCursorRuntimeConfig(session, binding) : null;
     const zcodeRuntimeConfig = activeRuntime === 'zcode' ? resolveZcodeRuntimeConfig(session, binding) : null;
+    const doubaoRuntimeConfig = activeRuntime === 'doubao' ? resolveDoubaoRuntimeConfig(session, binding) : null;
 
+    if (cursorRuntimeConfig && cursorRuntimeConfig.transport !== 'desktop' && getSessionCursorSessionId(session)
+      && !getSessionCursorSessionIdForProvider(session, cursorRuntimeConfig.provider)) {
+      const legacySessionId = getSessionCursorSessionId(session)!;
+      const legacyCwd = session?.runtime?.cursor?.cwd?.trim() || workDir || process.cwd();
+      const migration = cursorRuntimeConfig.provider === 'acp'
+        ? migrateLegacyCursorCliSessionToAcp(legacySessionId, legacyCwd)
+        : { migrated: false };
+      if (migration.migrated) {
+        store.updateSession(sessionId, setSessionCursorIdentityUpdate(legacySessionId, legacyCwd, 'acp', 'cli'));
+        session = store.getSession(sessionId) || session;
+      } else {
+        throw new Error(`当前 Cursor 历史属于旧版 CLI/tmux 会话，未能找到本地 CLI 历史库自动迁移到 ACP；请先用 /p ${cursorRuntimeConfig.provider} 切换到新 ACP 会话，尚未提交本条输入。`);
+      }
+    }
     const { savedContent, llmFiles, persistedFileMeta } = prepareMessageAttachments({ text, files, workDir });
-    store.addMessage(sessionId, 'user', readInputReceipt(savedContent).text);
+    if (!options?.reattachAcpTurnId) {
+      store.addMessage(sessionId, 'user', readInputReceipt(savedContent).text);
+    }
 
     const promptText = buildConversationPromptText(text, persistedFileMeta);
     onPromptPrepared?.(promptText);
@@ -247,11 +278,18 @@ export async function processMessage(
     const codexThreadId = getSessionCodexThreadId(session);
     const claudeSessionId = getSessionClaudeSessionId(session);
     const kimiSessionId = getSessionKimiSessionId(session);
-    const cursorSessionId = getSessionCursorSessionId(session);
+    const cursorSessionId = cursorRuntimeConfig
+      ? (cursorRuntimeConfig.transport === 'desktop'
+        ? getSessionCursorSessionId(session)
+        : getSessionCursorSessionIdForProvider(session, cursorRuntimeConfig.provider))
+      : undefined;
     const zcodeSessionId = getSessionZcodeSessionId(session);
+    const doubaoSessionId = getSessionDoubaoSessionId(session);
 
     // Effective model
-    const effectiveModel = activeRuntime === 'zcode'
+    const effectiveModel = activeRuntime === 'doubao'
+      ? doubaoRuntimeConfig?.model
+      : activeRuntime === 'zcode'
       ? zcodeRuntimeConfig?.model
       : activeRuntime === 'cursor'
       ? resolveCursorInvocationModel(binding, session, { resuming: Boolean(cursorSessionId) })
@@ -272,9 +310,9 @@ export async function processMessage(
     const abortController = new AbortController();
     if (abortSignal) {
       if (abortSignal.aborted) {
-        abortController.abort();
+        abortController.abort(abortSignal.reason);
       } else {
-        abortSignal.addEventListener('abort', () => abortController.abort(), { once: true });
+        abortSignal.addEventListener('abort', () => abortController.abort(abortSignal.reason), { once: true });
       }
     }
 
@@ -294,6 +332,10 @@ export async function processMessage(
       cursorReasoningEffort: cursorRuntimeConfig?.reasoningEffort,
       zcodeSessionId,
       zcodeMode: zcodeRuntimeConfig?.mode,
+      doubaoSessionId,
+      doubaoProvider: doubaoRuntimeConfig?.provider,
+      doubaoMode: doubaoRuntimeConfig?.mode,
+      doubaoReasoningEffort: doubaoRuntimeConfig?.reasoningEffort,
       claudeExecutable: claudeRuntimeConfig?.executable,
       claudeProvider: claudeRuntimeConfig?.provider,
       model: effectiveModel,
@@ -315,6 +357,12 @@ export async function processMessage(
       provider: resolvedProvider,
       conversationHistory: historyMsgs,
       files: llmFiles,
+      onInputAccepted: () => {
+        if (isCurrentTask()) options?.onInputAccepted?.();
+      },
+      acpTurnContext: options?.acpTurnContext,
+      reattachAcpTurnId: options?.reattachAcpTurnId,
+      onHostedAcpTurn: options?.onHostedAcpTurn,
       onRuntimeStatusChange: (status: string) => {
         if (!isCurrentTask()) return;
         try { store.setSessionRuntimeStatus(sessionId, status); } catch { /* best effort */ }
@@ -333,8 +381,21 @@ export async function processMessage(
       onToolEvent,
       onTaskEvent,
       onStatusNote,
-      { ...options, isCurrentTask },
+      {
+        ...options,
+        // ACP cancellation is a request, not the terminal event. Its owner must
+        // drain the remaining text/tool results until session/prompt settles.
+        // A genuinely superseded task still cannot write to the next turn.
+        isCurrentTask: (
+          (cursorRuntimeConfig?.provider === 'acp' && cursorRuntimeConfig.transport !== 'desktop')
+          || doubaoRuntimeConfig?.provider === 'acp'
+        )
+          ? () => options?.isCurrentTask?.() !== false
+          : isCurrentTask,
+      },
       activeRuntime,
+      cursorRuntimeConfig?.provider,
+      cursorRuntimeConfig?.transport,
     );
   } finally {
     clearInterval(renewalInterval);
@@ -365,13 +426,17 @@ async function consumeStream(
     };
     onThinkingNote?: OnThinkingNote;
     onHistoryItem?: OnHistoryItem;
+    onHistoryReplayComplete?: () => void;
     /** Full accumulated answer text only; excludes thinking, status, and tool previews. */
     onAnswerText?: OnPartialText;
     onContextUsage?: OnContextUsage;
     onRuntimeIdentity?: OnRuntimeIdentity;
     onGoalStatus?: (record: BridgeMirrorRecord & { threadId: string }) => void;
+    onNativeTurn?: (threadId: string, turnId: string, completed: boolean) => Promise<void>;
   },
   activeRuntime: RuntimeAgent = 'codex',
+  cursorProvider: 'tmux' | 'acp' = 'acp',
+  cursorTransport?: 'cli' | 'desktop',
 ): Promise<ConversationResult> {
   const { store } = runtime;
   const contentBlocks: MessageContentBlock[] = [];
@@ -383,11 +448,14 @@ async function consumeStream(
   let tokenUsage: TokenUsage | null = null;
   let hasError = false;
   let outcome: RuntimeTurnOutcome | undefined;
+  let detached = false;
+  let hostedTurnId: string | undefined;
   let errorMessage = '';
   const seenToolResultIds = new Set<string>();
   const permissionRequests: PermissionRequestInfo[] = [];
   let capturedCodexThreadId: string | null = null;
   let capturedCursorSessionId = getSessionCursorSessionId(store.getSession(sessionId)) || null;
+  let capturedDoubaoSessionId = getSessionDoubaoSessionId(store.getSession(sessionId)) || null;
   const outboundAttachments: OutboundAttachment[] = [];
   const outboundQuestions: OutboundQuestion[] = [];
   const outboundPlatformMessages: OutboundPlatformMessage[] = [];
@@ -497,6 +565,22 @@ async function consumeStream(
         case 'tool_result': {
           try {
             const resultData = JSON.parse(event.data);
+            // ACP receives file paths first and the actual diff only at completion.
+            // Enrich the existing call instead of emitting a second tool_use.
+            const priorTool = toolPreview.get(resultData.tool_use_id);
+            const completedName = typeof resultData.name === 'string' && resultData.name ? resultData.name : undefined;
+            const hasCompletedInput = typeof resultData.input !== 'undefined';
+            if (completedName || hasCompletedInput) {
+              toolPreview.set(resultData.tool_use_id, {
+                name: completedName || priorTool?.name || 'tool',
+                input: hasCompletedInput ? resultData.input : priorTool?.input,
+              });
+              const startBlock = contentBlocks.find(block => block.type === 'tool_use' && block.id === resultData.tool_use_id);
+              if (startBlock?.type === 'tool_use') {
+                if (completedName) startBlock.name = completedName;
+                if (hasCompletedInput) startBlock.input = resultData.input;
+              }
+            }
             const newBlock = {
               type: 'tool_result' as const,
               tool_use_id: resultData.tool_use_id,
@@ -518,10 +602,11 @@ async function consumeStream(
               try {
                 onToolEvent(
                   resultData.tool_use_id,
-                  '',
+                  completedName || '',
                   resultData.is_error ? 'error' : 'complete',
                   { output: resultData.content, isError: resultData.is_error || false,
-                    ...(resultData.show_output === true ? { showOutput: true } : {}) },
+                    ...(hasCompletedInput ? { input: resultData.input } : {}),
+                    ...(typeof resultData.show_output === 'boolean' ? { showOutput: resultData.show_output } : {}) },
                 );
               } catch { /* non-critical */ }
             }
@@ -562,11 +647,29 @@ async function consumeStream(
           break;
         }
 
+        case 'history_replay_complete': {
+          options?.onHistoryReplayComplete?.();
+          break;
+        }
+
         case 'status': {
           try {
             const statusData = JSON.parse(event.data);
             if (statusData.session_id) {
-              if (activeRuntime === 'zcode') {
+              if (activeRuntime === 'doubao') {
+                capturedDoubaoSessionId = statusData.session_id;
+                store.updateSession(sessionId, setSessionDoubaoIdentityUpdate(
+                  statusData.session_id,
+                  typeof statusData.cwd === 'string' ? statusData.cwd : undefined,
+                  typeof statusData.model === 'string' ? statusData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'doubao',
+                  sessionId: statusData.session_id,
+                  ...(typeof statusData.cwd === 'string' ? { cwd: statusData.cwd } : {}),
+                  ...(typeof statusData.model === 'string' ? { model: statusData.model } : {}),
+                });
+              } else if (activeRuntime === 'zcode') {
                 store.updateSession(sessionId, setSessionZcodeIdentityUpdate(
                   statusData.session_id,
                   typeof statusData.cwd === 'string' ? statusData.cwd : undefined,
@@ -581,6 +684,8 @@ async function consumeStream(
                 store.updateSession(sessionId, setSessionCursorIdentityUpdate(
                   statusData.session_id,
                   typeof statusData.cwd === 'string' ? statusData.cwd : undefined,
+                  cursorProvider,
+                  cursorTransport,
                 ));
                 await options?.onRuntimeIdentity?.({
                   runtime: 'cursor',
@@ -631,8 +736,19 @@ async function consumeStream(
                 model: statusData.model,
               });
             }
+            if (typeof statusData.model === 'string' && activeRuntime === 'doubao' && capturedDoubaoSessionId) {
+              store.updateSession(sessionId, {
+                runtime: { activeRuntime: 'doubao', doubao: { model: statusData.model } },
+              });
+              await options?.onRuntimeIdentity?.({
+                runtime: 'doubao',
+                sessionId: capturedDoubaoSessionId,
+                model: statusData.model,
+              });
+            }
             if (typeof statusData.reasoning === 'string' && onStatusNote) {
-              try { onStatusNote(statusData.reasoning); } catch { /* non-critical */ }
+              const activityAtMs = typeof statusData.activity_at === 'string' ? Date.parse(statusData.activity_at) : undefined;
+              try { onStatusNote(statusData.reasoning, activityAtMs); } catch { /* non-critical */ }
             }
             if (typeof statusData.thinking === 'string') {
               const thinking = statusData.thinking.trim();
@@ -657,6 +773,11 @@ async function consumeStream(
           break;
         }
 
+        case 'native_turn': {
+          const identity = JSON.parse(event.data) as { session_id?: string; turn_id?: string; completed?: boolean };
+          if (identity.session_id && identity.turn_id) await options?.onNativeTurn?.(identity.session_id, identity.turn_id, identity.completed === true);
+          break;
+        }
         case 'history_item': {
           try {
             const item = JSON.parse(event.data) as Partial<Extract<StreamingHistoryItem, { type: 'markdown' }>>;
@@ -724,6 +845,10 @@ async function consumeStream(
           try {
             const resultData = JSON.parse(event.data);
             if (typeof resultData.result === 'string') finalResponseText = resultData.result;
+            if (resultData.detached === true) detached = true;
+            if (typeof resultData.hosted_turn_id === 'string' && resultData.hosted_turn_id) {
+              hostedTurnId = resultData.hosted_turn_id;
+            }
             if (['completed', 'failed', 'aborted'].includes(resultData.outcome)) outcome = resultData.outcome;
             if (resultData.usage) tokenUsage = resultData.usage;
             if (resultData.model && activeRuntime === 'codex') {
@@ -737,7 +862,20 @@ async function consumeStream(
             }
             if (resultData.is_error) hasError = true;
             if (resultData.session_id) {
-              if (activeRuntime === 'zcode') {
+              if (activeRuntime === 'doubao') {
+                capturedDoubaoSessionId = resultData.session_id;
+                store.updateSession(sessionId, setSessionDoubaoIdentityUpdate(
+                  resultData.session_id,
+                  typeof resultData.cwd === 'string' ? resultData.cwd : undefined,
+                  typeof resultData.model === 'string' ? resultData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'doubao',
+                  sessionId: resultData.session_id,
+                  ...(typeof resultData.cwd === 'string' ? { cwd: resultData.cwd } : {}),
+                  ...(typeof resultData.model === 'string' ? { model: resultData.model } : {}),
+                });
+              } else if (activeRuntime === 'zcode') {
                 store.updateSession(sessionId, setSessionZcodeIdentityUpdate(
                   resultData.session_id,
                   typeof resultData.cwd === 'string' ? resultData.cwd : undefined,
@@ -751,6 +889,8 @@ async function consumeStream(
                 store.updateSession(sessionId, setSessionCursorIdentityUpdate(
                   resultData.session_id,
                   typeof resultData.cwd === 'string' ? resultData.cwd : undefined,
+                  cursorProvider,
+                  cursorTransport,
                 ));
                 await options?.onRuntimeIdentity?.({
                   runtime: 'cursor',
@@ -797,6 +937,23 @@ async function consumeStream(
         // tool_output, tool_timeout, mode_changed, done — ignored for bridge
       }
     });
+
+    if (detached) {
+      return {
+        responseText: '',
+        outboundAttachments: [],
+        outboundQuestions: [],
+        outboundPlatformMessages: [],
+        outboundManualInputs: [],
+        tokenUsage,
+        hasError: false,
+        detached: true,
+        ...(hostedTurnId ? { hostedTurnId } : {}),
+        errorMessage: '',
+        permissionRequests,
+        codexThreadId: capturedCodexThreadId,
+      };
+    }
 
     if (options?.isCurrentTask?.() === false) throw new DOMException('Task no longer owns this session', 'AbortError');
     // Flush remaining text
@@ -849,6 +1006,7 @@ async function consumeStream(
       tokenUsage,
       hasError,
       ...(outcome ? { outcome } : {}),
+      ...(hostedTurnId ? { hostedTurnId } : {}),
       errorMessage,
       permissionRequests,
       codexThreadId: capturedCodexThreadId,

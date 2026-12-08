@@ -19,6 +19,7 @@ const RUNTIME_PROVIDER_MATRIX_SUFFIXES = [
   'kimi-tmux',
   'cursor-tmux',
   'zcode-tmux',
+  'doubao-acp',
 ];
 
 it('rejects a copied keychain reference before initializing or overwriting app credentials', () => {
@@ -907,6 +908,11 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
         1,
         `${scenario.scenario} should include ZCode exactly once through the shared matrix`,
       );
+      assert.equal(
+        scenario.providerMatrix.filter((name) => name.endsWith('::doubao-acp')).length,
+        1,
+        `${scenario.scenario} should include Doubao ACP exactly once through the shared matrix`,
+      );
     }
 
     const basicDialogue = parsed.scenarios.find((item) => item.scenario === 'basic-dialogue-suite');
@@ -920,7 +926,7 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
     ]);
 
     const helpText = runHarness(['--help']);
-    assert.match(helpText, /--runtime <claude\|codex\|kimi\|cursor\|zcode>/);
+    assert.match(helpText, /--runtime <claude\|codex\|kimi\|cursor\|zcode\|doubao>/);
     assert.doesNotMatch(helpText, /--kimi[\w-]*/);
   });
 
@@ -1372,16 +1378,16 @@ describe('unit::real-feishu-e2e-harness::scenario-coverage-metadata', () => {
       executedPercent: 28.6,
     });
     assert.deepEqual(parsed.coverageRates.cardFrontend, {
-      total: 30,
+      total: 34,
       canonicalPass: 1,
       legacyPass: 0,
       diagnosticPass: 0,
       diagnosticFailure: 0,
       dryRun: 1,
-      plannedOnly: 28,
+      plannedOnly: 32,
       executed: 2,
-      canonicalPercent: 3.3,
-      executedPercent: 6.7,
+      canonicalPercent: 2.9,
+      executedPercent: 5.9,
     });
     assert.deepEqual(parsed.coverageRates.cardFrontendTmux, {
       total: 21,
@@ -1836,6 +1842,9 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
 
   it('cleans provider tmux sessions through the run-local server without inheriting the caller socket', () => {
     const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-feishu-cleanup-'));
+    // The isolated tmux server lives in a short /tmp dir keyed by the run root
+    // inode (macOS caps Unix socket paths at 104 bytes).
+    const tmuxRoot = path.join('/tmp', `clk-rf-tmux-${fs.statSync(runRoot).ino}`);
     const codelarkHome = path.join(runRoot, 'codelark-home');
     const dataDir = path.join(codelarkHome, 'data');
     const logsDir = path.join(codelarkHome, 'logs');
@@ -1844,7 +1853,8 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
     const fakeTmux = path.join(fakeBin, 'tmux');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(logsDir, { recursive: true });
-    fs.mkdirSync(path.join(runRoot, 'tmux'), { recursive: true });
+    fs.mkdirSync(tmuxRoot, { recursive: true });
+    fs.writeFileSync(path.join(tmuxRoot, '.clk-real-feishu-run'), JSON.stringify({ runRoot }), 'utf-8');
     fs.writeFileSync(fakeTmux, [
       '#!/usr/bin/env node',
       'const fs = require("node:fs");',
@@ -1917,13 +1927,15 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
       assert.ok(tmuxCalls.some((call) => call.args.slice(2).join(' ') === 'kill-server'));
       for (const call of tmuxCalls) {
         assert.equal(call.args[0], '-S');
-        assert.equal(call.args[1], path.join(runRoot, 'tmux', `tmux-${process.getuid?.() ?? 0}`, 'default'));
+        assert.equal(call.args[1], path.join(tmuxRoot, `tmux-${process.getuid?.() ?? 0}`, 'default'));
       }
       assert.ok(tmuxCalls.every((call) => call.tmux === null && call.tmuxPane === null));
-      assert.ok(tmuxCalls.every((call) => call.tmuxTmpdir === path.join(runRoot, 'tmux')));
+      assert.ok(tmuxCalls.every((call) => call.tmuxTmpdir === tmuxRoot));
       assert.equal(fs.existsSync(runRoot), false);
+      assert.equal(fs.existsSync(tmuxRoot), false, 'isolated tmux root must be removed');
     } finally {
       fs.rmSync(runRoot, { recursive: true, force: true });
+      fs.rmSync(tmuxRoot, { recursive: true, force: true });
       fs.rmSync(fakeBin, { recursive: true, force: true });
     }
   });
@@ -2479,8 +2491,8 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
     assert.equal(parsed.commandReplyExpectations.length, parsed.commands.length - 1);
     assert.ok(parsed.commands.includes('请只回复下面这个 marker，不要添加解释：\nCODELARK_UNIT_SESSION_MANAGEMENT_CODEX_TMUX'));
     assert.equal(parsed.commandReplyExpectations.some((item) => item.command.includes('CODELARK_UNIT_SESSION_MANAGEMENT_CODEX_TMUX')), false);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', 'tmux']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, `/clear clear-unit-session-management-codex-tmux ${DEFAULT_WORKSPACE_ROOT}`).expectedTexts, ['已清空当前聊天上下文', 'clear-unit-session-management-codex-tmux', DEFAULT_WORKSPACE_ROOT, 'Provider', 'tmux']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, sessionManagementShellCommand('unit-session-management-codex-tmux')).expectedTexts, ['/shell 执行完成', 'CODELARK_SHELL_UNIT_SESSION_MANAGEMENT_CODEX_TMUX', 'Codex sandbox', 'read-only', '退出码', '0']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/t n 50').expectedTexts, ['本地会话']);
@@ -2883,9 +2895,9 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
     ]);
     assert.equal(parsed.commandReplyExpectations.length, parsed.commands.length - 1);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 0).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 1).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     for (const command of [
       '/runtime codex',
       '/p tmux',
@@ -3217,9 +3229,9 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
     assert.deepEqual(parsed.commands.slice(7), ['/his raw 2', '/his msg 2']);
     assert.equal(parsed.commandReplyExpectations.length, parsed.commands.length - 1);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 0).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 1).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     for (const command of [
       '/runtime codex',
       '/p tmux',
@@ -3413,9 +3425,9 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
 
     assert.equal(parsed.commandReplyExpectations.length, parsed.commands.length - 2);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 0).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 0).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex', 1).expectedTexts, ['Runtime', 'codex']);
-    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/p tmux', 1).expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     for (const command of [
       '/runtime codex',
       '/p tmux',
@@ -3914,7 +3926,7 @@ describe('unit::real-feishu-e2e-harness::session-management-command-plan', () =>
 
     assert.deepEqual(expectationAt(parsed.commandReplyExpectations, '/runtime codex').expectedTexts, ['Runtime', 'codex']);
     const providerExpectation = expectationAt(parsed.commandReplyExpectations, '/p tmux');
-    assert.deepEqual(providerExpectation.expectedTexts, ['Codex Provider', 'tmux']);
+    assert.deepEqual(providerExpectation.expectedTexts, ['Codex Provider', '共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
     assert.equal(providerExpectation.reason, 'markdown rendering runtime/provider seed must reach the final selected state before sending the markdown prompt');
 
     const expectation = expectationAt(parsed.commandReplyExpectations, parsed.commands[2]);
@@ -4454,10 +4466,32 @@ describe('app-server real Feishu execution selection', () => {
     assert.equal(report.coverage.executionBackend, 'app-server');
     assert.match(report.coverage.testName, /::app-server$/);
     assert.deepEqual(report.commandReplyExpectations.find((item: { command: string }) => item.command === '/p tmux').expectedTexts,
-      ['共享 Codex 线程已就绪', '可直接发送消息']);
+      ['共享 Codex 线程已就绪', '已建立 tmux 查看入口']);
+    assert.equal(report.commandReplyExpectations.find((item: { command: string }) => item.command === '/p tmux').matchAnyText, true);
   });
   it('refuses an app-server test against a live bridge or a different runtime', () => {
     assert.match(runHarnessFailure(['--dry-run', '--codex-app-server', '--runtime', 'codex']), /requires an isolated Codex bridge/);
     assert.match(runHarnessFailure(['--dry-run', '--launch-bridge', '--codex-app-server', '--runtime', 'claude']), /requires an isolated Codex bridge/);
+  });
+
+  it('dry-runs Doubao ACP runtime-message through the shared real Feishu matrix', () => {
+    const report = JSON.parse(runHarness([
+      '--dry-run',
+      '--launch-bridge',
+      '--scenario',
+      'runtime-message',
+      '--runtime',
+      'doubao',
+      '--provider',
+      'acp',
+      '--run-id',
+      'unit-doubao-acp',
+    ]));
+    assert.equal(report.dryRun, true);
+    assert.equal(report.coverage.testName, 'real-feishu::runtime-message::doubao-acp');
+    assert.equal(report.coverage.providerCoverage, 'runtime-parameterized');
+    assert.equal(report.canonicalEligibility.eligible, true);
+    assert.ok(report.commands.includes('/runtime doubao'));
+    assert.ok(report.commands.includes('/p acp'));
   });
 });

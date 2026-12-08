@@ -59,6 +59,12 @@ flowchart LR
 
 全局服务发现不引入中心 broker。每个 daemon 在 Home 无关的当前用户临时目录写一份原子 descriptor，并监听随机 loopback 端口；descriptor 保存 Home、run id、端点和随机 token。查询方读取 descriptor 后直接向目标 Bridge 获取实时 session catalog 或提交手动输入。目标端把文本构造成 `InboundMessage` 放进 adapter queue，继续使用同一套分类与 lane；全局目录不复制 session 数据，也不承担消息队列。
 
+每次 catalog 查询只读取一份最新会话表，再与群聊绑定匹配，避免每个群聊都同步重读并解析整份 JSON。目录本身不保存跨请求缓存，会话表由存储层核对文件变化，保持外部进程更新的可见性。
+
+`JsonFileStore` 读取会话时先核对文件身份、大小和纳秒级修改时间，未变化时复用已解析的数据；自身写入会使缓存失效，外部原子替换、就地修改和删除也会触发刷新。不能在每条流式事件的健康检查中反复解析整份会话表。SSE 消费累计处理 8ms 后通过 `setImmediate` 交还执行权，使批量历史回放期间的控制 HTTP、socket 回包和定时器仍可运行；只等待已经完成的 Promise 不会产生这种效果。
+
+daemon 使用 Node 的事件循环延迟直方图，每 5 秒检查一次；窗口内阻塞达到 500ms 时记录 `perf.event_loop.stall`、最大延迟、P99、采样定时器延迟和事件循环利用率。监测同时保留采样定时器超过截止时间的延迟，避免恢复后的回调顺序让直方图重置漏掉阻塞。该日志用于区分本地队列阻塞与远端请求失败；主线程被阻塞期间日志本身也要等到线程恢复后才能写出，不能把没有新日志当作健康证据。回归必须验证缓冲回放尚未结束时控制请求已经收到响应，并检查事件顺序和完整性。
+
 这条约束适用于所有可能跨秒、跨进程或跨重启的后台动作：入口要快速 ACK，进行态要可观察，恢复所需状态要先于破坏性动作持久化，最终必须只有一个明确的成功或失败终态。环境变量由 detached child 和后续启动命令正常继承；不能用无关的环境分支代替任务状态检测。
 
 ```mermaid
@@ -169,6 +175,10 @@ conversation barrier 是 lane 之上的保护规则，用来处理“这条命�
 7. 后续普通消息通过 ChannelChat 找到 session，再根据底层 runtime identity 继续同一会话；Cursor Desktop identity 固定走 Desktop Bridge 单写入和 transcript mirror，禁止降级到 Cursor tmux 创建第二个 writer。
 
 会话索引热路径只能读取目录、文件元信息和小型持久缓存，禁止为了表格里的“用户输入轮数”同步整文件读取 JSONL。轮数缓存以 `runtime + path + size + mtime` 为键：冷缓存和新增后缀由单并发异步流统计，命令先返回；下一次刷新显示精确值。单次接管解析出的候选列表应复用于同 runtime 的卡片刷新，不能为同一个动作重复扫描。
+
+Codex 的有限列表先按文件当前修改时间排序，再逐个解析元信息和标题，取得所需数量的有效会话后停止。归档、子 agent、内部 Skill 工作区、损坏或刚被移走的文件不占名额；同一 thread 的多个文件取最近活动的一份。旧会话继续写入后会重新排到前面，不按文件名中的创建日期截断。完整 thread ID 查找先利用原生 rollout 文件名定位，并核验文件内的身份；非标准导入文件名仍可通过元信息查找。Cursor 的用户轮数也使用上述异步缓存，不同步读取整份 transcript。
+
+卡片接管携带完整会话 ID 时，先解析目标，再执行现有停止确认、占用检查和绑定提交；不会因为当前仍绑定 Codex 而先枚举 Codex 列表。序号和名称仍按当前 runtime 的列表解析。接管后的卡片重新展示目标 runtime 的候选列表，不能只显示刚接管的一条。
 
 因此 `/t` 不是“把某个 thread id 写到聊天上”，而是“把底层 runtime 会话纳入 BridgeSession，再让聊天绑定这个 BridgeSession”。新增 agent 时必须同时定义它的本地 session index、materialize 身份、archive 语义和 mirror source；只新增 provider stream 不足以让 `/t` 可恢复、可切换、可观察。
 
@@ -349,7 +359,9 @@ adapter 重建不能把正在路上的平台 UI 资源当成新消息重建。ad
 - 组件数接近上限时，先 rollover 到 continuation card，失败后再 full refresh。
 - 连续工具在公共 history 中始终保留为一个 runtime-neutral `tool_panel`；Feishu continuation cursor 同时记录 history item index 和 panel 内 tool index，因此分页原子是单个工具调用，外层“工具调用 · N”只是每张卡对当前可见工具的重新分组。不能预先把公共 panel 改写成若干大块，也不能为了让整组塞进一张卡而降低 apply_patch 的 8,000 字符/160 行详情上限。
 - 用户输入由同一个 runtime-neutral history item 渲染：不超过 800 个 Unicode 字符时保持普通 markdown；超过后使用无边框、默认收起的 panel，标题展示规范化后的前 240 字符，展开内容保留完整原文。该规则属于 Feishu 展示层，不改写 Codex、Claude 或 Kimi 的 history 数据。
+- 历史中的正文快照允许整体改写。跨页字符位置只有在新版保留已发送前缀时才能复用；前缀改变或正文缩短时，当前卡从该条记录的开头重绘，并重新计算后续页，不能跳过新版开头。已发送的其他历史项不重放。续卡请求期间到达的新版也按同一规则处理。flush 必须先登记 in-flight promise 再开始执行，收尾排空复用该入口，保证下一卡继承正在执行的请求，避免并行续卡用旧内容或旧按钮覆盖新状态。收尾分页的本地异常必须进入结构化消息恢复，不能只改完成状态就把未发送正文当作已送达。
 - final renderer 判断正文是否存在时必须同时考虑 `text`、legacy `tools` 和 runtime-neutral `historyItems`。已有 stream message 的 mirror finalize 会故意传空 text 以避免重复；若漏掉 history，工具-only / history-only 卡会在终态 full update 时被错误替换成只有 footer 的空卡。
+- 结构化历史已经持有已展示回答；停止或异常收尾传给 final renderer 的补充正文必须只包含终态原因，不能先拼上已有回答再作为 system 历史行追加，否则停止按钮会让同一回答重复出现。非结构化文本卡仍保留正文与原因的合并。
 
 因此“只对变化 element 调 `cardElement.content`”是正文、任务、状态这类固定元素的正常快路径；当前实现还保留 create/patch、batchUpdate、direct full refresh 和 rollover 作为工具/history/结构变化与失败恢复路径。sync plan 日志会记录 desired component count、direct refresh 阈值、增量 action 类型/element IDs、是否命中用户文本更新和 direct refresh rule，便于核对 planner 分流。
 
@@ -429,6 +441,12 @@ toolUseIdToRootTurnId
 
 增量读取必须返回下一次读取所需的 state。整文件读取和任意分段增量读取应生成相同的
 record turnId 序列。
+
+Cursor 的 `/p tmux` 重启确认以活动任务或实际存在的 tmux 会话为依据。只剩持久化名称、原生会话已消失且没有活动任务时，直接按原 native session ID 恢复，不把失效绑定当作正在运行的任务。
+
+当原生终态已由后台 observer 交给当前任务时，runner 使用明确的 `RUNTIME_TURN_FINALIZED_REASON` 取消重复监听。Cursor provider 收到此原因只关闭本地流，不报告执行失败，也不删除持久 tmux 会话。用户主动停止和实际 provider 错误仍沿用原有取消/错误处理；bridge 热更新继续使用独立的 `BRIDGE_SHUTDOWN_REASON`。
+
+Cursor 会在长任务中写入仅含子代理类型、模型和动态工具目录的内部 `user` 记录，随后重放当前输入。transcript parser 识别完整目录结构，并仅忽略紧随其后、与当前输入逐字相同的重放；目录更新跨增量读取时也保留这一状态。它们不创建新 turn，也不清空工具配对和正文快照。其他重复输入、不同输入以及模型输出之后的重复输入仍创建新 turn。这样正在由 IM 卡片同步的工具过程不会因错误的轮次切分进入历史积压队列。
 
 Mirror suppression 不应承担 turn identity 推断。它只处理 bridge 发起 turn 的回声：
 
@@ -597,3 +615,21 @@ Codex 自有数据仍位于 `~/.codex`，Claude Code 自有 JSONL 由 Claude Cod
 - 用户文案可以使用“本地 Codex 会话”或“Codex 线程”。
 - 内部业务模型围绕 `BridgeSession`、`ChannelChat`、`IMChannel` 和 `codex_thread_id` 表达。
 - `ChannelChat` 是 chat 到 BridgeSession 的关系，不是 chat 到 Codex thread 的关系。
+
+
+### 话题回复的来源与运行状态
+
+普通群的话题回复由 `channels[].config.threadReplyChats`（TOML `thread_reply_chats`）控制，不改变 `ChannelAddress.chatId`，不复用客服模式的虚拟会话键。交互轮次显式传递 `requestMessageId`；平台收到成功提交的输入后，按逻辑 stream 保存回复目的地；卡片创建、重试、续卡及静态恢复消费这份意图。话题内 steer 保持目的地，话题外 steer 更新目的地并通过原有续卡通路切换，不查询活动卡片来判断模型状态或输入归属。话题卡不按每条用户记录分页，只在达到容量限制时续卡；普通群卡保留按输入分页的行为。 没有平台来源的 mirror 也保存明确的空回复目标，后续文本、工具或重试不得借用群里最后一条消息。内部 manual: 提交不能成为平台回复 ID，也不能覆盖已关联的真实话题；旧持久化内部 ID 在读取时视为无平台来源。
+
+Codex app-server 的 `turn/start` 提交在既有持久提交记录中携带回复来源。原生 `userMessage.clientId` 或提交响应确认实际 turn 后保存对应关系；最多保留最近 128 轮，`turn/steer` 只有跨话题时更新来源，重启后仍使用最新已接收输入对应的话题。原生 start 通知可能早于输入确认，因此该间隙暂不向 mirror 发布尚未关联的记录，确认后按原游标正常消费。不同群的订阅只使用自身来源，不把另一个群的消息 ID 当回复目标。
+
+普通 `runtime_status` 汇总任务队列与原生观察证据，现包含 `unknown`。legacy tmux 在重启后尚未恢复观察、协议断连或提交尚未对账时，保留“状态待确认”；旧的 completed 健康状态和进程存活均不能把它改为空闲。等待问卷计为活动任务，`/then` 在状态未知时不自动提交。话题路由不据此新增 start/steer 判断；协议继续使用自身的 `unknown/idle/active/waiting` 和未确认提交对账。飞书 Get 表情仍只表达现有传输边界，不提升为原生 steer 成功证据。
+
+
+Cursor CLI/ Desktop 的直接流从原生用户记录生成卡片用户输入，按记录 signature 去重，首条消息不再由 runner 额外合成。连续相同 steer 仍是不同的已接收输入；不能按文本内容合并。直接流的 follow-up 防重复记录由当前交互任务持有，输入提交完成不能启动过期倒计时；任务结束后才释放给已有的尾部同步收敛逻辑，防止后台 mirror 重复发卡。
+
+内置 `/tmux-screen`、`/pty-screen` 和 `/shell` 的持续刷新卡片固定发起消息作为回复位置，异步刷新和文本后备发送都沿用它。独立 `lark-live-monitor-card` 使用 `reply_to_message_id` 创建话题卡，已有卡仅按 card ID 更新、恢复和停止。条件监控的平台通知可通过 `codelark send message --reply-to <om_ ID>` 固定回复位置；跨群通知不能借用来源群的消息 ID。旧 monitor 没有保存发起消息时不猜测、不迁移。
+
+边界：`/every`、`/then` 和发给 Agent 的后台任务目前只保存群和会话，不能承诺自动回到创建命令所在话题；它们需要独立保存并传播平台回复来源。本次没有把该缺失伪装成“最新消息”，也没有修改已有任务的发送位置。
+
+从设计上，平台输入的身份与接收状态、原生运行生命周期、卡片输出位置是三个独立事实。后续 provider 改造应让单个运行只有一个输出负责人，mirror 用于未被该负责人消费的本地运行；话题位置必须沿生命周期持久传递，不能由输入状态、屏幕文案或超时推断。ACP 能提供协议事件，但不会自动解决输出的重复所有权或平台路由。

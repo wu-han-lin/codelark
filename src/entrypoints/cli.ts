@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { stdin as input, stdout as output } from 'node:process';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -168,8 +170,9 @@ export async function resolveRunningBridgeStartAction(options: {
   prompt?: (question: string) => Promise<boolean>;
 }): Promise<RunningBridgeStartAction> {
   if (!options.status.running) return 'start';
-  if (options.interactive === false) return 'reuse';
-  const prompt = options.prompt || ((question: string) => promptYesNo(question, false));
+  if (options.interactive === false) return options.command === 'start' ? 'restart' : 'reuse';
+  const defaultAnswer = options.command === 'start';
+  const prompt = options.prompt || ((question: string) => promptYesNo(question, defaultAnswer));
   return await prompt(formatRunningBridgePrompt(options.command, options.status)) ? 'restart' : 'reuse';
 }
 
@@ -193,7 +196,7 @@ function loadCliEffectiveConfig(cli: ConfigPatch | undefined): ConfigV2 {
 }
 
 export function formatInstallSkillsRestartGuidance(): string {
-  return 'Start a new Codex, Claude Code, Kimi Code, Cursor Agent, or ZCode session for newly installed skills to be discoverable.';
+  return 'Start a new Codex, Claude Code, Kimi Code, Cursor Agent, ZCode, or Doubao session for newly installed skills to be discoverable.';
 }
 
 async function runInstallSkillsCommand(args: string[]): Promise<void> {
@@ -495,11 +498,12 @@ function rejectUnknownNamedArgs(
 export function buildSendHelpText(): string {
   return [
     `Usage: ${PRIMARY_CLI_NAME} send agent --source <target> --target <target> --text <message> [--source-home <path>] [--home <path>] [--idempotency-key <key>]`,
-    `       ${PRIMARY_CLI_NAME} send message --target <target> --msg-type <type> --content <json> [--home <path>] [--idempotency-key <key>]`,
+    `       ${PRIMARY_CLI_NAME} send message --target <target> --msg-type <type> --content <json> [--home <path>] [--idempotency-key <key>] [--reply-to <message-id>]`,
     '',
     'agent 会把普通输入送入目标 Agent lane，并在源群与目标群显示发送/接收卡片。',
     '发送成功时输出包含 ok=true、target 和 chat_name 的 JSON；失败时以非零状态退出。调用方必须检查结果后再宣称送达。',
     'message 会按飞书官方 msg_type + content 直接发送用户可见消息；text、post、interactive 与 @ 均由 content 表达。',
+    '当前 Cursor 群的普通回答自动进入对话卡片。仅用户明确要求独立消息时，才使用 --separate-message 另发 text/post。',
   ].join('\n') + '\n';
 }
 
@@ -512,6 +516,8 @@ export interface ParsedSendCommand {
   text?: string;
   msgType?: string;
   content?: unknown;
+  separateMessage?: boolean;
+  replyToMessageId?: string;
   idempotencyKey?: string;
 }
 
@@ -538,8 +544,8 @@ export function parseSendArgs(args: string[]): ParsedSendCommand {
     };
   }
   rejectUnknownNamedArgs(parsed, [
-    '--target', '--home', '--msg-type', '--content', '--idempotency-key',
-  ]);
+    '--target', '--home', '--msg-type', '--content', '--idempotency-key', '--reply-to',
+  ], ['--separate-message']);
   const rawContent = requiredArg(parsed.values, '--content');
   let content: unknown;
   try { content = JSON.parse(rawContent); }
@@ -550,6 +556,8 @@ export function parseSendArgs(args: string[]): ParsedSendCommand {
     target,
     targetHome,
     msgType: requiredArg(parsed.values, '--msg-type'),
+    ...(parsed.flags.has('--separate-message') ? { separateMessage: true } : {}),
+    ...(parsed.values.get('--reply-to')?.trim() ? { replyToMessageId: parsed.values.get('--reply-to')!.trim() } : {}),
     content,
     ...(idempotencyKey ? { idempotencyKey } : {}),
   };
@@ -575,8 +583,19 @@ async function runSendCommand(args: string[]): Promise<void> {
         codelarkHome: command.targetHome,
         platformMessage: { msgType: command.msgType!, content: command.content },
         idempotencyKey: command.idempotencyKey,
+        callerTmuxSession: await currentTmuxSession(),
+        separateMessage: command.separateMessage,
+        replyToMessageId: command.replyToMessageId,
       });
   process.stdout.write(formatSendResult(target, command.mode));
+}
+
+async function currentTmuxSession(): Promise<string | undefined> {
+  if (!process.env.TMUX || !/^%\d+$/u.test(process.env.TMUX_PANE || '')) return undefined;
+  const { stdout } = await promisify(execFile)('tmux', [
+    'display-message', '-p', '-t', process.env.TMUX_PANE!, '#{session_name}',
+  ], { timeout: 3_000 });
+  return stdout.trim();
 }
 
 export function formatSendResult(

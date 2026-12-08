@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { hasCodexResumeTmuxReadyPrompt } from '../../../../bridge/tmux/runtime.js';
+import { hasCodexResumeTmuxReadyPrompt } from '../../../../runtime/tmux/runtime.js';
 import { hasCodexTuiInputPrompt, parseCodexTuiSelectionPrompt, waitForStableCodexTmuxInputPrompt } from '../../../../runtime/codex/tmux-provider.js';
 import { extractCodexTuiErrorMessages } from '../../../../runtime/codex/tui-runtime-signals.js';
 

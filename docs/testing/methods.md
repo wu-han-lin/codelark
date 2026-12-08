@@ -18,7 +18,7 @@ nvm use 24
 
 | 目的 | 命令 | 说明 |
 | --- | --- | --- |
-| 全量本地测试 | `npm test` | 通过 `scripts/run-tests.js` 递归发现 `src/__tests__/**/*.test.ts` 并串行运行。脚本会创建临时 `HOME`、`CODELARK_HOME`、`CODEX_HOME`、`CODELARK_CLAUDE_HOME`、`KIMI_CODE_HOME`、`USERPROFILE` 和 tmux server，避免污染真实 bridge、runtime home 与用户 tmux。 |
+| 全量本地测试 | `npm test` | 由 `scripts/run-test-groups.js` 先独占运行真实 CLI 分组，再并行调度其他分组；每组通过 `scripts/run-tests.js` 递归发现测试并串行运行。脚本会创建临时 `HOME`、`CODELARK_HOME`、`CODEX_HOME`、`CODELARK_CLAUDE_HOME`、`KIMI_CODE_HOME`、`USERPROFILE` 和 tmux server，避免污染真实 bridge、runtime home 与用户 tmux。 |
 | 纯逻辑单测 | `npm test -- --unit` | 只运行 `src/__tests__/unit/`。 |
 | 本地 workflow | `npm test -- --workflow` | 只运行 `src/__tests__/workflow/`。 |
 | 本地 mock app E2E | `npm test -- --mock-e2e` | 只运行 `src/__tests__/e2e/mock-app/`。 |
@@ -82,11 +82,19 @@ Linux、macOS 和 Windows job 都先安装固定版本的 Codex/Claude/Kimi CLI�
 
 Windows 托管 runner 的版本可以随 GitHub 支持范围升级；发布 gate 关注的是 x64 Node.js、WinGet、原生进程/PATH、ConPTY/psmux 这条用户路径，而不是把某个 runner 标签宣传成桌面 Windows 版本。
 
+## 主线程响应性能门禁
+
+`unit/runtime/sse-stream-decoder.test.ts` 验证缓冲历史尚未处理完时，真实 loopback HTTP 请求已能响应，并核对全部事件和顺序。`workflow/bridge/control/replay-responsiveness.test.ts` 使用 48 个会话、1500 条积压事件、实际会话存储、健康状态处理和目录查询，在回放过程中发出多次请求；每次必须落在控制接口既有的 3 秒预算内。不能只看最终完成时间或进程退出码，也不能通过增大超时、删减回放内容、跳过事件来通过。
+
+存储回归同时检查外部原子替换、就地修改、删除/重建与瞬时读取失败，防止性能优化隐藏外部更新。daemon 的 `perf.event_loop.stall` 日志记录最大延迟、P99 和利用率；新增阻塞采样测试检查告警与停机清理。上线后仍须验证原会话身份、控制请求延迟和实际输出交付；CI 成功不能替代现场验收。
+
 ## 本地测试的层次
 
 本地测试有四种强度，不应只统称为“单元测试”：
 
-默认 `npm test` 会先按原生测试层隔离 `unit`、`workflow`、`mock-e2e`、`harness`、`local-e2e`；其中 `unit` 和 `mock-e2e` 使用 Node 原生 `--test-shard=1/2` 拆成两个文件 shard，Windows 曾暴露平台悬挂的 `workflow` 进一步拆成四个文件 shard，共十个进程组，并按 `os.availableParallelism()` 限制同时运行数。每组由 `run-tests.js` 创建独立的 HOME、CODELARK_HOME、各 runtime home 和 `TMUX_TMPDIR`，并移除从调用终端继承的 `TMUX`、`TMUX_PANE`；否则 tmux 会优先复用继承的用户 socket，使 `TMUX_TMPDIR` 失效。runner 结束时只终止自己的隔离 tmux server，再删除临时目录。shard 内仍保持 `--test-concurrency=1`，因此不会让同一测试文件或配置目录内部并发，也不会创建、终止用户 tmux session。结束时只打印各组摘要和日志目录；失败组额外打印尾部。需要复现旧串行顺序时使用 `npm run test:serial`；传入 `npm test -- --unit --workflow` 等 layer 参数时默认仍只启动所选单组，也可显式追加 Node 原生 `--test-shard=N/M`（`1 ≤ N ≤ M`）。需要让选定 layer 也走同一隔离分组时使用 `npm test -- --parallel --unit --workflow`；CI 对稳定层和跨平台层使用该入口，并给测试 step 设置 20 分钟上限，避免平台进程永久悬挂。
+默认 `npm test` 会先按原生测试层隔离 `unit`、`workflow`、`mock-e2e`、`harness`、`local-e2e`；其中 `unit` 和 `mock-e2e` 使用 Node 原生 `--test-shard=1/2` 拆成两个文件 shard，Windows 曾暴露平台悬挂的 `workflow` 进一步拆成四个文件 shard，两个较重的 workflow/mock 文件各自独立成组，共十二个进程组，并按 `os.availableParallelism()` 限制同时运行数。每组由 `run-tests.js` 创建独立的 HOME、CODELARK_HOME、各 runtime home 和 `TMUX_TMPDIR`，并移除从调用终端继承的 `TMUX`、`TMUX_PANE`；否则 tmux 会优先复用继承的用户 socket，使 `TMUX_TMPDIR` 失效。runner 结束时只终止自己的隔离 tmux server，再删除临时目录。shard 内仍保持 `--test-concurrency=1`，因此不会让同一测试文件或配置目录内部并发，也不会创建、终止用户 tmux session。结束时只打印各组摘要和日志目录；失败组额外打印尾部。需要复现旧串行顺序时使用 `npm run test:serial`；传入 `npm test -- --unit --workflow` 等 layer 参数时默认仍只启动所选单组，也可显式追加 Node 原生 `--test-shard=N/M`（`1 ≤ N ≤ M`）。需要让选定 layer 也走同一隔离分组时使用 `npm test -- --parallel --unit --workflow`；CI 对稳定层和跨平台层使用该入口，并给测试 step 设置 20 分钟上限，避免平台进程永久悬挂。
+
+真实 CLI 的冷启动时限衡量其启动行为，不应同时承担其他测试分组的构建和 harness 负载。全量入口先独占运行 `local-e2e`，保留原生进程和 readiness 门限，随后并行执行其余分组；这与 CI 将真实 runtime gate 单独串行执行的安排一致。
 
 tmux workflow 的 fake transport 必须通过 `TmuxCore` 的可执行命令注入运行 Node helper，不要在 Windows 上用无扩展名 shebang 或 `.cmd` 去遮蔽真实 `tmux.exe`：`CreateProcess` 的可执行文件搜索语义与 POSIX PATH 不同，这种 fake 会静默落到真实 psmux。真实 psmux/tmux lifecycle 仍由跨平台 CI 的独立 smoke 与 real-tmux workflow 覆盖。
 
@@ -106,6 +114,22 @@ tmux workflow 的 fake transport 必须通过 `TmuxCore` 的可执行命令注�
 测试应按语义边界组织，而不是按单个返回值、单个 enum 值或单个默认值机械拆分。纯逻辑测试可以用一个表驱动或矩阵用例覆盖同一解析器/格式化器的一组等价输入；只有错误路径、兼容格式、外部协议边界、异步状态转换、持久化迁移和用户可见回归应拆成独立用例，方便 fast-fail 定位。
 
 fake 测试也要遵守真实职责边界。`fake tmux` 只模拟 tmux transport：session/pane 存在性、`capture-pane`、`send-keys` 和进程退出；Codex TUI 的 update prompt、permission prompt、delayed-ready、选择后退出或进入正常输入界面由 `fake Codex TUI` 模拟。真实进程 E2E 覆盖 happy path 后，不应保留只重复 happy path 的 fake 断言；但 orphan callback、启动失败、update 后重启、bootstrap 后选择、已有 session 卡在选择页这类真实 E2E 不稳定或不应真实触发的分支仍应保留 fake/workflow 覆盖。
+
+计时窗口测试使用受控时钟验证边界，并等待被测操作实际完成。例如卡片的 30ms 合并窗口，应验证 29ms 时仍未发送、30ms 时只发送最新状态；不能假定真实 `setTimeout(10)` 必然在 30ms 内恢复执行。等待一个异步操作时，也不能只等外层 Promise 而遗漏后台请求。
+
+测试多个流式阶段的先后关系时，让夹具在观察到上一阶段的实际输出后推进下一阶段；不能用 50/100/250ms 的写文件定时器代替“工具开始已送达、hook 已送达、最终 transcript 到达”。原生子进程夹具先发送就绪通知，再计时协议请求，避免把进程调度耗时混入 RPC 超时断言。
+
+读取仍由子进程追加的 JSONL 夹具日志时，只解析以换行符结束的完整记录。文件刚创建但尚未写入，或末尾记录尚未写完，都不代表协议错误；完整记录中的非法 JSON 仍必须报错。
+
+Linux CI 使用与本地相同的完整 `npm test` 入口，先独占运行 local-e2e，再并行运行其余分组；显式开启的真实 CLI 生命周期检查继续单独保留。在线开发机资源不足时，使用同一提交在隔离 CI runner 上的完整验收结果，不能删减测试、放宽产品期限或把本地失败日志标成成功。
+
+真实 Codex 故事显式选择原生 executable 时，Bridge bootstrap 和直接启动 TUI 必须使用同一路径，并在文件结束后恢复继承配置；不能一边检查原生 CLI 的版本，一边让 Bridge 调用 CI 的假 bootstrap 命令。
+
+模拟“已有原生会话”的 workflow 必须给出完整原生身份；切换 runtime 后，应按故事恢复对应身份。专门测试首次创建时使用受控 CLI 子进程，不能让缺失夹具的测试意外调用开发机安装的真实 CLI。 配置表单的模型目录也属于外部依赖；workflow 应在命令执行边界提供受控目录，真实 CLI/登录通信由原生进程测试验证。
+
+模拟应用的命令故事在文件级隔离目录中复用 `scripts/setup-ci-tool-shims.js` 的 Codex bootstrap，与 CI 使用同一契约；真实进程层仍调用实际 CLI。假 tmux 的 `load-buffer` 必须读完标准输入，不能直接退出。另用提前退出的真实子进程验证输入管道关闭时，调用返回可捕获的错误，不产生未处理的 `EPIPE`。
+
+跨平台管道回归按“写入已关闭管道”的语义断言：POSIX 可返回 `EPIPE` / `ECONNRESET`，Windows 可返回 `EOF`。独立 ACP host 的清理必须等到关闭确认、连接断开以及子进程退出；仅收到关闭请求的确认就删除目录，会在 Windows 因日志句柄仍被占用而失败。
 
 long-running 功能不能只测“成功派发 worker”。精炼用户故事至少覆盖：入口及时 ACK；进行态按合理频率刷新；worker 日志明确失败、worker 无完成标记提前退出和超时都进入失败终态；破坏性动作前已经持久化恢复 receipt；成功重启后由新进程消费 receipt，更新原卡或发送 fallback 完成卡。涉及真实安装、stop/start 或平台卡片时，本地 workflow 负责确定性失败矩阵，真实端再完成一次“用户点击 → 进程变化 → 用户身份回读终态”的主路径验收。
 
@@ -261,3 +285,21 @@ npm run real:feishu:e2e -- --list-scenarios
 - 命令密集型真实 E2E 按 runtime 压缩，不默认扩张完整 provider 矩阵；provider 差异只在 SDK/tmux 输出路径和真实风险足够高时增加。
 - `src/__tests__` 下的本地测试要尽量保持隔离 home；任何读取真实 `~/.codelark`、`~/.codex`、`~/.claude` 的测试都应被视为风险。
 - 真实飞书成功证据必须来自自动 gate 和 report，不来自“群里看起来回了消息”的人工观察。
+
+### Cursor 原生 AskQuestion 回归
+
+使用 Node.js 24 运行：
+
+```bash
+node --import tsx --test src/__tests__/e2e/local-process/cursor/cursor-ask-question.e2e.test.ts
+```
+
+需要本机安装 Cursor CLI 和 tmux，不需要 Cursor 登录或真实模型调用。可用 `CODELARK_REAL_CURSOR_E2E_EXECUTABLE` 指定 CLI；`CODELARK_REAL_CURSOR_E2E_KEEP_ARTIFACTS=1` 保留原生数据库、转录、屏幕和收发证据。隔离 fake 后端通过 CLI 官方 endpoint 参数提供模型和 AgentService 协议，原生 CLI 自己处理工具和持久化。
+
+验收覆盖单选、多选、中文自由文本、已有答案覆盖、回调重复、观察器恢复、等待状态以及回答后原任务继续。断言 fake 模型收到精确的原生工具结果、原请求只调用一次，不能仅凭卡片发送成功或 tmux 按键成功报告端到端通过。飞书平台的真实发送、权限和用户回读需另行验证。
+
+Cursor 原生问卷回归还需保持另一个 Codex 的 `thread/resume` 始终不返回，验证当前问卷、答案、原任务完成和结束卡全部正常。问卷卡的长选项只在正文完整出现，下方按钮仅显示编号，回调仍对应原生选项。
+
+`cursor-steer.e2e.test.ts` 通过真实 Cursor CLI 与本地 fake backend 验证运行中追加。模型保持首轮打开，只有收到包含同一 `expected_run_id` 和正确补充文字的 `InjectContextAction` 才输出结果；覆盖正常画面与 1.2 秒旧画面延迟，检查仅一个模型 run、原轮次结束和输入回执。另有回归确保 steer 长时间待确认时不重复 Enter、不将其变成中断。
+
+`cursor-idle-submit.e2e.test.ts` 用真实 CLI 完成首轮后，再经 Bridge 发送第二轮消息，模拟首次 Enter 未被消费及 1.2 秒旧空输入框画面。断言 fake 模型准确收到第二轮、确认前没有 Get、不会重复请求，且结束卡包含第二轮结果；隔离 socket 与 fake 后端均由测试持有，不使用真实聊天做验收。

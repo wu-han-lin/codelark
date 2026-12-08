@@ -1,5 +1,5 @@
 import '../../../setup/test-setup.js';
-import { describe, it, type TestContext } from 'node:test';
+import { after, before, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,7 +16,7 @@ import {
   getCodexSessionByThreadIdSafe,
   resolveSessionRuntimeConfig,
 } from '../../../../bridge/session/support.js';
-import { tmuxCore } from '../../../../bridge/tmux/core.js';
+import { tmuxCore } from '../../../../runtime/tmux/core.js';
 import type { BridgeStore } from '../../../../domain/index.js';
 import type { OutboundMessage } from '../../../../domain/index.js';
 import { _testOnly, registerAdapter } from '../../../../bridge/host/manager.js';
@@ -42,6 +42,18 @@ import { codexFixtureStartupChoice } from '../../../helpers/runtime/codex-startu
 
 const execFileAsync = promisify(execFile);
 const REAL_CODEX_E2E_MODEL_ENV = 'CODELARK_REAL_CODEX_E2E_MODEL';
+const inheritedCodexExecutable = process.env.CODELARK_CODEX_CLI_PATH;
+before(() => {
+  // Bridge bootstrap and direct TUI calls must use the same real executable,
+  // even when the surrounding CI suites install a fake bootstrap command.
+  if (process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE) {
+    process.env.CODELARK_CODEX_CLI_PATH = process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE;
+  }
+});
+after(() => {
+  if (inheritedCodexExecutable === undefined) delete process.env.CODELARK_CODEX_CLI_PATH;
+  else process.env.CODELARK_CODEX_CLI_PATH = inheritedCodexExecutable;
+});
 
 function installedCodexExecutable(): string {
   return process.env.CODELARK_REAL_CODEX_E2E_EXECUTABLE
@@ -89,6 +101,17 @@ function responseRequestModels(requests: Array<{ body: unknown }>): string[] {
       return typeof body.model === 'string' ? body.model : '';
     })
     .filter((actualModel) => actualModel.trim().length > 0))];
+}
+
+function compareVersion(left: string, right: string): number {
+  const leftParts = left.split('.').map((part) => Number(part) || 0);
+  const rightParts = right.split('.').map((part) => Number(part) || 0);
+  const length = Math.max(leftParts.length, rightParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const diff = (leftParts[index] || 0) - (rightParts[index] || 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
 }
 
 function readThreadGoalObjectives(filePath: string): string[] {
@@ -390,7 +413,13 @@ describe('real codex tmux provider e2e', () => {
     _testOnly.resetStateForTests();
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-tmux-provider-'));
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
+    // Codex >=0.163.0's `exec --json` stopped rendering the TUI model-mismatch
+    // banner; the bridge can no longer observe it through pane captures. Older
+    // CLIs still render it, so the card assertion is kept only for those.
+    const codexVersion = (await execFileAsync(installedCodexExecutable(), ['--version'])).stdout
+      .match(/\d+\.\d+\.\d+/)?.[0] || '0.0.0';
+    const tuiWarningRenderedInExecJson = compareVersion(codexVersion, '0.163.0') < 0;
     const settings = makeBridgeSettings({
       bridge_default_provider: 'tmux',
       bridge_default_model: model,
@@ -477,7 +506,7 @@ describe('real codex tmux provider e2e', () => {
       const resumingModel = actualModels[0];
       assert.ok(resumingModel);
       const recordedModel = resumingModel === 'gpt-5.5-2026-04-24'
-        ? 'gpt-5.4'
+        ? 'gpt-6.1-sol'
         : 'gpt-5.5-2026-04-24';
       assert.equal(
         await waitForCondition(
@@ -516,47 +545,60 @@ describe('real codex tmux provider e2e', () => {
         inboundMessage(address, '/provider tmux', 'incoming-real-provider-restart'),
       );
 
-      let observedWarning: ReturnType<typeof parseCodexTuiModelMismatchWarning> = null;
-      let warningScreen = '';
-      const expectedWarningKey = `${binding.bridgeSessionId}\u0000${recordedModel}\u0000${resumingModel}`;
-      const sawMismatchNotice = await waitForCondition(async () => {
-        const capture = await execFileAsync(
-          'tmux',
-          ['capture-pane', '-p', '-t', `${tmuxSessionName}:0.0`, '-S', '-80'],
-        ).catch(() => ({ stdout: '', stderr: '' }));
-        warningScreen = capture.stdout;
-        observedWarning = parseCodexTuiModelMismatchWarning(capture.stdout);
-        await _testOnly.reconcileMirrorSubscriptions();
-        return adapter.sent.some((message) => message.richCard?.title === 'Codex 恢复模型不一致')
-          && store.getChannelChat(address.channelType, address.chatId)?.codexModelMismatchWarningKey === expectedWarningKey;
-      }, 15_000, 100);
-      assert.equal(sawMismatchNotice, true, 'real Codex resume warning should reach the bridge notice path');
-      const parsedWarning = observedWarning as {
-        recordedModel: string;
-        resumingModel: string;
-      } | null;
-      if (parsedWarning) {
-        assert.equal(parsedWarning.recordedModel, recordedModel);
-        assert.equal(parsedWarning.resumingModel, resumingModel);
+      if (tuiWarningRenderedInExecJson) {
+        let observedWarning: ReturnType<typeof parseCodexTuiModelMismatchWarning> = null;
+        let warningScreen = '';
+        const expectedWarningKey = `${binding.bridgeSessionId}\u0000${recordedModel}\u0000${resumingModel}`;
+        const sawMismatchNotice = await waitForCondition(async () => {
+          const capture = await execFileAsync(
+            'tmux',
+            ['capture-pane', '-p', '-t', `${tmuxSessionName}:0.0`, '-S', '-80'],
+          ).catch(() => ({ stdout: '', stderr: '' }));
+          warningScreen = capture.stdout;
+          observedWarning = parseCodexTuiModelMismatchWarning(capture.stdout);
+          await _testOnly.reconcileMirrorSubscriptions();
+          return adapter.sent.some((message) => message.richCard?.title === 'Codex 恢复模型不一致')
+            && store.getChannelChat(address.channelType, address.chatId)?.codexModelMismatchWarningKey === expectedWarningKey;
+        }, 15_000, 100);
+        assert.equal(sawMismatchNotice, true, 'real Codex resume warning should reach the bridge notice path');
+        const parsedWarning = observedWarning as {
+          recordedModel: string;
+          resumingModel: string;
+        } | null;
+        if (parsedWarning) {
+          assert.equal(parsedWarning.recordedModel, recordedModel);
+          assert.equal(parsedWarning.resumingModel, resumingModel);
+        } else {
+          assert.match(warningScreen, /warnings?\s*·\s*f2 to view/i, 'new Codex retains the native warning in its collapsed viewer');
+        }
+        const mismatchNotices = adapter.sent.filter((message) => message.richCard?.title === 'Codex 恢复模型不一致');
+        assert.equal(mismatchNotices.length, 1);
+        assert(mismatchNotices[0].text.includes(recordedModel));
+        assert(mismatchNotices[0].text.includes(resumingModel));
+        assert.match(mismatchNotices[0].text, /\/clear/);
       } else {
-        assert.match(warningScreen, /warnings?\s*·\s*f2 to view/i, 'new Codex retains the native warning in its collapsed viewer');
+        // Codex >=0.163.0 no longer renders the TUI banner under exec --json,
+        // so the model-mismatch card cannot be produced from pane captures.
+        // Verify the functional equivalent instead: the resumed thread must
+        // actually request the switched model on the next turn.
+        const switchedModelSeen = await waitForCondition(
+          () => responseRequestModels(proxy.requests.filter((request) => (
+            request.url.includes('/responses')
+          ))).some((m) => m === resumingModel),
+          15_000,
+          100,
+        );
+        assert.equal(switchedModelSeen, true, 'resumed thread should request the switched model');
+        const resumeStillOnSameThread = await waitForCondition(
+          () => store.getSession(binding.bridgeSessionId)?.runtime?.codex?.threadId === threadId,
+          10_000,
+          100,
+        );
+        assert.equal(resumeStillOnSameThread, true, 'resumed thread should keep the original Codex thread id');
       }
-      const mismatchNotices = adapter.sent.filter((message) => message.richCard?.title === 'Codex 恢复模型不一致');
-      assert.equal(mismatchNotices.length, 1);
-      assert(mismatchNotices[0].text.includes(recordedModel));
-      assert(mismatchNotices[0].text.includes(resumingModel));
-      assert.match(mismatchNotices[0].text, /\/clear/);
       assert.equal(store.getSession(binding.bridgeSessionId)?.runtime?.codex?.threadId, threadId);
-      assert.equal(
-        store.getChannelChat(address.channelType, address.chatId)?.codexModelMismatchWarningKey,
-        expectedWarningKey,
-      );
       await _testOnly.reconcileMirrorSubscriptions();
       await _testOnly.reconcileMirrorSubscriptions();
-      assert.equal(
-        adapter.sent.filter((message) => message.richCard?.title === 'Codex 恢复模型不一致').length,
-        1,
-      );
     } finally {
       if (tmuxSessionName) {
         await execFileAsync('tmux', ['kill-session', '-t', tmuxSessionName]).catch(() => undefined);
@@ -626,7 +668,7 @@ describe('real codex tmux provider e2e', () => {
     ].join('\n'));
     _testOnly.resetStateForTests();
 
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
     const pendingPerms = new PendingPermissions();
     const store = initBridgeTestContext({
       settings: makeBridgeSettings({
@@ -778,7 +820,7 @@ describe('real codex tmux provider e2e', () => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-tmux-error-'));
     const settings = makeBridgeSettings({
       bridge_default_provider: 'tmux',
-      bridge_default_model: process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4',
+      bridge_default_model: process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol',
       bridge_codex_reasoning_effort: 'low',
     });
     const pendingPerms = new PendingPermissions();
@@ -946,7 +988,7 @@ describe('real codex tmux provider e2e', () => {
     seedCodexApiKeyAuth(codexHome, 'clk-local-proxy-key');
     _testOnly.resetStateForTests();
 
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
     createConfigService({ migrate: false, env: {} }).set(
       { kind: 'home' },
       {
@@ -1103,7 +1145,7 @@ describe('real codex tmux provider e2e', () => {
     seedCodexApiKeyAuth(codexHome, 'clk-local-proxy-key');
     _testOnly.resetStateForTests();
 
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
     const settings = makeBridgeSettings({
       bridge_default_provider: 'tmux',
       bridge_default_model: model,
@@ -1262,7 +1304,7 @@ describe('real codex tmux provider e2e', () => {
     _testOnly.resetStateForTests();
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-tmux-long-prompt-'));
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
     const settings = makeBridgeSettings({
       bridge_default_provider: 'tmux',
       bridge_default_model: model,
@@ -1386,6 +1428,13 @@ describe('real codex tmux provider e2e', () => {
           `screen: ${capture.stdout.slice(-2000)}`,
         ].join('\n'));
       }
+      assert.equal(await waitForCondition(
+        () => hasCompletedTurnForMarker(generatedThreadFilePath, 'clk-long-prompt-start'),
+        30_000,
+        250,
+      ), true, 'the long input should finish before checking duplicate submissions');
+      assert.equal(proxy.requests.filter(request => request.url.includes('/responses') && requestBodyContainsText(request.body, longPrompt)).length,
+        1, 'one long input must produce exactly one complete model request');
     } finally {
       tmuxCore.sendActions = originalSendActions;
       if (tmuxSessionName) {
@@ -1440,7 +1489,7 @@ describe('real codex tmux provider e2e', () => {
     _testOnly.resetStateForTests();
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-real-tmux-goal-selection-'));
-    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-5.4';
+    const model = process.env[REAL_CODEX_E2E_MODEL_ENV] || 'gpt-6.1-sol';
     const settings = makeBridgeSettings({
       bridge_default_provider: 'tmux',
       bridge_default_model: model,

@@ -1,5 +1,7 @@
+import { mappedRuntimeSessionId } from './runtime-session.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isSupportedImagePath } from '../../shared/image-path.js';
 
 import { createConfigService } from '../../configuration/service.js';
 import { listBindingsForChat } from '../session/registry.js';
@@ -32,6 +34,7 @@ import {
   getSessionCursorSessionId,
   getSessionKimiSessionId,
   getSessionZcodeSessionId,
+  getSessionDoubaoSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 import type { ChannelChat, InboundMessage, OutboundAttachment, OutboundRichCard } from '../../domain/index.js';
@@ -56,6 +59,7 @@ import {
   resolveCursorRuntimeConfig,
   resolveKimiRuntimeConfig,
   resolveZcodeRuntimeConfig,
+  resolveDoubaoRuntimeConfig,
 } from '../session/support.js';
 import type { RuntimeAgent } from '../../domain/session.js';
 import {
@@ -119,6 +123,7 @@ function runtimeLabel(runtime: RuntimeAgent): string {
   if (runtime === 'kimi') return 'Kimi Code';
   if (runtime === 'cursor') return 'Cursor Agent';
   if (runtime === 'zcode') return 'ZCode';
+  if (runtime === 'doubao') return 'Doubao';
   return 'Codex';
 }
 
@@ -127,11 +132,12 @@ function runtimeIdentityFieldName(runtime: RuntimeAgent): string {
   if (runtime === 'kimi') return 'kimi_session_id';
   if (runtime === 'cursor') return 'cursor_session_id';
   if (runtime === 'zcode') return 'zcode_session_id';
+  if (runtime === 'doubao') return 'doubao_session_id';
   return 'codex_thread_id';
 }
 
 function runtimeIdentityMissingLabel(runtime: RuntimeAgent): string {
-  if (runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode') return `${runtimeLabel(runtime)} session id 未绑定`;
+  if (runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao') return `${runtimeLabel(runtime)} session id 未绑定`;
   return 'Codex thread id 未绑定';
 }
 
@@ -167,6 +173,15 @@ function currentRuntimeFields(
       [currentRuntimeFieldLabel('zcode', 'zcodeDefaultModel'), zcodeConfig.model || 'default'],
       [currentRuntimeFieldLabel('zcode', 'zcodeProvider'), zcodeConfig.provider],
       [currentRuntimeFieldLabel('zcode', 'zcodeMode'), zcodeConfig.mode],
+    ];
+  }
+  if (runtime === 'doubao') {
+    const doubaoConfig = resolveDoubaoRuntimeConfig(session, binding);
+    return [
+      [currentRuntimeFieldLabel('doubao', 'doubaoDefaultModel'), doubaoConfig.model || session.runtime?.doubao?.model || 'default'],
+      [currentRuntimeFieldLabel('doubao', 'doubaoProvider'), doubaoConfig.provider],
+      [currentRuntimeFieldLabel('doubao', 'doubaoMode'), doubaoConfig.mode],
+      [currentRuntimeFieldLabel('doubao', 'doubaoReasoningEffort'), doubaoConfig.reasoningEffort || 'default'],
     ];
   }
   if (runtime === 'claude') {
@@ -273,7 +288,7 @@ function filterHistoryMessagesForRuntime(
   messages: Array<{ role: string; content: string }>,
   runtime: RuntimeAgent | undefined,
 ): Array<{ role: string; content: string }> {
-  if (runtime !== 'claude' && runtime !== 'kimi' && runtime !== 'cursor' && runtime !== 'zcode') return messages;
+  if (runtime !== 'claude' && runtime !== 'kimi' && runtime !== 'cursor' && runtime !== 'zcode' && runtime !== 'doubao') return messages;
   return messages.filter((message) => message.role !== 'user');
 }
 
@@ -349,6 +364,7 @@ export function handleCurrentCommand(options: {
   const kimiSessionId = getSessionKimiSessionId(session) || '';
   const cursorSessionId = getSessionCursorSessionId(session) || '';
   const zcodeSessionId = getSessionZcodeSessionId(session) || '';
+  const doubaoSessionId = getSessionDoubaoSessionId(session) || '';
   const localRuntimeThreadId = activeRuntime === 'kimi'
     ? kimiSessionId
     : activeRuntime === 'claude'
@@ -357,6 +373,8 @@ export function handleCurrentCommand(options: {
         ? cursorSessionId
         : activeRuntime === 'zcode'
           ? zcodeSessionId
+          : activeRuntime === 'doubao'
+            ? doubaoSessionId
         : localCodexThreadId;
   const threadInfo = options.threadDisplay.binding(displayBinding);
   const codexTitle = getSessionCodexTitle(session)
@@ -389,6 +407,10 @@ export function handleCurrentCommand(options: {
         : activeRuntime === 'zcode'
         ? [
           ['zcode_session_id', zcodeSessionId || '-'] as [string, string],
+        ]
+        : activeRuntime === 'doubao'
+        ? [
+          ['doubao_session_id', doubaoSessionId || '-'] as [string, string],
         ]
         : [
           ['codex_title', codexTitle || '-'] as [string, string],
@@ -440,6 +462,7 @@ export function buildCurrentCommandRichCard(options: {
   const kimiSessionId = getSessionKimiSessionId(session) || '';
   const cursorSessionId = getSessionCursorSessionId(session) || '';
   const zcodeSessionId = getSessionZcodeSessionId(session) || '';
+  const doubaoSessionId = getSessionDoubaoSessionId(session) || '';
   const runtimeThreadId = activeRuntime === 'kimi'
     ? kimiSessionId
     : activeRuntime === 'claude'
@@ -448,6 +471,8 @@ export function buildCurrentCommandRichCard(options: {
         ? cursorSessionId
         : activeRuntime === 'zcode'
           ? zcodeSessionId
+          : activeRuntime === 'doubao'
+            ? doubaoSessionId
           : codexThreadId;
   const threadInfo = options.threadDisplay.binding(displayBinding);
   const codexTitle = getSessionCodexTitle(session)
@@ -455,7 +480,7 @@ export function buildCurrentCommandRichCard(options: {
     || '';
   const sessionName = session.name?.trim() ? stripLegacySessionPrefix(session.name) : '';
   const configService = createConfigService({ migrate: false });
-  const configScope = { kind: 'session' as const, sessionId: session.id };
+  const configScope = { kind: 'session' as const, sessionId: commonSection ? session.id : mappedRuntimeSessionId(options.store, binding, configSection) || session.id };
   const runtimeConfig = configService.snapshot(configScope).config;
   const configDefinitions = commonSection
     ? currentSessionCommonSettingDefinitions().filter((definition) => !binding.feishuTopic || definition.key !== 'requireMention')
@@ -480,7 +505,7 @@ export function buildCurrentCommandRichCard(options: {
     placeholder: '选择「自定义」时填写整数',
     defaultValue: windowSelect.selectedCallbackData === 'custom' ? String(runtimeConfig.runtime.codex.contextWindow) : '',
   });
-  const statusColor = session.runtime_status === 'running' || session.runtime_status === 'queued' ? 'yellow' : 'green';
+  const statusColor = session.runtime_status === 'unknown' ? 'grey' : session.runtime_status === 'running' || session.runtime_status === 'queued' ? 'yellow' : 'green';
   const mirrorColor = session.mirror_status === 'watching' ? 'blue' : 'grey';
   const sessionKind = session.session_type === 'draft' ? '临时草稿线程' : '普通会话';
   const runtimeSelect: NonNullable<OutboundRichCard['selects']>[number] = {
@@ -494,6 +519,7 @@ export function buildCurrentCommandRichCard(options: {
       { text: 'Kimi Code', callbackData: buildCommandCallbackData('/current-runtime kimi') },
       { text: 'Cursor Agent', callbackData: buildCommandCallbackData('/current-runtime cursor') },
       { text: 'ZCode', callbackData: buildCommandCallbackData('/current-runtime zcode') },
+      { text: 'Doubao', callbackData: buildCommandCallbackData('/current-runtime doubao') },
     ],
   };
   return {
@@ -557,7 +583,7 @@ export function buildCurrentCommandRichCard(options: {
         ? binding.feishuTopic
           ? '通用配置修改当前话题的对话名称、工作目录和 tmux 展示行数。是否需要 @ 跟随所属群；使用 /require-at on|off 修改整个群的规则。'
           : '通用配置只修改当前会话的对话名称、工作目录、tmux 展示行数和群聊 @bot 要求，不会切换 agent。留空会删除当前会话覆盖。'
-        : `当前分栏只显示 ${runtimeLabel(configSection as RuntimeAgent)} 配置；选择分栏只查看和编辑配置；切换执行 agent 请使用 /runtime。留空或选择“跟随上层配置”会删除当前会话覆盖。`,
+        : `当前分栏只显示 ${runtimeLabel(configSection as RuntimeAgent)} 配置；选择分栏可预览配置；点击保存会采用所选 runtime，切换检查与 /runtime 相同。留空或选择“跟随上层配置”会删除当前会话覆盖。`,
     ],
   };
 }
@@ -760,9 +786,6 @@ export function handleCatCommand(options: {
   }
 }
 
-// Formats accepted by Feishu's image upload API; unsupported formats remain files.
-const IMAGE_FILE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff']);
-
 export async function handleFileCommand(options: {
   adapter: BaseChannelAdapter;
   msg: InboundMessage;
@@ -812,7 +835,7 @@ export async function handleFileCommand(options: {
       return '目标不是文件。';
     }
     const attachment: OutboundAttachment = {
-      kind: IMAGE_FILE_EXTENSIONS.has(path.extname(resolvedPath).toLowerCase()) ? 'image' : 'file',
+      kind: isSupportedImagePath(resolvedPath) ? 'image' : 'file',
       path: resolvedPath,
       name: path.basename(resolvedPath),
     };

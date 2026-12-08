@@ -1,3 +1,4 @@
+import { ensureScheduledTaskReplyTarget } from '../automation/task-reply-target.js';
 /**
  * Bridge Manager — singleton orchestrator for the multi-IM bridge system.
  *
@@ -7,6 +8,7 @@
  * Uses globalThis to survive Next.js HMR in development.
  */
 
+import { readClaudeTmuxSessionId } from '../../runtime/tmux/runtime.js';
 import { sendCursorDesktopMessage } from '../../runtime/cursor/desktop-bridge-client.js';
 import { formatAutomatedInput } from '../../shared/automated-input.js';
 import type {
@@ -15,7 +17,6 @@ import type {
   ChannelChat,
   InboundMessage,
   OutboundRichCard,
-  RuntimeNoticeInfo,
 } from '../../domain/index.js';
 import type { BaseChannelAdapter } from '../../channels/contracts.js';
 import type { BridgeSession, BridgeStore, PermissionLinkRecord } from '../../domain/index.js';
@@ -32,6 +33,7 @@ import * as router from './channel-router.js';
 import * as broker from '../permission/broker.js';
 import { getBridgeContext } from './context.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
+import { BRIDGE_SHUTDOWN_REASON } from '../../runtime/contracts.js';
 import { archiveCodexSession } from '../../runtime/codex/session-index.js';
 import {
   injectPromptIntoClaudePtySession,
@@ -61,6 +63,16 @@ import {
   kimiTmuxSessionName,
 } from '../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
+import { detachCursorAcpHostSessions } from '../../runtime/cursor/acp-provider.js';
+import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
+import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions } from '../../runtime/doubao/acp-provider.js';
+import {
+  detachSharedAcpHostClient,
+  peekSharedAcpHostClient,
+  tryConnectExistingAcpHost,
+} from '../../runtime/acp/host-client.js';
+import { isAcpTurnActiveStatus, type AcpCardCheckpoint } from '../../runtime/acp/host-protocol.js';
+import { archiveDoubaoSession } from '../../runtime/doubao/session-index.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
 import {
   sanitizeInput,
@@ -124,7 +136,7 @@ import {
   type MirrorSuppressionState,
   type MirrorSuppressionStore,
 } from '../mirror/suppression.js';
-import { mirrorReadPosition, type BridgeMirrorSubscription } from '../mirror/subscription-state.js';
+import { mirrorReadPosition, mirrorReplyMessageId, type BridgeMirrorSubscription } from '../mirror/subscription-state.js';
 import { SessionRegistryService } from '../session/registry.js';
 import { migrateCursorDesktopSessionIdentities, resolveCursorTransport } from '../session/cursor-transport.js';
 import {
@@ -173,6 +185,8 @@ import {
   getSessionCursorSessionId,
   getSessionZcodeCwd,
   getSessionZcodeSessionId,
+  getSessionDoubaoCwd,
+  getSessionDoubaoSessionId,
   getSessionActiveRuntime,
   getSessionSystemPrompt,
   getSessionWorkingDirectory,
@@ -192,24 +206,19 @@ import {
   parseCodexTuiSelectionPrompt,
   type CodexTuiSelectionPromptMonitor,
 } from '../../runtime/codex/tmux-provider.js';
-import {
-  findNewCodexTuiDiagnostics,
-  getCodexTuiResumeModelWarning,
-  setCodexTuiResumeModelWarning,
-  parseCodexTuiModelMismatchWarning,
-  parseCodexTuiReconnectSignal,
-  type CodexTuiDiagnostic,
-} from '../../runtime/codex/tui-runtime-signals.js';
+import { setCodexTuiResumeModelWarning } from '../../runtime/codex/tui-runtime-signals.js';
 import {
   cleanupRuntimeTmuxSession,
   tmuxCore,
   waitForCodexResumeTmuxReady,
   waitForRuntimeTmuxReady,
   type TmuxSendAction,
-} from '../tmux/runtime.js';
+} from '../../runtime/tmux/runtime.js';
 import type { TmuxAutoForwardRecoveryPayload } from '../command/codex-tui-selection.js';
 import { prepareCodexAppServerForBinding, codexAppServerTurnOptions, scheduleCodexAppServerView } from '../command/tmux.js';
 import { CodexWriterMigrationError, getCodexAppServerSession, closeCodexAppServerSessions, releaseCodexAppServerSession, getCodexAppServerServiceStatuses } from '../../runtime/codex/app-server-registry.js';
+import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-client.js';
+import { classifyCodexThreadKeyInput, CODEX_THREAD_UNSUPPORTED_KEYS } from '../command/tmux-args.js';
 import { requestCodexDesktopRestart } from '../command/codex-desktop-restart-confirmation.js';
 import { readCodexBackendStatus, type BridgeRuntimeStatus } from '../session/display/codex-backend-status.js';
 import { stopRunningSession } from '../session/stop-running-session.js';
@@ -217,15 +226,18 @@ import {
   observeAppServerRequests, handleAppServerRequestCallback, answerAppServerQuestion,
   closeAppServerRequestObservers, releaseAppServerRequestObserver, hasAppServerQuestion,
 } from '../permission/app-server.js';
+import { reconcileCursorQuestion, handleCursorQuestionCallback, answerCursorQuestionText, hasCursorQuestion, clearCursorQuestions } from '../permission/cursor-questions.js';
+import { answerCursorAcpQuestion, handleCursorAcpQuestionCallback, clearCursorAcpQuestions, hasCursorAcpQuestion } from '../permission/cursor-acp-questions.js';
 import {
   coordinateRuntimeTmuxSelection,
   sendRuntimeTmuxInput,
   transitionRuntimeTmuxInputState,
-} from '../tmux/input-state-machine.js';
+} from '../../runtime/tmux/input-state-machine.js';
 import { buildRuntimeStreamTags } from '../../shared/streaming-metadata.js';
 import { ThreadDisplayService } from '../session/thread-display-resolver.js';
 import {
   runInteractiveMessage,
+  type InteractiveTaskState,
 } from '../turn/interactive/runner.js';
 import {
   resolveInteractiveTurnEnvironment as resolveInteractiveTurnEnvironmentBase,
@@ -280,7 +292,7 @@ import {
   isPendingAttachmentConfirmationReply,
 } from '../command/attachment-confirmations.js';
 import { consumeStartupNoticeTarget } from './startup-notice-target.js';
-import { applyUnifiedTurnStatusNote } from '../turn/unified-turn-state.js';
+import { createCodexTuiDiagnostics } from './codex-tui-diagnostics.js';
 import { resolveInstalledCodelarkVersion } from '../update/installed-version.js';
 import { createDailyVersionChecker } from '../update/version-check.js';
 import {
@@ -330,8 +342,6 @@ const MIRROR_STREAM_STATUS_HEARTBEAT_MS = 5_000;
 const MIRROR_TMUX_SELECTION_PROBE_INTERVAL_MS = 5_000;
 const MIRROR_TMUX_SELECTION_PROBE_FOLLOWUP_WINDOW_MS = 5_000;
 const MIRROR_TMUX_SELECTION_PROBE_FOLLOWUP_INTERVAL_MS = 300;
-const CODEX_TUI_IDLE_CHECKPOINT_HOT_MISSING_RETRY_MS = 5_000;
-const CODEX_TUI_IDLE_CHECKPOINT_COLD_MISSING_RETRY_MS = 60_000;
 const TMUX_AUTO_FORWARD_SELECTION_PROBE_TIMEOUT_MS = 5_000;
 const TMUX_AUTO_FORWARD_SELECTION_PROBE_INTERVAL_MS = 300;
 const TMUX_PROVIDER_EXIT_PROBE_DELAY_MS = 1_500;
@@ -347,10 +357,11 @@ const MIRROR_TURN_BUFFER_TIMEOUT_MS = 10 * 60_000;
 const STARTUP_NOTICE_TITLE = 'Bridge 已启动';
 const STARTUP_NOTICE_CARD_TEMPLATE = 'turquoise';
 const BACKGROUND_INPUT_LIMIT = 64_000;
-// 保存下一次执行的配置不依赖当前任务结束；只有实际切换执行载体才进入执行队列。
+// 配置和切换命令必须立即进入控制通道；运行中是否可切换由命令的确认流程决定。
 const SESSION_SETTINGS_COMMANDS = new Set([
+  '/mkdir-confirm', '/mkdir-cancel',
   '/current-config', '/current-runtime', '/cd', '/cwd', '/model', '/mode', '/yolo',
-  '/sandbox', '/network', '/reasoning', '/require-at', '/whitelist', '/customer', '/tmux-set',
+  '/sandbox', '/network', '/reasoning', '/require-at', '/whitelist', '/customer', '/thread-mode', '/tmux-set',
 ]);
 const SESSION_CONFIG_BARRIER_COMMANDS = new Set([
   '/provider',
@@ -372,32 +383,6 @@ const tmuxSelectionPromptMonitors = new Map<string, CodexTuiSelectionPromptMonit
 const tmuxSelectionPromptLastProbeAt = new Map<string, number>();
 const tmuxSelectionPromptFollowupUntil = new Map<string, number>();
 const pendingTmuxSelectionPromptProbePromises = new Set<Promise<boolean>>();
-interface CodexTuiScreenCheckpoint {
-  screen: string;
-  capturedAtMs: number;
-  claimedTurnKey?: string;
-}
-
-const codexTuiIdleScreenCheckpoints = new Map<string, CodexTuiScreenCheckpoint>();
-const codexTuiTurnScreenBaselines = new Map<string, CodexTuiScreenCheckpoint>();
-const codexTuiIdleScreenMissingCheckedAt = new Map<string, number>();
-
-interface CodexTuiReconnectMonitor {
-  streamKey: string;
-  signalKey: string;
-  appliedNote: string;
-  previousStatusNote: string | null;
-}
-
-const codexTuiReconnectMonitors = new Map<string, CodexTuiReconnectMonitor>();
-const codexTuiModelMismatchNoticesInFlight = new Map<string, string>();
-
-interface CodexTuiPendingTurnDiagnosticMonitor {
-  screen: string;
-  diagnostics: CodexTuiDiagnostic[];
-}
-
-const codexTuiPendingTurnDiagnosticMonitors = new Map<string, CodexTuiPendingTurnDiagnosticMonitor>();
 
 interface TmuxSelectionPromptTarget {
   channelType: string;
@@ -431,17 +416,41 @@ function acceptInputCard(adapter: BaseChannelAdapter, msg: InboundMessage, promp
 function addInboundGetReaction(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
-  reason: 'command_received' | 'tmux_input_actions_completed' | 'app_server_input_accepted' | 'cursor_desktop_input_accepted',
+  reason: 'command_received' | 'tmux_input_actions_completed' | 'app_server_input_accepted' | 'cursor_desktop_input_accepted' | 'runtime_input_accepted',
+  outputStream?: { streamKey: string; requestMessageId?: string },
 ): void {
   const raw = msg.raw as { manualIngress?: unknown } | undefined;
   const syntheticManualIngress = raw?.manualIngress === true || msg.messageId?.startsWith('manual:');
-  if (syntheticManualIngress || !msg.messageId || typeof adapter.addMessageReaction !== 'function') return;
+  if (syntheticManualIngress || !msg.messageId) return;
+  if (reason === 'app_server_input_accepted' || reason === 'tmux_input_actions_completed' || reason === 'runtime_input_accepted') {
+    const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
+    const task = binding ? getState().activeTasks.get(binding.bridgeSessionId) : undefined;
+    const stream = outputStream || (task ? { streamKey: task.streamKey, requestMessageId: task.requestMessageId } : undefined);
+    void adapter.onInputDelivery?.(msg, reason === 'app_server_input_accepted' ? 'accepted' : 'submitted', undefined, stream).catch((error) => {
+      console.warn('[bridge-manager] Input delivery notice failed:', describeUnknownError(error));
+    });
+  }
+  if (typeof adapter.addMessageReaction !== 'function') return;
   void adapter.addMessageReaction(msg.messageId, INBOUND_GET_REACTION).catch((error) => {
     console.warn('[bridge-manager] Failed to add inbound Get reaction:', {
       reason,
       error: describeUnknownError(error),
     });
   });
+}
+
+function rememberCursorInputReplyTarget(msg: InboundMessage, acceptedTask?: InteractiveTaskState | null): void {
+  if (msg.messageId.startsWith('manual:')) return;
+  const store = getBridgeContext().store;
+  const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+  const task = acceptedTask || (binding && getState().activeTasks.get(binding.bridgeSessionId));
+  if (!binding || !task || task.sessionId !== binding.bridgeSessionId
+    || getSessionActiveRuntime(store.getSession(binding.bridgeSessionId)) !== 'cursor') return;
+  if (msg.messageId === task.requestMessageId && task.latestAcceptedMessageId && task.latestAcceptedMessageId !== msg.messageId) return;
+  task.latestAcceptedMessageId = msg.messageId;
+  CURSOR_MIRROR_RUNTIME.updateDirectMirrorReplyTarget(binding.bridgeSessionId, {
+    channelType: msg.address.channelType, chatId: msg.address.chatId, messageId: msg.messageId,
+  }, task.nativeTurnId);
 }
 
 function scheduleTmuxProviderExitProbe(params: {
@@ -496,6 +505,8 @@ async function probeTmuxProviderExitAfterAutoForward(params: {
         ? 'Cursor'
         : runtimeProvider.runtime === 'zcode'
           ? 'ZCode'
+          : runtimeProvider.runtime === 'doubao'
+            ? 'Doubao'
         : 'Codex';
   const elapsedMs = Math.max(0, nowMs - params.startedAtMs);
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(
@@ -787,7 +798,7 @@ function parseMirrorCodexSelectionSessionId(permissionRequestId: string): string
 function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
   if (activeRuntime === 'claude') return resolveEffectiveClaudeProvider(session) === 'tmux';
   return true;
 }
@@ -795,451 +806,8 @@ function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolea
 function sessionSupportsCodexTuiRuntimeSignals(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
   return true;
-}
-
-function assignCodexTuiTurnScreenBaseline(
-  subscription: BridgeMirrorSubscription,
-  turnState: BridgeMirrorTurnState,
-): void {
-  if (codexTuiTurnScreenBaselines.has(turnState.streamKey)) return;
-  const checkpoint = codexTuiIdleScreenCheckpoints.get(subscription.sessionId);
-  if (!checkpoint) return;
-  const turnStartedAtMs = Date.parse(turnState.startedAt);
-  if (!Number.isFinite(turnStartedAtMs) || checkpoint.capturedAtMs >= turnStartedAtMs) return;
-  const turnKey = turnState.turnId || turnState.startedAt;
-  if (checkpoint.claimedTurnKey && checkpoint.claimedTurnKey !== turnKey) return;
-  checkpoint.claimedTurnKey = turnKey;
-  codexTuiTurnScreenBaselines.set(turnState.streamKey, checkpoint);
-}
-
-function assignCodexTuiChainedTurnScreenBaseline(
-  subscription: BridgeMirrorSubscription,
-  checkpoint: CodexTuiScreenCheckpoint,
-  finalizedStreamKey: string,
-): void {
-  const pendingTurn = subscription.pendingTurn;
-  if (!pendingTurn || pendingTurn.streamKey === finalizedStreamKey) return;
-  if (codexTuiTurnScreenBaselines.has(pendingTurn.streamKey)) return;
-  const turnStartedAtMs = Date.parse(pendingTurn.startedAt);
-  if (!Number.isFinite(turnStartedAtMs) || turnStartedAtMs > checkpoint.capturedAtMs) return;
-
-  checkpoint.claimedTurnKey = pendingTurn.turnId || pendingTurn.startedAt;
-  codexTuiTurnScreenBaselines.set(pendingTurn.streamKey, checkpoint);
-  console.log('[bridge-manager] Codex TUI screen handed to chained turn as diagnostic baseline:', {
-    event: 'codex.tui.diagnostic_baseline.handoff',
-    session_id: subscription.sessionId,
-    thread_id: subscription.threadId,
-    finalized_stream_key: finalizedStreamKey,
-    pending_stream_key: pendingTurn.streamKey,
-    captured_at_ms: checkpoint.capturedAtMs,
-    pending_started_at: pendingTurn.startedAt,
-  });
-}
-
-async function captureCodexTuiIdleScreenCheckpoint(
-  subscription: BridgeMirrorSubscription,
-  activeTmuxSessionNames?: ReadonlySet<string>,
-  nowMs = Date.now(),
-): Promise<void> {
-  if (subscription.pendingTurn || subscription.pendingDeliveries.length > 0) return;
-  const existing = codexTuiIdleScreenCheckpoints.get(subscription.sessionId);
-  if (existing && !existing.claimedTurnKey) return;
-  const session = getBridgeContext().store.getSession(subscription.sessionId);
-  if (!session || !sessionSupportsCodexTuiRuntimeSignals(session)) return;
-  const tmuxSessionName = getSessionRuntimeTmuxSessionName(session);
-  if (!tmuxSessionName) return;
-  if (activeTmuxSessionNames && !activeTmuxSessionNames.has(tmuxSessionName)) {
-    codexTuiIdleScreenMissingCheckedAt.set(subscription.sessionId, nowMs);
-    return;
-  }
-  try {
-    const capture = await tmuxCore.capturePane(`${tmuxSessionName}:0.0`, 80);
-    codexTuiIdleScreenMissingCheckedAt.delete(subscription.sessionId);
-    codexTuiIdleScreenCheckpoints.set(subscription.sessionId, {
-      screen: capture.screen,
-      capturedAtMs: nowMs,
-    });
-  } catch (error) {
-    console.warn('[bridge-manager] Codex TUI idle checkpoint capture failed:', {
-      session_id: subscription.sessionId,
-      tmux_session: tmuxSessionName,
-      error: describeUnknownError(error),
-    });
-  }
-}
-
-function shouldAttemptCodexTuiIdleScreenCheckpoint(
-  subscription: BridgeMirrorSubscription,
-  nowMs: number,
-): boolean {
-  if (subscription.pendingTurn || subscription.pendingDeliveries.length > 0) return false;
-  const existing = codexTuiIdleScreenCheckpoints.get(subscription.sessionId);
-  if (existing && !existing.claimedTurnKey) return false;
-  const missingCheckedAt = codexTuiIdleScreenMissingCheckedAt.get(subscription.sessionId) || 0;
-  const retryMs = subscription.activityTier === 'cold'
-    ? CODEX_TUI_IDLE_CHECKPOINT_COLD_MISSING_RETRY_MS
-    : CODEX_TUI_IDLE_CHECKPOINT_HOT_MISSING_RETRY_MS;
-  return nowMs - missingCheckedAt >= retryMs;
-}
-
-function resolveCodexTuiIdleScreenCheckpointTmuxSessionName(
-  subscription: BridgeMirrorSubscription,
-  nowMs: number,
-): string | null {
-  if (!shouldAttemptCodexTuiIdleScreenCheckpoint(subscription, nowMs)) return null;
-  const session = getBridgeContext().store.getSession(subscription.sessionId);
-  if (!session || !sessionSupportsCodexTuiRuntimeSignals(session)) return null;
-  return getSessionRuntimeTmuxSessionName(session) || null;
-}
-
-async function ensureCodexTuiIdleScreenCheckpoints(): Promise<void> {
-  const nowMs = Date.now();
-  const candidates = Array.from(getState().mirrorSubscriptions.values()).flatMap((subscription) => {
-    const tmuxSessionName = resolveCodexTuiIdleScreenCheckpointTmuxSessionName(subscription, nowMs);
-    return tmuxSessionName ? [{ subscription, tmuxSessionName }] : [];
-  });
-  if (candidates.length === 0) return;
-
-  let activeTmuxSessionNames: Set<string>;
-  try {
-    const listed = await tmuxCore.listSessions();
-    activeTmuxSessionNames = new Set(listed.sessions.map((session) => session.name));
-  } catch (error) {
-    for (const { subscription } of candidates) {
-      codexTuiIdleScreenMissingCheckedAt.set(subscription.sessionId, nowMs);
-    }
-    console.warn('[bridge-manager] Unable to list tmux sessions for Codex TUI idle checkpoints:', {
-      error: describeUnknownError(error),
-    });
-    return;
-  }
-
-  await Promise.allSettled(
-    candidates.map(({ subscription }) =>
-      captureCodexTuiIdleScreenCheckpoint(subscription, activeTmuxSessionNames, nowMs),
-    ),
-  );
-}
-
-function observeCodexTuiReconnectStatus(
-  subscription: BridgeMirrorSubscription,
-  screenText: string,
-  nowMs: number,
-): void {
-  const pendingTurn = subscription.pendingTurn;
-  const previous = codexTuiReconnectMonitors.get(subscription.sessionId);
-  if (!pendingTurn) {
-    codexTuiReconnectMonitors.delete(subscription.sessionId);
-    return;
-  }
-
-  const reconnect = parseCodexTuiReconnectSignal(screenText);
-  if (!reconnect) {
-    if (!previous || previous.streamKey !== pendingTurn.streamKey) return;
-    if (pendingTurn.statusNote === previous.appliedNote) {
-      applyUnifiedTurnStatusNote(pendingTurn, previous.previousStatusNote, nowMs);
-      MIRROR_TURN_HOOKS.onStatusProgress?.(subscription, pendingTurn);
-    }
-    codexTuiReconnectMonitors.delete(subscription.sessionId);
-    return;
-  }
-
-  const signalKey = `${reconnect.attempt}/${reconnect.maxAttempts}`;
-  if (previous?.streamKey === pendingTurn.streamKey && previous.signalKey === signalKey) return;
-  const appliedNote = `正在重连 ${signalKey}`;
-  const previousStatusNote = previous?.streamKey === pendingTurn.streamKey
-    ? previous.previousStatusNote
-    : pendingTurn.statusNote;
-  applyUnifiedTurnStatusNote(pendingTurn, appliedNote, nowMs);
-  codexTuiReconnectMonitors.set(subscription.sessionId, {
-    streamKey: pendingTurn.streamKey,
-    signalKey,
-    appliedNote,
-    previousStatusNote,
-  });
-  MIRROR_TURN_HOOKS.onStatusProgress?.(subscription, pendingTurn);
-}
-
-function buildCodexTuiModelMismatchCard(params: {
-  bindingId: string;
-  recordedModel: string;
-  resumingModel: string;
-}): OutboundRichCard {
-  return {
-    title: 'Codex 恢复模型不一致',
-    template: 'orange',
-    updateKey: `codex-model-mismatch:${params.bindingId}`,
-    updateTtlMs: null,
-    sections: [
-      {
-        fields: [
-          ['Session 记录模型', `\`${params.recordedModel}\``],
-          ['当前恢复模型', `\`${params.resumingModel}\``],
-        ],
-      },
-      {
-        markdown: '继续使用可能影响 Codex 表现。建议发送 `/clear` 新建 session。',
-      },
-    ],
-  };
-}
-
-function notifyCodexTuiModelMismatchWarning(
-  subscription: BridgeMirrorSubscription,
-  warning: { recordedModel: string; resumingModel: string },
-): void {
-  const signalKey = `${subscription.sessionId}\u0000${warning.recordedModel}\u0000${warning.resumingModel}`;
-  const { store } = getBridgeContext();
-  const session = store.getSession(subscription.sessionId);
-  const binding = store.getChannelChat(subscription.channelType, subscription.chatId);
-  if (!session || !binding || binding.id !== subscription.bindingId) return;
-  if (binding.bridgeSessionId !== subscription.sessionId) return;
-  if (binding.codexModelMismatchWarningKey === signalKey) return;
-  if (codexTuiModelMismatchNoticesInFlight.get(binding.id) === signalKey) return;
-  const adapter = getState().adapters.get(subscription.channelType);
-  if (!adapter?.isRunning()) return;
-
-  codexTuiModelMismatchNoticesInFlight.set(binding.id, signalKey);
-  const text = [
-    'Codex 恢复模型不一致',
-    '',
-    `Session 记录模型：\`${warning.recordedModel}\``,
-    `当前恢复模型：\`${warning.resumingModel}\``,
-    '',
-    '继续使用可能影响 Codex 表现。建议发送 `/clear` 新建 session。',
-  ].join('\n');
-  const delivery = enqueueBridgeNotice(
-    adapter,
-    { channelType: subscription.channelType, chatId: subscription.chatId },
-    text,
-    {
-      sessionId: subscription.sessionId,
-      audit: true,
-      richCard: buildCodexTuiModelMismatchCard({
-        bindingId: binding.id,
-        ...warning,
-      }),
-    },
-  );
-  void delivery.completion.then((result) => {
-    if (codexTuiModelMismatchNoticesInFlight.get(binding.id) === signalKey) {
-      codexTuiModelMismatchNoticesInFlight.delete(binding.id);
-    }
-    if (!result.ok) {
-      console.warn('[bridge-manager] Codex model mismatch notice delivery failed:', {
-        event: 'codex.tui.model_mismatch.notice_failed',
-        session_id: subscription.sessionId,
-        thread_id: subscription.threadId,
-        error: result.error,
-      });
-      return;
-    }
-    const latestSession = store.getSession(subscription.sessionId);
-    const latestBinding = store.getChannelChat(subscription.channelType, subscription.chatId);
-    if (!latestSession || getSessionCodexThreadId(latestSession) !== subscription.threadId) return;
-    if (!latestBinding || latestBinding.id !== binding.id || latestBinding.bridgeSessionId !== subscription.sessionId) return;
-    store.updateChannelChat(binding.id, { codexModelMismatchWarningKey: signalKey });
-    console.warn('[bridge-manager] Codex resumed with a different model:', {
-      event: 'codex.tui.model_mismatch.notified',
-      session_id: subscription.sessionId,
-      thread_id: subscription.threadId,
-      recorded_model: warning.recordedModel,
-      resuming_model: warning.resumingModel,
-      message_id: result.messageId,
-    });
-  }).catch((error) => {
-    if (codexTuiModelMismatchNoticesInFlight.get(binding.id) === signalKey) {
-      codexTuiModelMismatchNoticesInFlight.delete(binding.id);
-    }
-    console.warn('[bridge-manager] Codex model mismatch notice delivery failed:', {
-      event: 'codex.tui.model_mismatch.notice_failed',
-      session_id: subscription.sessionId,
-      thread_id: subscription.threadId,
-      error: describeUnknownError(error),
-    });
-  });
-}
-
-function observeCodexTuiModelMismatchWarning(
-  subscription: BridgeMirrorSubscription,
-  screenText: string,
-): void {
-  const session = getBridgeContext().store.getSession(subscription.sessionId);
-  const terminal = session && getSessionRuntimeTmuxSessionName(session);
-  const warning = (terminal ? getCodexTuiResumeModelWarning(terminal) : undefined)
-    || parseCodexTuiModelMismatchWarning(screenText);
-  if (!warning) return;
-  const targets = new Map<string, BridgeMirrorSubscription>();
-  for (const candidate of getState().mirrorSubscriptions.values()) {
-    if (candidate.sessionId === subscription.sessionId) {
-      targets.set(candidate.bindingId, candidate);
-    }
-  }
-  if (targets.size === 0) targets.set(subscription.bindingId, subscription);
-  for (const target of targets.values()) {
-    notifyCodexTuiModelMismatchWarning(target, warning);
-  }
-}
-
-function observeCodexTuiPendingTurnDiagnostic(
-  subscription: BridgeMirrorSubscription,
-  screenText: string,
-): void {
-  const pendingTurn = subscription.pendingTurn;
-  if (!pendingTurn) return;
-  const previous = codexTuiPendingTurnDiagnosticMonitors.get(pendingTurn.streamKey);
-  const baseline = codexTuiTurnScreenBaselines.get(pendingTurn.streamKey);
-  const previousScreen = previous?.screen || baseline?.screen;
-  if (!previousScreen) return;
-  const newDiagnostics = findNewCodexTuiDiagnostics(previousScreen, screenText);
-  const diagnostics = [...(previous?.diagnostics || []), ...newDiagnostics];
-  codexTuiPendingTurnDiagnosticMonitors.set(pendingTurn.streamKey, {
-    screen: screenText,
-    diagnostics,
-  });
-  for (const diagnostic of newDiagnostics) {
-    console.warn('[bridge-manager] Codex TUI diagnostic observed while turn is running:', {
-      event: 'codex.tui.diagnostic_observed',
-      session_id: subscription.sessionId,
-      thread_id: subscription.threadId,
-      stream_key: pendingTurn.streamKey,
-      impact: diagnostic.impact,
-      terminal: diagnostic.terminal,
-      error: diagnostic.message,
-    });
-  }
-}
-
-function applyCodexTuiDiagnosticToFinalizedTurn(
-  turn: FinalizedBridgeMirrorTurn,
-  diagnostic: CodexTuiDiagnostic,
-  source: 'running_turn_probe' | 'completed_turn_probe',
-): FinalizedBridgeMirrorTurn['status'] {
-  if (diagnostic.terminal) {
-    turn.errorText ||= diagnostic.message;
-    console.warn('[bridge-manager] Terminal Codex TUI diagnostic applied:', {
-      event: 'codex.tui.terminal_diagnostic_applied',
-      source,
-      stream_key: turn.streamKey,
-      impact: diagnostic.impact,
-      error: diagnostic.message,
-    });
-    return 'error';
-  }
-
-  const notice: RuntimeNoticeInfo = {
-    level: 'error',
-    title: '操作未完成',
-    message: `${diagnostic.message}\n当前任务仍在继续。`,
-    source: 'codex_tui',
-  };
-  turn.runtimeNotices ||= [];
-  if (!turn.runtimeNotices.some((existing) => (
-    existing.level === notice.level
-    && existing.title === notice.title
-    && existing.message === notice.message
-    && existing.source === notice.source
-  ))) {
-    turn.runtimeNotices.push(notice);
-  }
-  console.warn('[bridge-manager] Recoverable Codex TUI diagnostic retained as a body notice:', {
-    event: 'codex.tui.recoverable_diagnostic_applied',
-    source,
-    stream_key: turn.streamKey,
-    impact: diagnostic.impact,
-    error: diagnostic.message,
-  });
-  return turn.status;
-}
-
-function applyCodexTuiDiagnosticsToFinalizedTurn(
-  turn: FinalizedBridgeMirrorTurn,
-  diagnostics: CodexTuiDiagnostic[],
-  source: 'running_turn_probe' | 'completed_turn_probe',
-): FinalizedBridgeMirrorTurn['status'] {
-  let status = turn.status;
-  for (const diagnostic of diagnostics) {
-    const nextStatus = applyCodexTuiDiagnosticToFinalizedTurn(turn, diagnostic, source);
-    if (nextStatus === 'error') status = 'error';
-  }
-  return status;
-}
-
-async function resolveCodexTuiFinalizedTurnStatus(
-  subscription: BridgeMirrorSubscription,
-  turn: FinalizedBridgeMirrorTurn,
-  context: { batchSize: number },
-): Promise<FinalizedBridgeMirrorTurn['status']> {
-  const baseline = codexTuiTurnScreenBaselines.get(turn.streamKey);
-  const observedDiagnostics = codexTuiPendingTurnDiagnosticMonitors.get(turn.streamKey)?.diagnostics || [];
-  codexTuiPendingTurnDiagnosticMonitors.delete(turn.streamKey);
-  codexTuiReconnectMonitors.delete(subscription.sessionId);
-
-  const session = getBridgeContext().store.getSession(subscription.sessionId);
-  if (!session || !sessionSupportsCodexTuiRuntimeSignals(session)) {
-    codexTuiTurnScreenBaselines.delete(turn.streamKey);
-    return turn.status;
-  }
-  const tmuxSessionName = getSessionRuntimeTmuxSessionName(session);
-  if (!tmuxSessionName) {
-    codexTuiTurnScreenBaselines.delete(turn.streamKey);
-    return turn.status;
-  }
-
-  try {
-    const capture = await tmuxCore.capturePane(`${tmuxSessionName}:0.0`, 80);
-    codexTuiTurnScreenBaselines.delete(turn.streamKey);
-    const capturedAtMs = Date.now();
-    const checkpoint: CodexTuiScreenCheckpoint = {
-      screen: capture.screen,
-      capturedAtMs,
-    };
-    codexTuiIdleScreenCheckpoints.set(subscription.sessionId, checkpoint);
-    assignCodexTuiChainedTurnScreenBaseline(subscription, checkpoint, turn.streamKey);
-    if (turn.status === 'completed' && observedDiagnostics.length > 0) {
-      return applyCodexTuiDiagnosticsToFinalizedTurn(turn, observedDiagnostics, 'running_turn_probe');
-    }
-    if (turn.status !== 'completed' || !baseline || context.batchSize !== 1) {
-      if (turn.status === 'completed' && !baseline) {
-        console.log('[bridge-manager] Codex TUI completed-turn error probe skipped without a screen baseline:', {
-          event: 'codex.tui.error_probe.skipped',
-          reason: 'missing_screen_baseline',
-          session_id: subscription.sessionId,
-          thread_id: subscription.threadId,
-          stream_key: turn.streamKey,
-          batch_size: context.batchSize,
-        });
-      }
-      return turn.status;
-    }
-    const currentFileSize = subscription.filePath
-      ? (() => {
-          try {
-            return statSync(subscription.filePath).size;
-          } catch {
-            return null;
-          }
-        })()
-      : null;
-    if (subscription.fileSize === null || currentFileSize !== subscription.fileSize) {
-      return turn.status;
-    }
-    const diagnostics = findNewCodexTuiDiagnostics(baseline.screen, capture.screen);
-    if (diagnostics.length === 0) return turn.status;
-    return applyCodexTuiDiagnosticsToFinalizedTurn(turn, diagnostics, 'completed_turn_probe');
-  } catch (error) {
-    if (turn.status === 'completed' && observedDiagnostics.length > 0) {
-      return applyCodexTuiDiagnosticsToFinalizedTurn(turn, observedDiagnostics, 'running_turn_probe');
-    }
-    console.warn('[bridge-manager] Codex TUI completed-turn error probe failed:', {
-      session_id: subscription.sessionId,
-      tmux_session: tmuxSessionName,
-      error: describeUnknownError(error),
-    });
-    return turn.status;
-  }
 }
 
 async function recoverMirrorTmuxSelectionPromptFromCallback(
@@ -1509,9 +1077,7 @@ async function probeMirrorTmuxSelectionPrompt(subscription: BridgeMirrorSubscrip
     return;
   }
   if (sessionSupportsCodexTuiRuntimeSignals(session)) {
-    observeCodexTuiModelMismatchWarning(subscription, capture.screen);
-    observeCodexTuiReconnectStatus(subscription, capture.screen, nowMs);
-    observeCodexTuiPendingTurnDiagnostic(subscription, capture.screen);
+    CODEX_TUI_DIAGNOSTICS.observeRunningScreen(subscription, capture.screen, nowMs);
   }
   const monitor = getTmuxSelectionPromptMonitor(subscription.sessionId);
   const prompt = observeStableCodexTuiSelectionPrompt(capture.screen, monitor);
@@ -1678,8 +1244,19 @@ async function reconcileClaudeTmuxMirrorAfterAutoForward(
 
   let discoveredNewClaudeSession = false;
   if (!getSessionClaudeSessionId(session)) {
-    const discovered = await waitForClaudeSessionJsonlUpdatedAfter(cwd, startedAtMs);
+    const tmuxSessionName = getSessionRuntimeTmuxSessionName(session);
+    if (!tmuxSessionName) return;
+    const expectedSessionId = await readClaudeTmuxSessionId(tmuxSessionName);
+    const discovered = await waitForClaudeSessionJsonlUpdatedAfter(cwd, startedAtMs, expectedSessionId);
     if (!discovered?.sessionId) return;
+    // The same tmux name may have been recreated while its JSONL was pending.
+    if (await readClaudeTmuxSessionId(tmuxSessionName) !== expectedSessionId) return;
+    // Discovery may outlive /new, a provider switch, or an explicit rebind.
+    const current = store.getSession(sessionId);
+    if (!current || getSessionActiveRuntime(current) !== 'claude'
+      || resolveEffectiveClaudeProvider(current) !== 'tmux'
+      || getSessionRuntimeTmuxSessionName(current) !== tmuxSessionName
+      || getSessionClaudeSessionId(current)) return;
     store.updateSession(sessionId, setSessionClaudeIdentityUpdate(
       discovered.sessionId,
       discovered.cwd || cwd,
@@ -1838,6 +1415,7 @@ function enqueueManualInput(request: ManualInputRequest): boolean {
   if (idempotencyKey && !claimAgentInputReceipt(idempotencyKey)) return false;
   adapter.enqueueManualInboundMessage({
     messageId: idempotencyKey ? `manual:${idempotencyKey}` : `manual:${crypto.randomUUID()}`,
+    outputReplyToMessageId: request.replyToMessageId,
     address: targetAddress,
     text: request.text,
     contextText: formatAgentSourceXml(request.source, target.bridgeSessionId),
@@ -1875,6 +1453,7 @@ export async function sendPlatformMessage(request: PlatformMessageRequest): Prom
   const result = await deliver(adapter, {
     address,
     text: '',
+    replyToMessageId: request.replyToMessageId,
     platformMessage: idempotencyKey && !request.platformMessage.uuid
       ? { ...request.platformMessage, uuid: idempotencyKey }
       : request.platformMessage,
@@ -2107,9 +1686,8 @@ function touchInboundChannelChatActivity(msg: InboundMessage): void {
   const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
   if (!binding) return;
   store.touchChannelChatActivity(binding.id, nowIso());
-  codexTuiIdleScreenMissingCheckedAt.delete(binding.bridgeSessionId);
+  CODEX_TUI_DIAGNOSTICS.markSessionActive(binding.bridgeSessionId);
 }
-
 
 interface BridgeManagerState extends BridgeAdapterRuntimeState, BridgeInteractiveRuntimeState {
   startedAt: string | null;
@@ -2346,14 +1924,20 @@ function getZcodeMirrorState(): BridgeMirrorRuntimeState {
 const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
   getStore: () => getBridgeContext().store,
   nowIso,
-  isExternalThreadActive: (session) => {
+  getExternalThreadActivity: (session) => {
     if (session.runtime?.codex?.appServerEndpoint) {
       const handle = getCodexAppServerSession(session.id);
+      // A configured endpoint is not a native thread. New/temporary chats have
+      // no external work to observe until a thread is created or attached.
+      if (!handle && !getSessionCodexThreadId(session)) return 'idle';
       const snapshot = handle?.lifecycle.snapshot(handle.threadId);
-      return !snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle';
+      if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity === 'unknown' || snapshot.submission) return 'unknown';
+      return snapshot.activity === 'idle' ? 'idle' : 'active';
     }
     const state = getState();
     const runtime = getSessionActiveRuntime(session) || 'codex';
+    // ACP has one bridge-owned executor; it has no external TUI writer to probe.
+    if (runtime === 'cursor' && resolveEffectiveRuntimeProvider(session).provider === 'acp' && resolveCursorTransport(session) !== 'desktop') return 'idle';
     const subscriptions = runtime === 'claude' ? state.claudeMirrorSubscriptions
       : runtime === 'kimi' ? state.kimiMirrorSubscriptions
       : runtime === 'cursor' ? state.cursorMirrorSubscriptions
@@ -2362,8 +1946,16 @@ const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
       : runtime === 'kimi' ? getSessionKimiSessionId(session)
       : runtime === 'cursor' ? getSessionCursorSessionId(session)
       : runtime === 'zcode' ? getSessionZcodeSessionId(session) : getSessionCodexThreadId(session);
-    return [...subscriptions.values()].some((subscription) => subscription.sessionId === session.id
-      && subscription.threadId === threadId && subscription.status === 'watching' && Boolean(subscription.activeMirrorTurnId));
+    if (!threadId) return 'idle';
+    const matching = [...subscriptions.values()].filter(subscription => subscription.sessionId === session.id && subscription.threadId === threadId);
+    if (matching.some(subscription => subscription.status === 'watching' && (subscription.activeMirrorTurnId || subscription.pendingTurn))) return 'active';
+    if (matching.some(subscription => subscription.status === 'watching' && subscription.lastReconciledAt
+      && subscription.cursor.initialized && subscription.fileIdentity && !subscription.consecutiveFailures && !subscription.suspendedUntil)) return 'idle';
+    // A subscription that has not read its native baseline is not evidence of idle.
+    // SDK-only conversations are owned by the direct task and have no external writer.
+    if ((runtime === 'codex' || runtime === 'claude') && !getSessionRuntimeTmuxSessionName(session)
+      && resolveEffectiveRuntimeProvider(session).provider === 'sdk') return 'idle';
+    return 'unknown';
   },
 });
 
@@ -2576,8 +2168,7 @@ function getMirrorStructuredStreamStatusConfig(): {
 function getMirrorThreadTitle(threadId: string, sessionId?: string): string | null {
   const { store } = getBridgeContext();
   const session = sessionId ? store.getSession(sessionId) : null;
-  const codexSession = getCodexSessionByThreadIdSafe(threadId, 'mirror title');
-  if (!session && !codexSession) return null;
+  if (!session && !getCodexSessionByThreadIdSafe(threadId, 'mirror title')) return null;
   return new ThreadDisplayService(store).thread(threadId, sessionId, { stripInternalPrefix: true }).title;
 }
 
@@ -2593,6 +2184,20 @@ function getMirrorAssistantLabel(_threadId: string, sessionId?: string): string 
   return getSessionActiveRuntime(session) || getGlobalRuntimeAgent();
 }
 
+const CODEX_TUI_DIAGNOSTICS = createCodexTuiDiagnostics({
+  getStore: () => getBridgeContext().store,
+  getTmuxCore: () => tmuxCore,
+  supportsRuntimeSignals: sessionSupportsCodexTuiRuntimeSignals,
+  listMirrorSubscriptions: () => getState().mirrorSubscriptions.values(),
+  getRunningAdapter: (channelType) => {
+    const adapter = getState().adapters.get(channelType);
+    return adapter?.isRunning() ? adapter : null;
+  },
+  enqueueNotice: (adapter, address, text, options) => enqueueBridgeNotice(adapter, address, text, options),
+  onStatusProgress: (subscription, turn) => MIRROR_TURN_HOOKS.onStatusProgress?.(subscription, turn),
+  describeError: describeUnknownError,
+});
+
 const MIRROR_FEEDBACK = createMirrorFeedbackController({
   onTurnSettled: async (subscription, turn, messageId) => {
     const adapter = getState().adapters.get(subscription.channelType);
@@ -2605,12 +2210,25 @@ const MIRROR_FEEDBACK = createMirrorFeedbackController({
     });
   },
   getConciseMode: sessionUsesConcise,
+  buildStopCallbackData: (sessionId) => buildCommandCallbackData('/stop', sessionId),
+  getReplyToMessageId: (subscription, turn) => {
+    const protocol = getCodexAppServerSession(subscription.sessionId);
+    if (protocol && turn.turnId) {
+      const target = protocol.lifecycle.replyTarget(protocol.threadId, turn.turnId);
+      return target?.channelType === subscription.channelType && target.chatId === subscription.chatId ? target.messageId : undefined;
+    }
+    const task = getState().activeTasks.get(subscription.sessionId);
+    return mirrorReplyMessageId(subscription, turn.turnId, turn.inputTurnId)
+      || (task?.address.channelType === subscription.channelType && task.address.chatId === subscription.chatId
+        ? task.latestAcceptedMessageId || task.requestMessageId : undefined);
+  },
+  getPendingUserInput: (sessionId) => getBridgeContext().store.getSession(sessionId)?.pending_user_input,
   getAdapter: (channelType) => getState().adapters.get(channelType) || null,
   getThreadTitle: getMirrorThreadTitle,
   getRuntimeTags: getMirrorRuntimeTags,
   getAssistantLabel: getMirrorAssistantLabel,
-  onMirrorTurnStarted: assignCodexTuiTurnScreenBaseline,
-  resolveFinalizedTurnStatus: resolveCodexTuiFinalizedTurnStatus,
+  onMirrorTurnStarted: CODEX_TUI_DIAGNOSTICS.assignTurnScreenBaseline,
+  resolveFinalizedTurnStatus: CODEX_TUI_DIAGNOSTICS.resolveFinalizedTurnStatus,
   getStructuredStreamStatusConfig: getMirrorStructuredStreamStatusConfig,
   nowIso,
   eventBatchLimit: MIRROR_EVENT_BATCH_LIMIT,
@@ -2669,7 +2287,8 @@ function flushTimedOutMirrorTurn(
   subscription: BridgeMirrorSubscription,
   nowMs = Date.now(),
 ): FinalizedBridgeMirrorTurn | null {
-  if (subscription.pendingTurn?.streamStarted) {
+  if (subscription.pendingTurn?.streamStarted
+    || getSessionActiveRuntime(getBridgeContext().store.getSession(subscription.sessionId)) === 'cursor') {
     return null;
   }
   return flushTimedOutMirrorTurnBase(subscription, MIRROR_TURN_BUFFER_TIMEOUT_MS, nowMs);
@@ -2683,7 +2302,10 @@ function consumeBufferedMirrorTurns(
   subscription: BridgeMirrorSubscription,
   nowMs = Date.now(),
 ): FinalizedBridgeMirrorTurn[] {
+  // Cursor timestamps identify the user turn, not each tool's completion.
+  // Wait for its native terminal even before asynchronous card creation ends.
   const timeoutMs = subscription.pendingTurn?.streamStarted
+    || getSessionActiveRuntime(getBridgeContext().store.getSession(subscription.sessionId)) === 'cursor'
     ? Number.POSITIVE_INFINITY
     : MIRROR_TURN_BUFFER_TIMEOUT_MS;
   return consumeBufferedMirrorTurnsBase(subscription, timeoutMs, nowMs, MIRROR_TURN_HOOKS);
@@ -2854,6 +2476,7 @@ const CURSOR_MIRROR_RUNTIME = createMirrorRuntime(getCursorMirrorState, {
   getCodexSessionByThreadIdSafe: () => null,
   hasSessionMirrorSource: (session) => Boolean(
     getSessionActiveRuntime(session) === 'cursor'
+    && resolveCursorTransport(session) === 'desktop'
     && getSessionCursorSessionId(session)
     && (getSessionCursorCwd(session) || getSessionWorkingDirectory(session)),
   ),
@@ -2881,13 +2504,8 @@ const CURSOR_MIRROR_RUNTIME = createMirrorRuntime(getCursorMirrorState, {
   observeSessionHealthRecords: (sessionId, threadId, records) => {
     SESSION_HEALTH_RUNTIME.observeBridgeMirrorRecords(sessionId, threadId, records);
   },
-  routeRuntimeRecords: (runtime, sessionId, threadId, records) => routeRuntimeRecords(
-    sessionId,
-    runtime,
-    threadId,
-    records,
-    TURN_COORDINATOR,
-  ),
+  // Cursor 直接流按原生顺序消费完整历史和终态。后台读取不能抢先结束它，
+  // 否则终态前尚未消费的 steer / 工具记录会落回 mirror 再次输出。
   consumeMirrorRecords,
   flushTimedOutMirrorTurn: (subscription) => flushTimedOutMirrorTurn(subscription),
   hasPendingMirrorWork,
@@ -2959,21 +2577,109 @@ function resetMirrorSessionForInteractiveRun(sessionId: string): void {
   ZCODE_MIRROR_RUNTIME.resetMirrorSessionForInteractiveRun(sessionId);
 }
 
+async function claimDirectMirrorTurn(sessionId: string, threadId: string, turnId: string, completed: boolean): Promise<void> {
+  const task = getState().activeTasks.get(sessionId);
+  if (task) task.nativeTurnId = turnId;
+  const messageId = task?.latestAcceptedMessageId || task?.requestMessageId;
+  const target = task && messageId && !messageId.startsWith('manual:')
+    ? { channelType: task.address.channelType, chatId: task.address.chatId, messageId } : undefined;
+  if (CURSOR_MIRROR_RUNTIME.claimDirectMirrorTurn(sessionId, threadId, turnId, completed, target)) return;
+  await CURSOR_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
+  if (!CURSOR_MIRROR_RUNTIME.claimDirectMirrorTurn(sessionId, threadId, turnId, completed, target)) {
+    throw new Error('Cursor 原生轮次尚未建立输出归属');
+  }
+}
+
+const restoringAppServerBindings = new Set<string>();
+const unrestorableAppServerThreads = new Map<string, string>();
+const appServerRestoreBackoff = new Map<string, { key: string; attempts: number; nextRetryAt: number; lastError: string }>();
+
 async function reconcileMirrorSubscriptions(): Promise<void> {
   const store = getBridgeContext().store;
   let protocolBindings: ChannelChat[] = [];
   try { protocolBindings = store.listChannelChats(); }
   catch (error) { console.warn('[bridge-manager] app-server binding scan:', describeUnknownError(error)); }
+  // Native Cursor questions/output must not await another runtime's thread resume.
+  const cursorWork = Promise.allSettled([
+    ...protocolBindings.map(async (binding) => {
+      const session = store.getSession(binding.bridgeSessionId);
+      const adapter = getState().adapters.get(binding.channelType);
+      if (session && getSessionActiveRuntime(session) === 'cursor' && adapter) {
+        await reconcileCursorQuestion(session, binding, adapter, store);
+      }
+    }),
+    CURSOR_MIRROR_RUNTIME.reconcileMirrorSubscriptions(),
+  ]).then((results) => {
+    for (const result of results) if (result.status === 'rejected') {
+      console.warn('[bridge-manager] Cursor 订阅尚未恢复:', describeUnknownError(result.reason));
+    }
+  });
+  const reconcileNowMs = Date.now();
   for (const binding of protocolBindings) {
     try {
       const session = store.getSession(binding.bridgeSessionId);
+      if (session && getSessionActiveRuntime(session) === 'cursor') continue;
+      if (session?.pending_user_input) store.updateSession(session.id, { pending_user_input: undefined });
       if (!session || (!session.runtime?.codex?.appServerEndpoint && !getCodexAppServerSession(session.id))) continue;
       const adapter = getState().adapters.get(binding.channelType);
       if (!adapter) continue;
-      const protocol = getCodexAppServerSession(session.id) || await prepareCodexAppServerForBinding(store, binding, session, { createIfMissing: false });
+      const protocol = getCodexAppServerSession(session.id);
       if (protocol) {
+        unrestorableAppServerThreads.delete(session.id);
+        appServerRestoreBackoff.delete(session.id);
         observeAppServerRequests(session.id, protocol, adapter, { channelType: binding.channelType, chatId: binding.chatId }, store);
         INTERACTIVE_RUNTIME.syncSessionRuntimeState(session.id);
+      } else if (!restoringAppServerBindings.has(binding.id)) {
+        const threadId = getSessionCodexThreadId(session) || '';
+        const restoreKey = `${session.runtime?.codex?.appServerEndpoint || ''}|${threadId}`;
+        if (threadId && unrestorableAppServerThreads.get(session.id) === threadId) continue;
+        if (unrestorableAppServerThreads.has(session.id) && unrestorableAppServerThreads.get(session.id) !== threadId) {
+          unrestorableAppServerThreads.delete(session.id);
+        }
+        const backoff = appServerRestoreBackoff.get(session.id);
+        if (backoff && backoff.key === restoreKey && reconcileNowMs < backoff.nextRetryAt) continue;
+        if (backoff && backoff.key !== restoreKey) appServerRestoreBackoff.delete(session.id);
+        // Restoring one external thread must never hold every runtime's mirror
+        // poll (including completion delivery). The interactive input path still
+        // awaits readiness; this background observer attaches once it is ready.
+        restoringAppServerBindings.add(binding.id);
+        void prepareCodexAppServerForBinding(store, binding, session, { createIfMissing: false }).then((restored) => {
+          unrestorableAppServerThreads.delete(session.id);
+          appServerRestoreBackoff.delete(session.id);
+          const current = store.getChannelChat(binding.channelType, binding.chatId);
+          const latest = store.getSession(session.id);
+          if (!restored || !getState().running || current?.id !== binding.id
+            || current.bridgeSessionId !== session.id || !latest
+            || getCodexAppServerSession(session.id) !== restored
+            || getState().adapters.get(binding.channelType) !== adapter) return;
+          observeAppServerRequests(session.id, restored, adapter, { channelType: binding.channelType, chatId: binding.chatId }, store);
+          INTERACTIVE_RUNTIME.syncSessionRuntimeState(session.id);
+        }).catch((error) => {
+          const errorText = describeUnknownError(error);
+          if (threadId && isCodexThreadNotFoundError(error)) {
+            unrestorableAppServerThreads.set(session.id, threadId);
+            appServerRestoreBackoff.delete(session.id);
+            console.warn(
+              '[bridge-manager] Codex thread rollout 不存在，停止后台重连（下次发消息或 /p tmux 将自动重建）:',
+              session.id,
+              threadId,
+              errorText,
+            );
+            return;
+          }
+          const prev = appServerRestoreBackoff.get(session.id);
+          const attempts = prev && prev.key === restoreKey ? prev.attempts + 1 : 1;
+          const delayMs = Math.min(60_000, 5_000 * (2 ** (attempts - 1)));
+          appServerRestoreBackoff.set(session.id, {
+            key: restoreKey,
+            attempts,
+            nextRetryAt: Date.now() + delayMs,
+            lastError: errorText,
+          });
+          if (!prev || prev.key !== restoreKey || prev.lastError !== errorText) {
+            console.warn('[bridge-manager] app-server 订阅尚未恢复:', errorText);
+          }
+        }).finally(() => restoringAppServerBindings.delete(binding.id));
       }
     } catch (error) {
       console.warn('[bridge-manager] app-server 订阅尚未恢复:', describeUnknownError(error));
@@ -2982,13 +2688,13 @@ async function reconcileMirrorSubscriptions(): Promise<void> {
   await MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   await CLAUDE_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   await KIMI_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
-  await CURSOR_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
+  await cursorWork;
   await ZCODE_MIRROR_RUNTIME.reconcileMirrorSubscriptions();
   for (const binding of protocolBindings) {
     const adapter = getState().adapters.get(binding.channelType);
     if (adapter?.provider === 'feishu') await retryCompletionNotices(adapter, binding);
   }
-  await ensureCodexTuiIdleScreenCheckpoints();
+  await CODEX_TUI_DIAGNOSTICS.ensureIdleScreenCheckpoints();
   const nowMs = Date.now();
   await Promise.allSettled(
     [
@@ -3003,6 +2709,8 @@ async function reconcileMirrorSubscriptions(): Promise<void> {
 }
 
 function clearMirrorSubscriptions(): void {
+  unrestorableAppServerThreads.clear();
+  appServerRestoreBackoff.clear();
   MIRROR_RUNTIME.clearMirrorSubscriptions();
   CLAUDE_MIRROR_RUNTIME.clearMirrorSubscriptions();
   KIMI_MIRROR_RUNTIME.clearMirrorSubscriptions();
@@ -3016,16 +2724,18 @@ function shouldRouteTerminalAppendInline(msg: InboundMessage): boolean {
   if ((!rawText && !hasAttachments) || msg.channelEvent || msg.callbackData || isBridgeCommandText(rawText)) return false;
   if (isPendingAttachmentConfirmationReply(msg.address, rawText)) return true;
   const currentBinding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
-  if (currentBinding && hasAppServerQuestion(currentBinding.bridgeSessionId)) return true;
+  if (currentBinding && (hasAppServerQuestion(currentBinding.bridgeSessionId) || hasCursorQuestion(currentBinding.bridgeSessionId))) return true;
   const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
   if (!binding || !INTERACTIVE_RUNTIME.getActiveTask(binding.bridgeSessionId)) return false;
   const session = getBridgeContext().store.getSession(binding.bridgeSessionId);
   if (!session) return false;
   if (session.runtime?.codex?.appServerEndpoint) return getCodexAppServerSession(session.id)?.direct === true;
   const runtimeProvider = resolveEffectiveRuntimeProvider(session, binding);
-  // CLI turns own an SDK stream/session lock; only Desktop has native steer.
+  // Only Cursor Desktop has native steer; legacy Cursor CLI/tmux turns own the session lock.
   if (runtimeProvider.runtime === 'cursor' && resolveCursorTransport(session) !== 'desktop') return false;
-  return runtimeProvider.provider === 'tmux' || (!hasAttachments && runtimeProvider.provider === 'pty');
+  return runtimeProvider.provider === 'tmux'
+    || (runtimeProvider.runtime === 'cursor' && resolveCursorTransport(session) === 'desktop')
+    || (!hasAttachments && runtimeProvider.provider === 'pty');
 }
 
 function resolveInboundCommandText(rawText: string): string {
@@ -3049,6 +2759,8 @@ function isHighPriorityControlCommandText(rawText: string): boolean {
 function isHighPriorityControlCallback(callbackData: string): boolean {
   if (
     callbackData.startsWith('app-server-request:')
+    || callbackData.startsWith('cursor-acp-question:')
+    || callbackData.startsWith('cursor-question:')
     ||
     callbackData.startsWith('perm:')
     || callbackData.startsWith('tui-selection-choice:')
@@ -3141,10 +2853,107 @@ function sessionMutatingCallbackLane(callbackData: string): { jobKind: string; s
 }
 
 function shouldBypassSessionLock(msg: InboundMessage): boolean {
-  return isPendingClearConfirmationReply(msg.address, msg.text) || shouldRouteTerminalAppendInline(msg);
+  return Boolean(cursorAcpInputSession(msg)) || Boolean(codexThreadControlForMessage(msg)) || isPendingClearConfirmationReply(msg.address, msg.text) || shouldRouteTerminalAppendInline(msg);
+}
+
+/** ACP input must reach cancellation before waiting on the active turn's lock. */
+function cursorAcpInputSession(msg: InboundMessage): string | undefined {
+  if (msg.callbackData || msg.channelEvent || isBridgeCommandText(msg.text)
+    || (!msg.text.trim() && !msg.attachments?.length)
+    || isPendingClearConfirmationReply(msg.address, msg.text)
+    || isPendingAttachmentConfirmationReply(msg.address, msg.text)) return undefined;
+  const store = getBridgeContext().store;
+  const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+  const session = binding && store.getSession(binding.bridgeSessionId);
+  const effective = resolveEffectiveRuntimeProvider(session, binding);
+  return binding && (
+    (effective.runtime === 'cursor' && effective.provider === 'acp' && resolveCursorTransport(session) !== 'desktop')
+    || (effective.runtime === 'doubao' && effective.provider === 'acp')
+  ) ? binding.bridgeSessionId : undefined;
+}
+
+const pendingCursorAcpInputs = new Map<string, { messages: InboundMessage[]; inputs: InboundMessage[]; completion: Promise<void> }>();
+
+function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string): Promise<void> {
+  const pending = pendingCursorAcpInputs.get(sessionId);
+  if (pending) {
+    if (!pending.inputs.some(input => input.messageId === msg.messageId)) {
+      pending.messages.push(msg);
+      pending.inputs.push(msg);
+      INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+    }
+    return pending.completion;
+  }
+  const entry = { messages: [msg], inputs: [msg], completion: Promise.resolve() };
+  pendingCursorAcpInputs.set(sessionId, entry);
+  INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+  entry.completion = INTERACTIVE_RUNTIME.processWithSessionLock(sessionId, async () => {
+    // Keep one queue owner through every command boundary. A new steer must
+    // cancel whichever batch is running, including a goal continuation/compact.
+    while (entry.messages.length) {
+      const batch = [entry.messages.shift()!];
+      if (!isCursorControlPrompt(toModelPromptText(batch[0]!.text))) {
+        while (entry.messages.length && !isCursorControlPrompt(toModelPromptText(entry.messages[0]!.text))) {
+          batch.push(entry.messages.shift()!);
+        }
+      }
+      const last = batch.at(-1)!;
+      const combined: InboundMessage = batch.length === 1 ? last : {
+        ...last,
+        text: batch.map(input => appendModelContextText(input.text, input.contextText)).join('\n\n'),
+        contextText: undefined,
+        attachments: batch.flatMap(input => input.attachments || []),
+      };
+      await handleMessage(adapter, combined, sessionId, batch);
+    }
+  }, { jobKind: 'interactive-turn:cursor-acp' }).finally(() => {
+    if (pendingCursorAcpInputs.get(sessionId) === entry) pendingCursorAcpInputs.delete(sessionId);
+    for (const input of entry.inputs) if (input.updateId != null) adapter.acknowledgeUpdate?.(input.updateId);
+  });
+  return entry.completion;
+}
+
+function codexThreadControlForMessage(msg: InboundMessage): 'interrupt' | 'unsupported' | undefined {
+  if (msg.channelEvent || msg.callbackData || msg.attachments?.length) return undefined;
+  const store = getBridgeContext().store;
+  const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+  const session = binding && store.getSession(binding.bridgeSessionId);
+  if (resolveEffectiveRuntimeProvider(session, binding).runtime !== 'codex') return undefined;
+  if (isBridgeCommandText(msg.text)) {
+    const { resolvedCommand, args } = splitInboundCommandText(msg.text);
+    if (resolvedCommand !== '/tmux' && resolvedCommand !== '/tmux-key') return undefined;
+    return classifyCodexThreadKeyInput(args) || (resolvedCommand === '/tmux-key' && args.trim() ? 'unsupported' : undefined);
+  }
+  return classifyCodexThreadKeyInput(msg.text);
 }
 
 function adapterImmediateLane(msg: InboundMessage, category: 'channel-event' | 'callback' | 'command' | 'bypass' | 'regular'): AdapterImmediateLane | null {
+  if (cursorAcpInputSession(msg)) {
+    return { laneKey: `control:cursor-acp:${msg.address.channelType}:${msg.address.chatId}:${msg.messageId}`,
+      laneKind: 'control', jobKind: 'control:cursor-acp-input' };
+  }
+  if (category === 'callback' && msg.callbackData?.startsWith('cursor-question:')) {
+    return { laneKey: `control:append:${msg.address.channelType}:${msg.address.chatId}`, laneKind: 'control', jobKind: 'control:cursor-answer', serialize: true };
+  }
+  if (codexThreadControlForMessage(msg)) {
+    return {
+      laneKey: `control:${msg.address.channelType}:${msg.address.chatId}:${msg.messageId || 'thread-control'}`,
+      laneKind: 'control',
+      jobKind: 'control:thread-key',
+    };
+  }
+  const appendBinding = category === 'bypass'
+    ? getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId)
+    : null;
+  const appendSession = appendBinding && getBridgeContext().store.getSession(appendBinding.bridgeSessionId);
+  if (getSessionActiveRuntime(appendSession) === 'cursor' && shouldRouteTerminalAppendInline(msg)) {
+    return {
+      laneKey: `control:append:${msg.address.channelType}:${msg.address.chatId}`,
+      laneKind: 'control',
+      jobKind: 'control:terminal-append',
+      serialize: true,
+    };
+  }
   if (category === 'channel-event') {
     return {
       laneKey: `control:${msg.address.channelType}:${msg.address.chatId}:${msg.messageId || msg.updateId || 'event'}`,
@@ -3193,9 +3002,9 @@ function adapterImmediateLane(msg: InboundMessage, category: 'channel-event' | '
       ? parseCommandCallbackData(msg.callbackData)?.commandText
       : isPendingClearConfirmationReply(msg.address, msg.text) ? '/clear' : undefined;
   if (immediateJobCommandText) {
-    const { resolvedCommand, args } = splitInboundCommandText(immediateJobCommandText);
+    const { resolvedCommand } = splitInboundCommandText(immediateJobCommandText);
     if (SESSION_SETTINGS_COMMANDS.has(resolvedCommand)
-      || (!args && SESSION_CONFIG_BARRIER_COMMANDS.has(resolvedCommand))) {
+      || SESSION_CONFIG_BARRIER_COMMANDS.has(resolvedCommand)) {
       const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
       return {
         laneKey: `job:settings:${binding?.bridgeSessionId || `${msg.address.channelType}:${msg.address.chatId}`}`,
@@ -3208,8 +3017,8 @@ function adapterImmediateLane(msg: InboundMessage, category: 'channel-event' | '
       };
     }
     const clear = resolvedCommand === '/clear' || resolvedCommand === '/clear-cancel';
-    if (clear || (resolvedCommand === '/provider' && args.split(/\s+/)[0]?.toLowerCase() === 'tmux')) {
-      const job = clear ? 'clear' : 'provider-tmux';
+    if (clear) {
+      const job = 'clear';
       return {
         laneKey: `job:${job}:${msg.address.channelType}:${msg.address.chatId}`,
         laneKind: 'job',
@@ -3347,6 +3156,13 @@ export async function start(): Promise<void> {
   // Notify host that bridge is starting (e.g., suppress competing polling)
   lifecycle.onBridgeStart?.();
 
+  // Re-attach any persistent Cursor/Doubao ACP turns that survived a bridge
+  // restart BEFORE starting inbound loops so session locks and activeTasks are
+  // 100% accurate before the first new message or Stop callback arrives.
+  await schedulePersistentAcpTurnReattachments().catch((err) => {
+    console.error('[bridge-manager] Re-attaching persistent ACP turns failed:', describeUnknownError(err));
+  });
+
   // Now start the consumer loops (state.running is already true)
   for (const [, adapter] of state.adapters) {
     if (adapter.isRunning()) {
@@ -3365,6 +3181,9 @@ export async function start(): Promise<void> {
     }
     void INTERACTIVE_RUNTIME.reconcileTerminalSessionRuntimeState().catch((err) => {
       console.error('[bridge-manager] Terminal interactive reconcile failed:', describeUnknownError(err));
+    });
+    void schedulePersistentAcpTurnReattachments(true).catch((err) => {
+      console.error('[bridge-manager] Persistent ACP turn reconcile failed:', describeUnknownError(err));
     });
   }, 5_000);
 
@@ -3422,10 +3241,16 @@ export async function stop(): Promise<void> {
 
   const activeSessionIds = Array.from(state.activeTasks.keys());
   const queuedSessionIds = Array.from(state.queuedCounts.keys());
+  const hadActiveTasks = state.activeTasks.size > 0;
   for (const task of state.activeTasks.values()) {
-    task.abortController.abort();
+    task.abortController.abort(BRIDGE_SHUTDOWN_REASON);
   }
   state.activeTasks.clear();
+  // Give detaching persistent ACP tasks a brief window to flush their latest
+  // Feishu card sequence checkpoint to acp-host before closing the host socket.
+  if (hadActiveTasks && peekSharedAcpHostClient()) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
   stopAllEveryTasks();
   stopAllConditionMonitors();
   stopAllThenTasks();
@@ -3439,9 +3264,14 @@ export async function stop(): Promise<void> {
   }
   clearMirrorSubscriptions();
 
-  // Stop all adapters
+  // Stop all adapters while keeping persistent hosted ACP sessions alive across restarts.
   await closeCodexAppServerSessions();
+  await detachCursorAcpHostSessions();
+  await detachDoubaoAcpHostSessions();
+  detachSharedAcpHostClient();
   closeAppServerRequestObservers();
+  clearCursorQuestions();
+  clearCursorAcpQuestions();
   for (const type of Array.from(state.adapters.keys())) {
     await ADAPTER_RUNTIME.stopAdapterInstance(type);
   }
@@ -3869,6 +3699,10 @@ function formatLifecycleArchiveDetail(result: Awaited<ReturnType<typeof archiveL
       return result.zcodeSessionId
         ? `archived ZCode session ${result.zcodeSessionId.slice(0, 8)}`
         : 'archived ZCode session';
+    case 'doubao_archive':
+      return result.doubaoSessionId
+        ? `archived Doubao session ${result.doubaoSessionId.slice(0, 8)}`
+        : 'archived Doubao session';
     case 'bridge_delete':
       return 'deleted BridgeSession';
     case 'binding_delete':
@@ -4046,14 +3880,16 @@ function stopAllThenTasks(): void {
 function isThenSessionReadyForPrompt(sessionId: string): boolean {
   const session = getBridgeContext().store.getSession(sessionId);
   if (!session) return true;
-  if (session.runtime?.codex?.appServerEndpoint) {
+  if (session.pending_user_input) return false;
+  if (session.runtime?.codex?.appServerEndpoint
+    && (getSessionCodexThreadId(session) || getCodexAppServerSession(sessionId))) {
     const handle = getCodexAppServerSession(sessionId);
     const snapshot = handle?.lifecycle.snapshot(handle.threadId);
-    if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle') return false;
+    if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return false;
   }
   if (INTERACTIVE_RUNTIME.getActiveTask(sessionId)) return false;
   if (INTERACTIVE_RUNTIME.getQueuedCount(sessionId) > 0) return false;
-  if (session.runtime_status === 'running' || session.runtime_status === 'queued') return false;
+  if (session.runtime_status === 'running' || session.runtime_status === 'queued' || session.runtime_status === 'unknown') return false;
   if (session.health_status === 'failed') return false;
   if (session.health_status === 'running_active' || session.health_status === 'waiting_tool') return false;
   return true;
@@ -4065,10 +3901,11 @@ function recordInteractiveHealthEndAndScheduleThen(
   detail?: string,
 ): void {
   const session = getBridgeContext().store.getSession(sessionId);
-  if (session?.runtime?.codex?.appServerEndpoint) {
+  if (session?.runtime?.codex?.appServerEndpoint
+    && (getSessionCodexThreadId(session) || getCodexAppServerSession(sessionId))) {
     const handle = getCodexAppServerSession(sessionId);
     const snapshot = handle?.lifecycle.snapshot(handle.threadId);
-    if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle') return;
+    if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return;
   }
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(sessionId, outcome, detail);
   if (outcome !== 'completed' && outcome !== 'aborted') return;
@@ -4291,10 +4128,20 @@ async function sendAgentMessageToSession(options: {
   const address = agentMessageTaskAddress(options.task);
   const syntheticBinding = buildAgentMessageTaskBinding(options.source, options.task, options.session);
   const prompt = formatAutomatedInput(options.source, options.prompt);
+  let outputReplyToMessageId: string | undefined;
+  try {
+    outputReplyToMessageId = await ensureScheduledTaskReplyTarget({
+      adapter, address, source: options.source, prompt: options.prompt,
+      bridgeSessionId: options.session.id,
+    });
+  } catch (error) {
+    return { ok: false, error: describeUnknownError(error) };
+  }
   const msg: InboundMessage = {
     address,
     text: prompt,
     messageId: options.messageId,
+    outputReplyToMessageId,
     timestamp: Date.now(),
   };
   const effectiveRuntimeProvider = resolveEffectiveRuntimeProvider(options.session, syntheticBinding);
@@ -4305,7 +4152,10 @@ async function sendAgentMessageToSession(options: {
       if (effectiveRuntimeProvider.provider === 'tmux') {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
-        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt }], codexAppServerTurnOptions(syntheticBinding, options.session));
+        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt }],
+          codexAppServerTurnOptions(syntheticBinding, options.session),
+          outputReplyToMessageId ? { channelType: address.channelType, chatId: address.chatId,
+            messageId: outputReplyToMessageId, rootMessageId: outputReplyToMessageId } : undefined);
         void reconcileMirrorSubscriptions().catch((error) => console.warn('[bridge-manager] app-server mirror:', error));
         return { ok: true };
       }
@@ -4315,6 +4165,13 @@ async function sendAgentMessageToSession(options: {
     await handleCommand(adapter, msg, `/tmux ${prompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
+      onTmuxProviderAutoForwarded: () => {
+        if (outputReplyToMessageId && effectiveRuntimeProvider.runtime === 'cursor') {
+          CURSOR_MIRROR_RUNTIME.updateDirectMirrorReplyTarget(options.session.id, {
+            channelType: address.channelType, chatId: address.chatId, messageId: outputReplyToMessageId,
+          });
+        }
+      },
     });
     return { ok: true };
   }
@@ -4327,7 +4184,7 @@ async function sendAgentMessageToSession(options: {
     isCurrentInteractiveTask: (sessionId, taskStateId) => INTERACTIVE_RUNTIME.isCurrentInteractiveTask(sessionId, taskStateId),
     touchInteractiveTask: (sessionId, taskStateId) => INTERACTIVE_RUNTIME.touchInteractiveTask(sessionId, taskStateId),
     recordInteractiveHealthStart: (sessionId, detail) => SESSION_HEALTH_RUNTIME.recordInteractiveStart(sessionId, detail),
-    recordInteractiveHealthProgress: (sessionId, type, detail) => SESSION_HEALTH_RUNTIME.recordInteractiveProgress(sessionId, type, detail),
+    recordInteractiveHealthProgress: (sessionId, type, detail, activityAtMs) => SESSION_HEALTH_RUNTIME.recordInteractiveProgress(sessionId, type, detail, activityAtMs),
     recordInteractiveHealthTool: (sessionId, toolId, toolName, status) => {
       SESSION_HEALTH_RUNTIME.recordToolState(sessionId, toolId, toolName, status);
     },
@@ -4336,12 +4193,19 @@ async function sendAgentMessageToSession(options: {
     },
     recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
     beginMirrorSuppression,
+    claimDirectMirrorTurn,
     abortMirrorSuppression,
     settleMirrorSuppression,
-    releaseInteractiveTask: (sessionId, taskStateId) => INTERACTIVE_RUNTIME.releaseInteractiveTask(sessionId, taskStateId),
+    releaseInteractiveTask: (sessionId, taskStateId) => {
+      if (effectiveRuntimeProvider.runtime === 'cursor' && effectiveRuntimeProvider.provider === 'acp'
+        && INTERACTIVE_RUNTIME.isCurrentInteractiveTask(sessionId, taskStateId)) {
+        clearCursorAcpQuestions(getBridgeContext().store, sessionId);
+      }
+      INTERACTIVE_RUNTIME.releaseInteractiveTask(sessionId, taskStateId);
+    },
     releaseBridgeTurn: (sessionId, taskStateId) => TURN_COORDINATOR.releaseSessionTurn(sessionId, taskStateId),
-    deliverResponse: (targetAdapter, targetAddress, responseText, sessionId, _replyToMessageId, attachments) => (
-      deliverResponse(targetAdapter, targetAddress, responseText, sessionId, undefined, attachments)
+    deliverResponse: (targetAdapter, targetAddress, responseText, sessionId, replyToMessageId, attachments) => (
+      deliverResponse(targetAdapter, targetAddress, responseText, sessionId, outputReplyToMessageId ? replyToMessageId : undefined, attachments)
     ),
     deliverManualInput: sendAgentMessageFromBinding,
     persistCodexThreadUpdate,
@@ -4369,6 +4233,8 @@ async function sendAgentMessageToSession(options: {
     resolveInteractiveTurnDisplayInfo: () => displayService.binding(syntheticBinding, { stripInternalPrefix: true }),
     listInteractiveTurnBindings: (channelType) => getBridgeContext().store.listChannelChats(channelType),
     codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
+    onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+    onHostedAcpTurnAck: ackHostedAcpTurn,
     nowMs: () => Date.now(),
   });
 
@@ -4377,6 +4243,7 @@ async function sendAgentMessageToSession(options: {
 
 function buildAgentMessageTaskBinding(source: 'every' | 'then', task: AgentMessageTask, session: BridgeSession): ChannelChat {
   const timestamp = nowIso();
+  const existingBinding = getBridgeContext().store.getChannelChat(task.channelType, task.chatId);
   return {
     id: `${source}:${task.id}`,
     channelType: task.channelType,
@@ -4385,6 +4252,7 @@ function buildAgentMessageTaskBinding(source: 'every' | 'then', task: AgentMessa
     chatId: task.chatId,
     chatUserId: task.chatUserId,
     bridgeSessionId: session.id,
+    ...(existingBinding?.bridgeSessionId === session.id ? { feishuTopic: existingBinding.feishuTopic } : {}),
     createdAt: task.createdAt || timestamp,
     updatedAt: timestamp,
   };
@@ -4556,6 +4424,10 @@ function createLifecycleSessionRegistry(store: BridgeStore): SessionRegistryServ
         return session ? archiveZcodeSession(session) : false;
       },
     },
+    doubaoThreads: {
+      getThread: () => null,
+      archiveThread: (doubaoSessionId) => archiveDoubaoSession(doubaoSessionId),
+    },
   });
 }
 
@@ -4563,7 +4435,7 @@ async function archiveLifecycleBindingSession(
   store: BridgeStore,
   binding: ChannelChat,
 ): Promise<{
-  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
+  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'doubao_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
   codexThreadId?: string;
   claudeSessionId?: string;
   claudeCwd?: string;
@@ -4573,6 +4445,8 @@ async function archiveLifecycleBindingSession(
   cursorCwd?: string;
   zcodeSessionId?: string;
   zcodeCwd?: string;
+  doubaoSessionId?: string;
+  doubaoCwd?: string;
   deletedBridgeSessionIds: string[];
   tmuxSessionNames: string[];
   tmuxCleanupCommands: string[];
@@ -4602,6 +4476,11 @@ async function archiveLifecycleBindingSession(
   const cursorCwd = activeRuntime === 'cursor' ? getSessionCursorCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
   const zcodeSessionId = activeRuntime === 'zcode' ? getSessionZcodeSessionId(session) || undefined : undefined;
   const zcodeCwd = activeRuntime === 'zcode' ? getSessionZcodeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  const doubaoSessionId = activeRuntime === 'doubao' ? getSessionDoubaoSessionId(session) || undefined : undefined;
+  const doubaoCwd = activeRuntime === 'doubao' ? getSessionDoubaoCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  if (activeRuntime === 'doubao') {
+    await closeDoubaoAcpSession(session.id).catch(() => {});
+  }
   const tmuxCleanup = await cleanupLifecycleTmuxSessions(store, session, {
     codexThreadId,
     claudeSessionId,
@@ -4612,6 +4491,8 @@ async function archiveLifecycleBindingSession(
     cursorCwd,
     zcodeSessionId,
     zcodeCwd,
+    doubaoSessionId,
+    doubaoCwd,
   });
   try {
     if (codexThreadId) {
@@ -4663,6 +4544,16 @@ async function archiveLifecycleBindingSession(
         ...tmuxCleanup,
       };
     }
+    if (doubaoSessionId) {
+      const result = registry.archiveDoubaoThread(doubaoSessionId, doubaoCwd || '');
+      return {
+        action: 'doubao_archive',
+        doubaoSessionId,
+        doubaoCwd,
+        deletedBridgeSessionIds: result.deletedBridgeSessionIds,
+        ...tmuxCleanup,
+      };
+    }
 
     const result = registry.deleteBridgeSession(session.id);
     return {
@@ -4684,6 +4575,8 @@ async function archiveLifecycleBindingSession(
       cursorCwd,
       zcodeSessionId,
       zcodeCwd,
+      doubaoSessionId,
+      doubaoCwd,
       deletedBridgeSessionIds: [session.id],
       ...tmuxCleanup,
       error,
@@ -4704,6 +4597,8 @@ async function cleanupLifecycleTmuxSessions(
     cursorCwd?: string;
     zcodeSessionId?: string;
     zcodeCwd?: string;
+    doubaoSessionId?: string;
+    doubaoCwd?: string;
   },
 ): Promise<{
   tmuxSessionNames: string[];
@@ -4735,6 +4630,10 @@ async function cleanupLifecycleTmuxSessions(
           && getSessionZcodeSessionId(candidate) === identity.zcodeSessionId
           && getSessionZcodeCwd(candidate) === identity.zcodeCwd;
       }
+      if (identity.doubaoSessionId) {
+        return getSessionActiveRuntime(candidate) === 'doubao'
+          && getSessionDoubaoSessionId(candidate) === identity.doubaoSessionId;
+      }
       return candidate.id === session.id;
     });
   const targets = linkedSessions.length > 0 ? linkedSessions : [session];
@@ -4757,7 +4656,7 @@ async function cleanupLifecycleTmuxSessions(
     seen.add(tmuxSessionName);
     tmuxSessionNames.push(tmuxSessionName);
     const cleanup = await cleanupRuntimeTmuxSession({
-      runtime: activeRuntime,
+      runtime: activeRuntime === 'doubao' ? undefined : activeRuntime,
       sessionName: tmuxSessionName,
       ignoreMissing: true,
     });
@@ -4972,8 +4871,43 @@ function buildDoctorPromptMessage(msg: InboundMessage, prompt: string): InboundM
 async function handleMessage(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
+  acpQueuedSessionId?: string,
+  acpInputBatch?: InboundMessage[],
 ): Promise<void> {
   const { store } = getBridgeContext();
+  if ((msg.raw as { manualIngress?: boolean } | undefined)?.manualIngress
+    && !msg.outputReplyToMessageId && !isBridgeCommandText(msg.text) && !msg.callbackData) {
+    const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+    if (binding) {
+      try {
+        const target = await ensureScheduledTaskReplyTarget({ adapter, address: msg.address,
+          bridgeSessionId: binding.bridgeSessionId, source: 'manual', prompt: msg.text,
+        });
+        if (target) msg = { ...msg, outputReplyToMessageId: target };
+      } catch (error) {
+        enqueueBridgeNotice(adapter, msg.address, `未提交输入：${describeUnknownError(error)}`);
+        if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+        return;
+      }
+    }
+  }
+  const acpSessionId = cursorAcpInputSession(msg);
+  if (acpSessionId && getSessionActiveRuntime(store.getSession(acpSessionId)) === 'cursor') {
+    const notice = cursorAcpCommandNotice(toModelPromptText(msg.text));
+    if (notice) {
+      enqueueBridgeNotice(adapter, msg.address, notice, { replyToMessageId: msg.messageId });
+      if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+      return;
+    }
+  }
+  if (acpSessionId) hasCursorAcpQuestion(acpSessionId);
+  if (acpQueuedSessionId && acpSessionId !== acpQueuedSessionId) {
+    enqueueBridgeNotice(adapter, msg.address, '排队期间聊天已切换会话，本条输入尚未提交。', { replyToMessageId: msg.messageId });
+    return;
+  }
+  if (acpSessionId && !acpQueuedSessionId && !store.getSession(acpSessionId)?.pending_user_input) {
+    return enqueueCursorAcpInput(adapter, msg, acpSessionId);
+  }
 
   // Update lastMessageAt for this adapter
   const adapterState = getState();
@@ -4995,12 +4929,15 @@ async function handleMessage(
     ack();
     return;
   }
-  // Check before every callback/command branch, including trusted local ingress.
-  if (msg.callbackData || isBridgeCommandText(msg.text) || msg.text.trim().toLowerCase() === '//clear') {
-    await adapter.prepareControlAuthorization?.(msg.address, msg.callbackData ? undefined : msg.text);
+  // Key aliases carry the same authorization as slash controls, including local ingress.
+  const threadControl = codexThreadControlForMessage(msg);
+  const controlText = threadControl === 'interrupt' ? '/stop' : msg.text;
+  const isControl = Boolean(threadControl || msg.callbackData || isBridgeCommandText(msg.text) || msg.text.trim().toLowerCase() === '//clear');
+  if (isControl) {
+    await adapter.prepareControlAuthorization?.(msg.address, msg.callbackData ? undefined : controlText);
   }
-  const controlAuthorized = adapter.isControlAuthorized?.(msg.address, msg.callbackData ? undefined : msg.text) ?? true;
-  if (!controlAuthorized && (msg.callbackData || isBridgeCommandText(msg.text) || msg.text.trim().toLowerCase() === '//clear')) {
+  const controlAuthorized = adapter.isControlAuthorized?.(msg.address, msg.callbackData ? undefined : controlText) ?? true;
+  if (!controlAuthorized && isControl) {
     enqueueBridgeNotice(adapter, msg.address, '客服模式：只有控制白名单用户（留空时为 bot 创始人）可以执行控制指令。', { replyToMessageId: msg.messageId });
     ack();
     return;
@@ -5009,6 +4946,15 @@ async function handleMessage(
 
   // Handle callback queries (permission buttons and interactive command cards)
   if (msg.callbackData) {
+    const acpReply = await handleCursorAcpQuestionCallback(msg);
+    if (acpReply !== undefined) { enqueueBridgeNotice(adapter, msg.address, acpReply); ack(); return; }
+    if (msg.callbackData.startsWith('cursor-question:')) {
+      const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+      const session = binding && store.getSession(binding.bridgeSessionId);
+      if (binding && session) await reconcileCursorQuestion(session, binding, adapter, store);
+    }
+    const cursorReply = await handleCursorQuestionCallback(msg, store);
+    if (cursorReply !== undefined) { enqueueBridgeNotice(adapter, msg.address, cursorReply); ack(); return; }
     const protocolReply = handleAppServerRequestCallback(msg, store);
     if (protocolReply !== undefined) {
       enqueueBridgeNotice(adapter, msg.address, protocolReply);
@@ -5398,17 +5344,41 @@ async function handleMessage(
     const binding = router.resolve(msg.address);
     const session = store.getSession(binding.bridgeSessionId);
     if (session) {
-      const questionReply = answerAppServerQuestion(msg, session.id, store);
+      if (!threadControl && getSessionActiveRuntime(session) === 'cursor') await reconcileCursorQuestion(session, binding, adapter, store);
+      const questionReply = threadControl ? undefined : (await answerCursorAcpQuestion(msg, session.id, store))
+        ?? (await answerCursorQuestionText(msg, session.id, store)) ?? answerAppServerQuestion(msg, session.id, store);
       if (questionReply !== undefined) {
         enqueueBridgeNotice(adapter, msg.address, questionReply);
+        ack();
+        return;
+      }
+      if (!threadControl && store.getSession(session.id)?.pending_user_input) {
+        enqueueBridgeNotice(adapter, msg.address, 'Cursor 正在等待问卷回答，请用当前问题卡片或 /tmux-screen 查看；此消息尚未作为新任务发送。');
         ack();
         return;
       }
       const effective = resolveEffectiveRuntimeProvider(session, binding);
       if (effective.runtime === 'codex') {
         try {
-          const protocol = await prepareCodexAppServerForBinding(store, binding, session);
+          const protocol = await prepareCodexAppServerForBinding(store, binding, session, {
+            onRecoveredMissingThread: (oldThreadId, newThreadId) => {
+              unrestorableAppServerThreads.delete(session.id);
+              appServerRestoreBackoff.delete(session.id);
+              enqueueBridgeNotice(
+                adapter,
+                msg.address,
+                `原 Codex thread \`${oldThreadId}\` 的本地 rollout 已不存在，已自动新建 thread \`${newThreadId}\` 继续当前对话。`,
+                { replyToMessageId: msg.messageId },
+              );
+            },
+          });
           if (protocol) {
+            if (threadControl) {
+              if (threadControl === 'interrupt') await handleCommand(adapter, msg, '/stop', { scopedBinding: binding });
+              else enqueueBridgeNotice(adapter, msg.address, CODEX_THREAD_UNSUPPORTED_KEYS, { replyToMessageId: msg.messageId });
+              ack();
+              return;
+            }
             observeAppServerRequests(session.id, protocol, adapter, msg.address, store);
             if (effective.provider === 'tmux') {
               void scheduleCodexAppServerView({ store, binding, session, handle: protocol,
@@ -5423,13 +5393,20 @@ async function handleMessage(
               if (hasAttachments && prepared.persistedFileMeta.length !== msg.attachments!.length) {
                 throw new Error('附件保存失败，消息尚未提交，请重试。');
               }
-              const prompt = withInputReceipt(sanitizeInput(appendModelContextText(buildConversationPromptText(
-                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), prepared.persistedFileMeta), msg.contextText)).text, msg);
+              const prompt = withInputReceipt(sanitizeInput(buildConversationPromptText(appendModelContextText(
+                modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), msg.contextText), prepared.persistedFileMeta)).text, msg);
               if (prompt) {
-                await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt },
-                  ...prepared.persistedFileMeta.filter((file) => file.type.startsWith('image/')).map((file) => ({ type: 'localImage' as const, path: file.filePath }))], codexAppServerTurnOptions(binding, session));
+                const replyToMessageId = msg.outputReplyToMessageId
+                  || (msg.messageId.startsWith('manual:') ? undefined : msg.messageId);
+                const turnId = await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt },
+                  ...prepared.persistedFileMeta.filter((file) => file.type.startsWith('image/')).map((file) => ({ type: 'localImage' as const, path: file.filePath }))], codexAppServerTurnOptions(binding, session), replyToMessageId ? {
+                    channelType: msg.address.channelType, chatId: msg.address.chatId, messageId: replyToMessageId,
+                    rootMessageId: msg.outputReplyToMessageId || msg.threadRootMessageId || replyToMessageId,
+                  } : undefined);
                 acceptInputCard(adapter, msg, prompt, session.id);
-                addInboundGetReaction(adapter, msg, 'app_server_input_accepted');
+                addInboundGetReaction(adapter, msg, 'app_server_input_accepted', {
+                  streamKey: buildMirrorStreamKey(session.id, turnId, '', binding.id),
+                });
               }
               void reconcileMirrorSubscriptions().catch((error) => console.warn('[bridge-manager] app-server mirror:', error));
               ack();
@@ -5490,7 +5467,7 @@ async function handleMessage(
         || (tmuxProviderRuntime.runtime === 'kimi'
           ? kimiTmuxSessionName(tmuxProviderSession.id)
           : undefined);
-      if (activeTmuxSessionName) {
+      if (activeTmuxSessionName && tmuxProviderRuntime.runtime !== 'doubao') {
         transitionRuntimeTmuxInputState(
           tmuxProviderRuntime.runtime,
           activeTmuxSessionName,
@@ -5522,10 +5499,7 @@ async function handleMessage(
       ack();
       return;
     }
-    const tmuxModelText = appendModelContextText(
-      prepareTextAttachmentPrompt({ prompt: modelText, files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }),
-      msg.contextText,
-    );
+    const tmuxModelText = prepareTextAttachmentPrompt({ prompt: appendModelContextText(modelText, msg.contextText), files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) });
     const { text, truncated } = sanitizeInput(tmuxModelText);
     if (truncated) {
       console.warn(`[bridge-manager] tmux provider input truncated from ${tmuxModelText.length} to ${text.length} chars for chat ${msg.address.chatId}`);
@@ -5547,6 +5521,8 @@ async function handleMessage(
           tmuxProviderAutoForward: true,
           onTmuxProviderAutoForwarded: () => {
             acceptInputCard(adapter, msg, acceptedPrompt, tmuxProviderBridgeSessionId);
+            // 原生最终输出可能先于输入确认回调，使用提交时持有的任务身份。
+            rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
             // Get means the tmux input actions completed. It does not claim the
             // TUI has created a turn. Adding it is detached from the message lane.
             addInboundGetReaction(adapter, msg, 'tmux_input_actions_completed');
@@ -5621,7 +5597,7 @@ async function handleMessage(
     const threadId = getSessionCursorSessionId(tmuxProviderSession);
     try {
       if (!threadId) throw new Error('当前 Cursor Desktop 会话没有绑定 thread，消息未发送。');
-      const { text } = sanitizeInput(appendModelContextText(prepareTextAttachmentPrompt({ prompt: modelText, files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }), msg.contextText));
+      const { text } = sanitizeInput(prepareTextAttachmentPrompt({ prompt: appendModelContextText(modelText, msg.contextText), files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }));
       const acceptedPrompt = withInputReceipt(text, msg);
       const sent = await sendCursorDesktopMessage(threadId, acceptedPrompt, {
         delivery: 'auto',
@@ -5634,9 +5610,16 @@ async function handleMessage(
       });
       acceptInputCard(adapter, msg, acceptedPrompt, tmuxProviderSession.id);
       addInboundGetReaction(adapter, msg, 'cursor_desktop_input_accepted');
-      if (sent.status === 'queued' || sent.warning) {
-        enqueueBridgeNotice(adapter, msg.address, sent.warning || 'Cursor 未完成 steer，消息已在同一对话排队。', { replyToMessageId: msg.messageId });
-      }
+      if (sent.status !== 'queued') rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
+      void (async () => {
+        const notified = await adapter.onInputDelivery?.(msg, sent.status === 'queued' ? 'queued' : 'accepted', sent.warning, { streamKey: tmuxProviderActiveTask.streamKey, requestMessageId: tmuxProviderActiveTask.requestMessageId }).catch((error) => {
+          console.warn('[bridge-manager] Input delivery notice failed:', describeUnknownError(error));
+          return false;
+        });
+        if (!notified && (sent.status === 'queued' || sent.warning)) {
+          enqueueBridgeNotice(adapter, msg.address, sent.warning || 'Cursor 未完成 steer，消息已在同一对话排队。', { replyToMessageId: msg.messageId });
+        }
+      })();
       store.insertAuditLog({ channelType: adapter.channelType, chatId: msg.address.chatId,
         direction: 'inbound', messageId: msg.messageId,
         summary: `Cursor Desktop append provider=tmux delivery=${sent.actualDelivery} thread=${threadId}` });
@@ -5726,10 +5709,11 @@ async function handleMessage(
   }
 
   // Sanitize general message text before routing to conversation engine
-  const fullModelText = appendModelContextText(
-    modelText,
-    msg.contextText,
-  );
+  const cursorControl = acpSessionId && getSessionActiveRuntime(store.getSession(acpSessionId)) === 'cursor'
+    && isCursorControlPrompt(modelText);
+  const fullModelText = cursorControl
+    ? (isCursorCompactPrompt(modelText) ? modelText : [modelText, msg.contextText?.trim()].filter(Boolean).join('\n\n'))
+    : appendModelContextText(modelText, msg.contextText);
   const { text, truncated } = sanitizeInput(fullModelText);
   if (truncated) {
     console.warn(`[bridge-manager] Input truncated from ${fullModelText.length} to ${text.length} chars for chat ${msg.address.chatId}`);
@@ -5748,13 +5732,19 @@ async function handleMessage(
     const displayService = new ThreadDisplayService(store);
     await runInteractiveMessage(adapter, msg, text, hasAttachments ? msg.attachments : undefined, {
       onTurnSettled: (binding, streamKey, messageId, context) => notifyTurnCompleted(adapter, binding, streamKey, messageId, context),
+      onInputAccepted: () => {
+        const inputBinding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
+        const task = inputBinding && getState().activeTasks.get(inputBinding.bridgeSessionId);
+        if (task?.requestMessageId === msg.messageId && !acpSessionId) rememberCursorInputReplyTarget(msg, task);
+        for (const input of acpInputBatch || [msg]) addInboundGetReaction(adapter, input, 'runtime_input_accepted');
+      },
       registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
       registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
       resetMirrorSessionForInteractiveRun,
       isCurrentInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.isCurrentInteractiveTask(sessionId, taskId),
       touchInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.touchInteractiveTask(sessionId, taskId),
       recordInteractiveHealthStart: (sessionId, detail) => SESSION_HEALTH_RUNTIME.recordInteractiveStart(sessionId, detail),
-      recordInteractiveHealthProgress: (sessionId, type, detail) => SESSION_HEALTH_RUNTIME.recordInteractiveProgress(sessionId, type, detail),
+      recordInteractiveHealthProgress: (sessionId, type, detail, activityAtMs) => SESSION_HEALTH_RUNTIME.recordInteractiveProgress(sessionId, type, detail, activityAtMs),
       recordInteractiveHealthTool: (sessionId, toolId, toolName, status) => {
         SESSION_HEALTH_RUNTIME.recordToolState(sessionId, toolId, toolName, status);
       },
@@ -5763,9 +5753,13 @@ async function handleMessage(
       },
       recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
       beginMirrorSuppression,
+      claimDirectMirrorTurn,
       abortMirrorSuppression,
       settleMirrorSuppression,
-      releaseInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.releaseInteractiveTask(sessionId, taskId),
+      releaseInteractiveTask: (sessionId, taskId) => {
+        if (acpSessionId && INTERACTIVE_RUNTIME.isCurrentInteractiveTask(sessionId, taskId)) clearCursorAcpQuestions(store, sessionId);
+        INTERACTIVE_RUNTIME.releaseInteractiveTask(sessionId, taskId);
+      },
       releaseBridgeTurn: (sessionId, taskId) => TURN_COORDINATOR.releaseSessionTurn(sessionId, taskId),
       deliverResponse,
       deliverManualInput: sendAgentMessageFromBinding,
@@ -5794,9 +5788,166 @@ async function handleMessage(
       resolveInteractiveTurnDisplayInfo: (binding) => displayService.binding(binding, { stripInternalPrefix: true }),
       listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
       codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
+      onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+      onHostedAcpTurnAck: ackHostedAcpTurn,
     });
   } finally {
     ack();
+  }
+}
+
+async function syncHostedAcpCardCheckpoint(turnId: string, card: AcpCardCheckpoint): Promise<void> {
+  const host = peekSharedAcpHostClient();
+  if (!host?.connected) return;
+  await host.updateTurnMeta(turnId, { card }).catch(() => {});
+}
+
+async function ackHostedAcpTurn(turnId: string): Promise<void> {
+  const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+  if (!host?.connected) return;
+  await host.ackTurn(turnId).catch(() => {});
+}
+
+let persistentAcpScan: Promise<void> | null = null;
+const reattachingAcpTurns = new Set<string>();
+
+function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<void> {
+  if (persistentAcpScan) return persistentAcpScan;
+  persistentAcpScan = reattachPersistentAcpTurns(activeOnly).finally(() => { persistentAcpScan = null; });
+  return persistentAcpScan;
+}
+
+async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
+  if (!getState().running) return;
+  if (process.env.CODELARK_ACP_HOST_DISABLE === '1') return;
+  const host = await tryConnectExistingAcpHost();
+  if (!host?.connected) return;
+  const unackedTurns = await host.listUnackedTurns().catch(() => []);
+  if (unackedTurns.length === 0) return;
+
+  const state = getState();
+  if (!state.running) return;
+  const { store } = getBridgeContext();
+  const displayService = new ThreadDisplayService(store);
+
+  for (const turn of unackedTurns) {
+    // Terminal delivery is adopted at startup only. Periodic recovery must not
+    // race a normal turn's pending final card delivery and acknowledgement.
+    if (activeOnly && !isAcpTurnActiveStatus(turn.status)) continue;
+    if (reattachingAcpTurns.has(turn.turnId) || state.activeTasks.has(turn.bridgeSessionId)) continue;
+    const binding = (turn.meta.channelType && turn.meta.chatId
+      ? store.getChannelChat(turn.meta.channelType, turn.meta.chatId)
+      : undefined)
+      || store.listChannelChats().find((item) => item.bridgeSessionId === turn.bridgeSessionId);
+    const adapter = binding ? state.adapters.get(binding.channelType) : undefined;
+    if (!binding || !adapter || !adapter.isRunning()) {
+      console.warn('[bridge-manager] Skipping persistent ACP turn re-attach (missing binding or adapter):', {
+        turnId: turn.turnId,
+        runtime: turn.runtime,
+        bridgeSessionId: turn.bridgeSessionId,
+        status: turn.status,
+      });
+      if (turn.status !== 'running' && turn.status !== 'waiting_permission' && turn.status !== 'cancelling') {
+        await host.ackTurn(turn.turnId).catch(() => {});
+      }
+      continue;
+    }
+
+    const requestMessageId = turn.meta.requestMessageId || `reattach:${turn.turnId}`;
+    const syntheticMsg: InboundMessage = {
+      messageId: requestMessageId,
+      address: {
+        channelType: binding.channelType,
+        chatId: binding.chatId,
+      },
+      text: turn.meta.userText || '',
+      timestamp: turn.startedAt,
+      ...(turn.meta.requestMessageId ? { outputReplyToMessageId: turn.meta.requestMessageId } : {}),
+    };
+
+    console.log('[bridge-manager] Re-attaching persistent ACP turn after bridge startup:', {
+      turnId: turn.turnId,
+      runtime: turn.runtime,
+      status: turn.status,
+      bridgeSessionId: binding.bridgeSessionId,
+      chatId: binding.chatId,
+      cardId: turn.meta.card?.cardId || null,
+      lastSeq: turn.lastSeq,
+    });
+
+    reattachingAcpTurns.add(turn.turnId);
+    const jobPromise = INTERACTIVE_RUNTIME.processWithSessionLock(
+      binding.bridgeSessionId,
+      async () => {
+        await runInteractiveMessage(adapter, syntheticMsg, syntheticMsg.text, undefined, {
+          registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
+          registerBridgeTurn: (activeTurn) => TURN_COORDINATOR.registerInteractiveTurn(activeTurn),
+          resetMirrorSessionForInteractiveRun,
+          isCurrentInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.isCurrentInteractiveTask(sessionId, taskId),
+          touchInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.touchInteractiveTask(sessionId, taskId),
+          recordInteractiveHealthStart: (sessionId, detail) => SESSION_HEALTH_RUNTIME.recordInteractiveStart(sessionId, detail),
+          recordInteractiveHealthProgress: (sessionId, type, detail, activityAtMs) => SESSION_HEALTH_RUNTIME.recordInteractiveProgress(sessionId, type, detail, activityAtMs),
+          recordInteractiveHealthTool: (sessionId, toolId, toolName, status) => {
+            SESSION_HEALTH_RUNTIME.recordToolState(sessionId, toolId, toolName, status);
+          },
+          recordInteractiveStreamUiSnapshot: (sessionId, snapshot) => {
+            SESSION_HEALTH_RUNTIME.recordStructuredStreamUi(sessionId, snapshot);
+          },
+          recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
+          beginMirrorSuppression,
+          claimDirectMirrorTurn,
+          abortMirrorSuppression,
+          settleMirrorSuppression,
+          releaseInteractiveTask: (sessionId, taskId) => INTERACTIVE_RUNTIME.releaseInteractiveTask(sessionId, taskId),
+          releaseBridgeTurn: (sessionId, taskId) => TURN_COORDINATOR.releaseSessionTurn(sessionId, taskId),
+          deliverResponse,
+          deliverManualInput: sendAgentMessageFromBinding,
+          persistCodexThreadUpdate,
+          reconcileMirrorSubscriptions,
+          resolveSdkConversationRuntime: () => ({
+            store: getBridgeContext().store,
+            llm: getBridgeContext().llm,
+            consumeSseEvents,
+            normalizeSandboxMode,
+            normalizeReasoningEffort,
+          }),
+          resolveInteractiveTurnEnvironment: (targetAddress, targetMessageId) => resolveInteractiveTurnEnvironmentBase(
+            targetAddress,
+            targetMessageId,
+            {
+              resolveBinding: () => binding,
+              getBridgeSession: (sessionId) => store.getSession(sessionId),
+              codexThreadExists: (threadId) => Boolean(getCodexSessionByThreadIdSafe(threadId, 'acp reattach turn classify')),
+            },
+          ),
+          resolveInteractiveTurnRuntimeSettings: (channelType) => resolveInteractiveTurnRuntimeSettings(
+            channelType,
+            (key) => store.getSetting(key),
+          ),
+          forwardPermissionRequest: broker.forwardPermissionRequest,
+          buildStopCallbackData: (sessionId) => buildCommandCallbackData('/stop', sessionId),
+          resolveInteractiveTurnDisplayInfo: (targetBinding) => displayService.binding(targetBinding, { stripInternalPrefix: true }),
+          listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
+          codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
+          onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+          onHostedAcpTurnAck: ackHostedAcpTurn,
+          reattachAcpTurn: {
+            turnId: turn.turnId,
+            ...(turn.meta.card ? { card: turn.meta.card, streamKey: turn.meta.card.streamKey } : {}),
+          },
+        });
+      },
+      { jobKind: `interactive-turn:${turn.runtime}-acp-reattach` },
+    );
+
+    void jobPromise.catch((error) => {
+      console.error('[bridge-manager] Re-attached persistent ACP turn failed:', {
+        turnId: turn.turnId,
+        runtime: turn.runtime,
+        bridgeSessionId: binding.bridgeSessionId,
+        error: describeUnknownError(error),
+      });
+    }).finally(() => { reattachingAcpTurns.delete(turn.turnId); });
   }
 }
 
@@ -5916,6 +6067,8 @@ function resetStateForTests(): void {
   ADAPTER_RUNTIME.clearWarningCache();
   state.loopAborts.clear();
   state.activeTasks.clear();
+  pendingCursorAcpInputs.clear();
+  clearCursorAcpQuestions();
   stopAllEveryTasks();
   stopAllConditionMonitors();
   stopAllThenTasks();
@@ -5929,12 +6082,7 @@ function resetStateForTests(): void {
   tmuxSelectionPromptLastProbeAt.clear();
   tmuxSelectionPromptFollowupUntil.clear();
   pendingTmuxSelectionPromptProbePromises.clear();
-  codexTuiIdleScreenCheckpoints.clear();
-  codexTuiTurnScreenBaselines.clear();
-  codexTuiIdleScreenMissingCheckedAt.clear();
-  codexTuiReconnectMonitors.clear();
-  codexTuiModelMismatchNoticesInFlight.clear();
-  codexTuiPendingTurnDiagnosticMonitors.clear();
+  CODEX_TUI_DIAGNOSTICS.reset();
   state.everyTaskSelections.clear();
   state.thenTaskSelections.clear();
   state.thenTaskTimers.clear();
@@ -5985,6 +6133,7 @@ function resetStateForTests(): void {
 // without wiring up the full adapter loop.
 /** @internal */
 export const _testOnly = {
+  schedulePersistentAcpTurnReattachments,
   handleMessage: async (adapter: BaseChannelAdapter, msg: InboundMessage): Promise<void> => {
     await handleMessage(adapter, msg);
     await _testOnlyWaitForDeliveryQueuesForTests(adapter);
@@ -6022,11 +6171,11 @@ export const _testOnly = {
   deliverMirrorTurns,
   flushTimedOutMirrorTurn,
   refreshMirrorStreamingStatus,
-  captureCodexTuiIdleScreenCheckpoint,
-  ensureCodexTuiIdleScreenCheckpoints,
-  assignCodexTuiTurnScreenBaseline,
-  observeCodexTuiPendingTurnDiagnostic,
-  resolveCodexTuiFinalizedTurnStatus,
+  captureCodexTuiIdleScreenCheckpoint: CODEX_TUI_DIAGNOSTICS.captureIdleScreenCheckpoint,
+  ensureCodexTuiIdleScreenCheckpoints: CODEX_TUI_DIAGNOSTICS.ensureIdleScreenCheckpoints,
+  assignCodexTuiTurnScreenBaseline: CODEX_TUI_DIAGNOSTICS.assignTurnScreenBaseline,
+  observeCodexTuiPendingTurnDiagnostic: CODEX_TUI_DIAGNOSTICS.observePendingTurnDiagnostic,
+  resolveCodexTuiFinalizedTurnStatus: CODEX_TUI_DIAGNOSTICS.resolveFinalizedTurnStatus,
   filterSuppressedMirrorRecords,
   isMirrorSuppressed,
   reconcileTerminalSessionRuntimeState: () => INTERACTIVE_RUNTIME.reconcileTerminalSessionRuntimeState(),

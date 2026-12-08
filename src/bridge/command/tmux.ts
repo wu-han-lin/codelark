@@ -9,10 +9,13 @@ import { buildCommandFields } from './presentation.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
 import { formatLocalClockTime } from '../../shared/date-time.js';
 import { sanitizeInput } from '../../shared/security/validators.js';
-import { prepareCodexAppServerSession, type CodexAppServerSession } from '../../runtime/codex/app-server-registry.js';
+import { prepareCodexAppServerSession, releaseCodexAppServerSession, type CodexAppServerSession } from '../../runtime/codex/app-server-registry.js';
+import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-client.js';
 import { appServerTurnOptions } from '../../runtime/codex/app-server-provider.js';
 import {
   claudeTmuxSessionName,
+  readClaudeTmuxSessionId,
+  ClaudeTmuxSessionIdentityError,
   cleanupRuntimeTmuxSession,
   codexTmuxSessionName,
   attachTmuxSession,
@@ -33,7 +36,7 @@ import {
   type StartCodexResumeTmuxSessionParams,
   type TmuxSendAction,
   type TmuxSessionInfo,
-} from '../tmux/runtime.js';
+} from '../../runtime/tmux/runtime.js';
 import {
   resolveClaudeRuntimeConfig,
   resolveEffectiveRuntimeProvider,
@@ -46,6 +49,11 @@ import {
   resolveSessionRuntimeConfig,
 } from '../session/support.js';
 import { getCodexThreadId } from '../turn/turn-classifier.js';
+import { projectCodexBackendStatus } from '../session/display/codex-backend-status.js';
+import { getClaudeSessionJsonlById } from '../../runtime/claude/session-jsonl.js';
+import { hasClaudePtyInputPrompt } from '../../runtime/claude/pty-provider.js';
+import { compactTerminalScreenText } from '../../runtime/tui-screen.js';
+import { tmuxCore } from '../../runtime/tmux/core.js';
 import {
   getSessionActiveRuntime,
   getSessionClaudeSessionId,
@@ -66,12 +74,16 @@ import {
 import {
   ensureKimiTmuxInputSession,
   kimiTmuxSessionName,
+  resolveKimiDeferredSession,
   retryKimiSubmitIfNoActivity,
   sendKimiTmuxExplicitSteer,
   syncKimiTmuxTurnStateFromSession,
 } from '../../runtime/kimi/tmux-provider.js';
 import {
   ensureCursorTmuxInputSession,
+  prepareCursorInputConfirmation,
+  pasteCursorPromptAndSubmit,
+  waitForCursorInputSubmitted,
 } from '../../runtime/cursor/tmux-provider.js';
 import { listCursorDesktopThreads } from '../../runtime/cursor/desktop-bridge-client.js';
 import { inspectCursorDesktopHookActivity } from '../../runtime/cursor/desktop-diagnostics.js';
@@ -88,6 +100,8 @@ import {
 } from './runtime-settings.js';
 import {
   DEFAULT_CAPTURE_LINES,
+  classifyCodexThreadKeyInput,
+  CODEX_THREAD_UNSUPPORTED_KEYS,
   isPureSpecialKeySyntax,
   normalizeCaptureLines,
   parseTmuxKeySequence,
@@ -99,9 +113,10 @@ import {
 import type { CodexTuiSelectionPromptChoice } from '../../runtime/codex/tmux-provider.js';
 import {
   inspectRuntimeTmuxInput,
+  transitionRuntimeTmuxInputState,
   resolveRuntimeTmuxSteerOperation,
   sendRuntimeTmuxInput,
-} from '../tmux/input-state-machine.js';
+} from '../../runtime/tmux/input-state-machine.js';
 export {
   buildCodexResumeTmuxCommand,
   captureTmuxScreen,
@@ -114,7 +129,7 @@ export {
   sendTmuxInterrupt,
   startCodexResumeTmuxSession,
   type StartCodexResumeTmuxSessionParams,
-} from '../tmux/runtime.js';
+} from '../../runtime/tmux/runtime.js';
 
 const SEND_ACTION_DELAY_MS = 500;
 const CAPTURE_AFTER_SEND_DELAY_MS = 250;
@@ -148,36 +163,62 @@ export async function prepareCodexAppServerForBinding(
   store: BridgeStore,
   binding: ChannelChat,
   session: BridgeSession,
-  options: { createIfMissing?: boolean } = {},
+  options: {
+    createIfMissing?: boolean;
+    onRecoveredMissingThread?: (oldThreadId: string, newThreadId: string) => void | Promise<void>;
+  } = {},
 ) {
   if ((getSessionActiveRuntime(session) || 'codex') !== 'codex') return undefined;
   const threadId = getCodexThreadId(session, binding);
   const config = resolveSessionRuntimeConfig(binding, session);
-  const prepared = await prepareCodexAppServerSession({
+  const baseParams = {
     sessionId: session.id,
     createIfMissing: options.createIfMissing,
-    threadId,
     endpoint: session.runtime?.codex?.appServerEndpoint,
     cwd: getSessionWorkingDirectory(session) || undefined,
-    model: resolveCodexInvocationModel(binding, session, { resuming: Boolean(threadId) }),
-    sandbox: config.mode === 'yolo' ? 'danger-full-access' : config.sandboxMode,
-    approvalPolicy: config.mode === 'yolo' ? 'never' : 'on-request',
+    sandbox: config.mode === 'yolo' ? 'danger-full-access' as const : config.sandboxMode,
+    approvalPolicy: config.mode === 'yolo' ? 'never' as const : 'on-request' as const,
     developerInstructions: getSessionSystemPrompt(session),
-    beforeResumeLegacyThread: threadId && !session.runtime?.codex?.appServerEndpoint
-      ? () => releaseLegacyCodexTmuxWriter(store, session, threadId)
-      : undefined,
     config: {
       ...codexWindowConfig(config.contextWindow),
       ...(config.reasoningEffort ? { model_reasoning_effort: config.reasoningEffort } : {}),
       ...(typeof config.networkAccessEnabled === 'boolean'
         ? { 'sandbox_workspace_write.network_access': config.networkAccessEnabled } : {}),
     },
-  });
+  };
+  let prepared: CodexAppServerSession | undefined;
+  let recoveredFromThreadId: string | undefined;
+  try {
+    prepared = await prepareCodexAppServerSession({
+      ...baseParams,
+      threadId,
+      model: resolveCodexInvocationModel(binding, session, { resuming: Boolean(threadId) }),
+      beforeResumeLegacyThread: threadId && !session.runtime?.codex?.appServerEndpoint
+        ? () => releaseLegacyCodexTmuxWriter(store, session, threadId)
+        : undefined,
+    });
+  } catch (error) {
+    if (options.createIfMissing === false || !threadId || !isCodexThreadNotFoundError(error)) {
+      throw error;
+    }
+    await releaseCodexAppServerSession(session.id).catch(() => {});
+    store.updateSessionCodexThreadId(session.id, '');
+    recoveredFromThreadId = threadId;
+    prepared = await prepareCodexAppServerSession({
+      ...baseParams,
+      threadId: undefined,
+      model: resolveCodexInvocationModel(binding, session, { resuming: false }),
+      beforeResumeLegacyThread: undefined,
+    });
+  }
   if (prepared) {
     store.updateSession(session.id, { runtime: { codex: {
       threadId: prepared.threadId,
       appServerEndpoint: prepared.endpoint,
     } } });
+    if (recoveredFromThreadId) {
+      await options.onRecoveredMissingThread?.(recoveredFromThreadId, prepared.threadId);
+    }
   }
   return prepared;
 }
@@ -306,6 +347,7 @@ export interface HandleTmuxBridgeCommandParams {
   richCard?: (card: OutboundRichCard) => void;
   autoRecoverProviderSession?: boolean;
   suppressSuccessfulResponse?: boolean;
+  inputAbortSignal?: AbortSignal;
   tmuxProviderAutoForward?: boolean;
   onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   onAppServerPrepared?: (handle: CodexAppServerSession) => void;
@@ -328,6 +370,7 @@ interface TmuxScreenMonitor {
   target: string;
   lines: number;
   runtime?: RuntimeTmuxKind;
+  appServerView?: boolean;
   intervalSeconds: number;
   markdown: boolean;
   deliver: (text: string) => Promise<void>;
@@ -659,25 +702,34 @@ function buildTmuxScreenResponse(
     monitorStarted?: boolean;
     commands?: string[];
     selectionPrompt?: RuntimeTmuxSelectionPrompt;
+    appServerView?: boolean;
   },
 ): string {
   const { text, truncated } = sanitizeInput(screen || '(empty)', 24_000);
   const screenBlock = markdown ? buildFencedCodeBlock(text, 'sh') : text;
   const suffix = truncated ? '\n\n（屏幕内容过长已截断）' : '';
-  const notes = ['只查看当前屏幕，不发送任何按键。'];
+  const notes = [
+    '只查看当前屏幕，不发送任何按键。',
+    ...(options?.appServerView
+      ? ['这是连接同一 Codex thread 的查看客户端，不是消息执行通道；它停在交互提示不会阻塞 app-server 请求。']
+      : []),
+  ];
   if (options?.intervalSeconds) {
     notes.push(options.monitorStarted
       ? `已开启定时刷新：每 ${options.intervalSeconds} 秒刷新一次；发送 \`/tmux-screen stop\` 停止。`
       : `定时刷新：每 ${options.intervalSeconds} 秒。`);
   }
   if (options?.selectionPrompt) {
-    notes.push(`检测到 ${formatRuntimeTmuxSelectionPrompt(options.selectionPrompt)}。`);
+    notes.push(options.appServerView
+      ? `当前查看客户端停在 ${formatRuntimeTmuxSelectionPrompt(options.selectionPrompt)}；只影响这个 view。`
+      : `检测到 ${formatRuntimeTmuxSelectionPrompt(options.selectionPrompt)}。`);
   }
   const response = [
     buildCommandFields(
-      'tmux 当前屏幕状态',
+      options?.appServerView ? 'Codex app-server 查看屏幕' : 'tmux 当前屏幕状态',
       [
         ['tmux session', target],
+        ...(options?.appServerView ? [['用途', '只读查看入口（非执行通道）'] as [string, string]] : []),
         ['展示行数', `${lines}`],
         ...(options?.intervalSeconds ? [['定时刷新', `${options.intervalSeconds}s`] as [string, string]] : []),
       ],
@@ -828,7 +880,7 @@ async function ensureRuntimeTmuxSessionForProvider(
   error?: string;
   kimiSubmission?: {
     sessionFilePath?: string;
-    sessionId: string;
+    sessionId?: string;
     cwd?: string;
     startOffset: number;
   };
@@ -861,6 +913,7 @@ async function ensureRuntimeTmuxSessionForProvider(
       sessionName: target,
       hasSession: () => hasTmuxSession(target),
     });
+    let upgradeExisting = false;
     if (inspected.exists) {
       if (!configuredTarget) {
         store.updateSession(session.id, setSessionClaudeTmuxProviderUpdate({
@@ -870,6 +923,8 @@ async function ensureRuntimeTmuxSessionForProvider(
         setSessionClaudeProviderToml(session.id, 'tmux');
         scheduleTmuxMirrorReconcile(params.reconcileMirrorSubscriptions, 'existing Claude provider binding');
       }
+      let readinessCommands: string[] = [];
+      let existingScreen: string | undefined;
       if (
         params.tmuxProviderAutoForward === true
         && inspected.needsReadiness
@@ -902,9 +957,52 @@ async function ensureRuntimeTmuxSessionForProvider(
             error: formatRuntimeTmuxAutoForwardReadinessError('claude', readiness, true),
           };
         }
-        return { target, commands: [inspected.command || '', ...readiness.commands].filter(Boolean), recovered: false };
+        readinessCommands = readiness.commands;
+        existingScreen = readiness.lastScreen;
       }
-      return { target, commands: inspected.command ? [inspected.command] : [], recovered: false };
+      let legacyIdentityError: ClaudeTmuxSessionIdentityError | undefined;
+      try {
+        const actualId = await readClaudeTmuxSessionId(target);
+        if (claudeSessionId && actualId !== claudeSessionId) throw new Error(`Claude tmux 窗口会话 ${actualId} 与保存的绑定 ${claudeSessionId} 不一致，未发送消息，请先修正绑定。`);
+      } catch (error) {
+        // Only migrate an old Claude launch without identity arguments. Failed
+        // reads, malformed IDs and ambiguous commands are not legacy evidence.
+        if (!(error instanceof ClaudeTmuxSessionIdentityError)
+          || /--(?:session-id|resume)\b/u.test(error.launchCommand)
+          || !/\b(?:claude(?:\.exe|\.cmd)?|ccr)(?=[\s'"\\]|$)/iu.test(error.launchCommand)) throw error;
+        legacyIdentityError = error;
+      }
+      const compactScreen = compactTerminalScreenText(existingScreen || '');
+      const transcriptDisabled = compactScreen.includes('transcriptsavingisoff')
+        && compactScreen.includes('claude_code_child_session');
+      if (!legacyIdentityError && !transcriptDisabled) {
+        return { target, commands: [inspected.command || '', ...readinessCommands].filter(Boolean), recovered: false };
+      }
+      const cwd = getSessionWorkingDirectory(session) || session.runtime?.claude?.cwd;
+      const ownedTarget = target === claudeTmuxSessionName(session.id)
+        || Boolean(claudeSessionId && target === claudeTmuxSessionName(claudeSessionId));
+      const transcript = claudeSessionId && cwd ? getClaudeSessionJsonlById(claudeSessionId, cwd) : null;
+      const conflictingBinding = store.listSessions().some((other) => other.id !== session.id
+        && getSessionClaudeSessionId(other) === claudeSessionId
+        && Boolean(getSessionRuntimeTmuxSessionName(other))
+        && getSessionRuntimeTmuxSessionName(other) !== target);
+      if (params.tmuxProviderAutoForward !== true || params.autoRecoverProviderSession !== true
+        || !ownedTarget || !transcript || conflictingBinding
+        || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(claudeSessionId || '')) {
+        transitionRuntimeTmuxInputState('claude', target, 'failed', 'automatic upgrade needs a recoverable independent session');
+        throw legacyIdentityError || new Error('Claude 会话记录保存已关闭，且无法确认可恢复的独立会话记录，未自动重建窗口。');
+      }
+      existingScreen ||= (await tmuxCore.capturePane(`${target}:0.0`, 80)).screen;
+      if (!hasClaudePtyInputPrompt(existingScreen) || /esc\s+to\s+interrupt/iu.test(existingScreen)) {
+        transitionRuntimeTmuxInputState('claude', target, 'failed', 'automatic upgrade deferred while Claude is busy');
+        throw new Error('Claude 旧窗口仍在执行任务或等待交互，未自动重建；任务结束后的下一条消息会自动迁移。');
+      }
+      upgradeExisting = true;
+      console.log('[tmux-command] Automatically upgrading a legacy Claude window:', {
+        event: 'tmux.provider.claude.existing.upgrade', bridge_session_id: session.id,
+        tmux_session: target, claude_session_id: claudeSessionId,
+        reason: transcriptDisabled ? 'inherited child-session marker' : 'legacy launch without session ID',
+      });
     }
     if (params.autoRecoverProviderSession !== true || hasManualOnlyTarget) {
       return {
@@ -915,7 +1013,7 @@ async function ensureRuntimeTmuxSessionForProvider(
       };
     }
     const claudeConfig = resolveClaudeRuntimeConfig(session, binding);
-    await params.notifyBackgroundOperation?.(
+    if (!upgradeExisting) await params.notifyBackgroundOperation?.(
       configuredTarget
         ? `tmux session \`${target}\` 不存在，正在后台重新启动 Claude Code TUI。`
         : `Claude tmux Provider 缺少 tmux session，正在后台启动 Claude Code TUI \`${target}\`。`,
@@ -953,6 +1051,9 @@ async function ensureRuntimeTmuxSessionForProvider(
           lastError: undefined,
         }, true),
       };
+    }
+    if (upgradeExisting && await readClaudeTmuxSessionId(target) !== claudeSessionId) {
+      throw new Error('Claude 自动迁移后的会话 ID 与原绑定不一致，未发送消息。');
     }
     store.updateSession(session.id, setSessionClaudeTmuxProviderUpdate({
       tmuxSessionName: target,
@@ -1071,6 +1172,9 @@ async function ensureRuntimeTmuxSessionForProvider(
       cursorForce: cursorConfig.force,
       workingDirectory: getSessionWorkingDirectory(session),
       model: resolveCursorInvocationModel(binding, session, { resuming: Boolean(cursorSessionId) }),
+    }, {
+      onAuthentication: params.notifyBackgroundOperation
+        ? message => { void params.notifyBackgroundOperation!(message, { force: true }); } : undefined,
     });
     const identityUpdate = setSessionCursorIdentityUpdate(prepared.sessionId, prepared.cwd);
     store.updateSession(session.id, {
@@ -1343,6 +1447,7 @@ function startTmuxScreenMonitor(params: {
   target: string;
   lines: number;
   runtime?: RuntimeTmuxKind;
+  appServerView?: boolean;
   intervalSeconds: number;
   markdown: boolean;
   deliver: (text: string) => Promise<void>;
@@ -1359,6 +1464,8 @@ function startTmuxScreenMonitor(params: {
     timer: setTimeout(() => {}, params.intervalSeconds * 1000),
     target: params.target,
     lines: params.lines,
+    runtime: params.runtime,
+    appServerView: params.appServerView,
     intervalSeconds: params.intervalSeconds,
     markdown: params.markdown,
     deliver: params.deliver,
@@ -1407,6 +1514,7 @@ function startTmuxScreenMonitor(params: {
             intervalSeconds: monitor.intervalSeconds,
             commands: monitor.card ? [] : inspectCommands,
             selectionPrompt: inspected.selectionPrompt,
+            appServerView: monitor.appServerView,
           },
         );
         if (monitor.card) {
@@ -1527,8 +1635,11 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
         return 'tmux 未绑定。先发送 `/tmux-switch` 查看 session，或 `/tmux-attach <session>` / `/tmux-new <session>` 绑定。';
       }
       const lines = parsed.lines ?? getCaptureLines(session);
+      const backendStatus = projectCodexBackendStatus(store.getSession(session.id) || session);
+      const appServerView = backendStatus.terminal === 'view'
+        && backendStatus.terminalName === captureTarget;
       const inspected = await inspectRuntimeTmuxSession({
-        runtime: runtimeProvider.provider === 'tmux'
+        runtime: runtimeProvider.provider === 'tmux' && runtimeProvider.runtime !== 'doubao'
           ? runtimeProvider.runtime
           : undefined,
         sessionName: captureTarget,
@@ -1550,6 +1661,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
           monitorStarted: true,
           commands: card ? [] : [...ensured.commands, ...inspectCommands],
           selectionPrompt: inspected.selectionPrompt,
+          appServerView,
         });
         if (card) {
           if (params.screenMonitor.stopCallbackData) {
@@ -1561,9 +1673,10 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
           key: params.screenMonitor.key,
           target: captureTarget,
           lines,
-          runtime: runtimeProvider.provider === 'tmux'
+          runtime: runtimeProvider.provider === 'tmux' && runtimeProvider.runtime !== 'doubao'
             ? runtimeProvider.runtime
             : undefined,
+          appServerView,
           intervalSeconds: parsed.intervalSeconds,
           markdown,
           deliver: params.screenMonitor.deliver,
@@ -1577,6 +1690,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
         monitorStarted: Boolean(parsed.intervalSeconds),
         commands: [...ensured.commands, inspected.existsCommand, inspected.captureCommand || ''].filter(Boolean),
         selectionPrompt: inspected.selectionPrompt,
+        appServerView,
       });
     }
 
@@ -1677,8 +1791,13 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
         const protocol = await prepareCodexAppServerForBinding(store, binding, session);
         if (protocol) {
           protocolSelected = true;
-          if (command === '/tmux-key' || (!params.tmuxProviderAutoForward && isPureSpecialKeySyntax(args))) {
-            return '当前线程由共享 Codex 协议控制。请用 /stop 中断任务；界面按键请在 tmux 查看入口或 Desktop 中操作。';
+          const control = classifyCodexThreadKeyInput(args);
+          if (control === 'interrupt') {
+            const interrupted = await protocol.lifecycle.interrupt(protocol.threadId);
+            return interrupted ? '已请求中断，等待 Codex 确认轮次结束。' : '当前没有正在运行的协议轮次。';
+          }
+          if (command === '/tmux-key' || control === 'unsupported') {
+            return CODEX_THREAD_UNSUPPORTED_KEYS;
           }
           params.onAppServerPrepared?.(protocol);
           void scheduleCodexAppServerView({ store, binding, session, handle: protocol,
@@ -1739,21 +1858,23 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
         : actions;
       if (params.suppressSuccessfulResponse === true) {
         const runtimeProvider = resolveEffectiveRuntimeProvider(effectiveSession, binding);
-        if (runtimeProvider.provider === 'tmux') {
+        if (runtimeProvider.provider === 'tmux' && runtimeProvider.runtime !== 'doubao') {
+          const tmuxRuntime = runtimeProvider.runtime;
           const submitProviderInput = () => sendRuntimeTmuxInput({
-            runtime: runtimeProvider.runtime,
+            runtime: tmuxRuntime,
             sessionName: target,
             send: () => sendTmuxActions(target, actionsToSend, {
               delayMs: SEND_ACTION_DELAY_MS,
+              ...(tmuxRuntime === 'cursor' && !keySequenceActions ? { bracketedPaste: true } : {}),
               forcePasteLiterals: (
-                runtimeProvider.runtime === 'codex'
-                || runtimeProvider.runtime === 'kimi'
+                tmuxRuntime === 'codex'
+                || tmuxRuntime === 'kimi'
               ) && !keySequenceActions,
-              ...(runtimeProvider.runtime === 'codex' && !keySequenceActions
+              ...(tmuxRuntime === 'codex' && !keySequenceActions
                 ? { pasteNewlineKey: 'C-j' }
                 : {}),
             }),
-            ...(runtimeProvider.runtime === 'kimi'
+            ...(tmuxRuntime === 'kimi'
               ? { steer: () => sendKimiTmuxExplicitSteer(`${target}:0.0`) }
               : {}),
           });
@@ -1794,7 +1915,21 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
               };
             }
           }
-          await submitProviderInput();
+          const cursorConfirmation = runtimeProvider.runtime === 'cursor' && !keySequenceActions
+            ? await prepareCursorInputConfirmation(`${target}:0.0`, args,
+              effectiveSession.runtime?.cursor?.sessionId
+                ? findCursorSessionFileById(effectiveSession.runtime.cursor.sessionId, getSessionWorkingDirectory(effectiveSession))?.storePath
+                : undefined)
+            : undefined;
+          if (cursorConfirmation) {
+            await sendRuntimeTmuxInput({ runtime: 'cursor', sessionName: target,
+              send: () => pasteCursorPromptAndSubmit(`${target}:0.0`, args, params.inputAbortSignal) });
+          } else {
+            await submitProviderInput();
+          }
+          if (runtimeProvider.runtime === 'cursor' && !keySequenceActions) {
+            await waitForCursorInputSubmitted(`${target}:0.0`, undefined, cursorConfirmation, params.inputAbortSignal);
+          }
           if (runtimeProvider.runtime === 'kimi' && expectedKimiPrompt) {
             if (!kimiSubmission) {
               throw new Error('Kimi Code 输入确认信息缺失；已停止本次转发，避免把未提交的消息误报为成功。');
@@ -1812,6 +1947,24 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
             if (!accepted) {
               throw new Error('Kimi Code 输入未能启动 turn；已根据 wire 状态重发完整输入或提交键，仍未提交。');
             }
+            // Kimi 2.4.0+ defers session creation until the first accepted
+            // turn; persist the now-known id so later resumes use it.
+            if (!kimiSubmission.sessionId) {
+              const resolved = await resolveKimiDeferredSession({
+                sessionName: target,
+                cwd: kimiSubmission.cwd || getSessionWorkingDirectory(effectiveSession) || '',
+                previousSessionFilePath: kimiSubmission.sessionFilePath,
+              });
+              if (resolved?.sessionId) {
+                store.updateSession(effectiveSession.id, {
+                  ...setSessionKimiIdentityUpdate(resolved.sessionId, resolved.cwd),
+                  runtime: {
+                    ...setSessionKimiIdentityUpdate(resolved.sessionId, resolved.cwd).runtime,
+                    general: { tmuxSessionName: target },
+                  },
+                });
+              }
+            }
           }
         } else {
           await sendTmuxActions(target, actionsToSend, { delayMs: SEND_ACTION_DELAY_MS });
@@ -1821,7 +1974,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
       }
       const lines = getCaptureLines(session);
       const manualRuntime = getSessionActiveRuntime(effectiveSession);
-      const manualActions = manualRuntime
+      const manualActions = manualRuntime && manualRuntime !== 'doubao'
         && resolveRuntimeTmuxSteerOperation(manualRuntime, target) === 'explicit'
         ? [...actionsToSend, { type: 'key' as const, key: 'C-s' }]
         : actionsToSend;
@@ -1829,6 +1982,8 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
         target,
         actions: manualActions,
         lines,
+        ...(manualRuntime === 'cursor' && command === '/tmux' && !keySequenceActions
+          ? { sendOptions: { bracketedPaste: true } } : {}),
         sendDelayMs: SEND_ACTION_DELAY_MS,
         captureDelayMs: CAPTURE_AFTER_SEND_DELAY_MS,
       });
@@ -1843,7 +1998,7 @@ export async function handleTmuxBridgeCommand(params: HandleTmuxBridgeCommandPar
 
     return `未知 tmux 命令：${command}`;
   } catch (error) {
-    if (params.tmuxProviderAutoForward && protocolSelected) throw error;
+    if (params.tmuxProviderAutoForward) throw error;
     return formatTmuxError(error, markdown);
   }
 }

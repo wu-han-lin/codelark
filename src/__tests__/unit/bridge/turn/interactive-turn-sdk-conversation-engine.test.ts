@@ -1,8 +1,11 @@
 import '../../../setup/test-setup.js';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   processMessage,
@@ -178,8 +181,28 @@ describe('buildInlineToolBlock', () => {
 });
 
 describe('interactive-turn sdk-conversation-engine tool expansion', () => {
+  it('delivers the history replay barrier after restored tools and before live text', async () => {
+    resetBridgeTestState();
+    const observed: string[] = [];
+    const llm: LLMProvider = { streamChat: () => new ReadableStream({ start(controller) {
+      controller.enqueue(sseEvent('tool_use', { id: 'restored', name: 'Shell', input: { command: 'pwd' } }));
+      controller.enqueue(sseEvent('tool_result', { tool_use_id: 'restored', content: 'saved output' }));
+      controller.enqueue(sseEvent('history_replay_complete', {}));
+      controller.enqueue(sseEvent('text', 'live result'));
+      controller.close();
+    } }) };
+    const store = initBridgeTestContext({ settings: makeBridgeSettings(), llm });
+    const session = store.createSession('restored stream', 'default');
+    const binding = store.upsertChannelChat({ channelType: 'feishu', chatId: 'replayed-card', bridgeSessionId: session.id });
+    await processMessage(binding, 'original request', undefined, undefined, undefined,
+      () => { observed.push('text'); }, (_id, _name, status) => { observed.push(status); },
+      undefined, undefined, undefined,
+      { streamPreview: { includeToolSnippets: false }, onHistoryReplayComplete: () => { observed.push('replayed'); } },
+      createTestSdkConversationRuntime(store, llm));
+    assert.deepEqual(observed, ['running', 'complete', 'replayed', 'text']);
+  });
   for (const transport of ['cli', 'desktop'] as const) {
-    it(`passes tmux identity with ${transport} transport and the matching model policy to the runtime`, async () => {
+    it(`passes acp identity with ${transport} transport and the matching model policy to the runtime`, async () => {
       resetBridgeTestState();
       const calls: StreamChatParams[] = [];
       const llm: LLMProvider = { streamChat(params) {
@@ -194,16 +217,18 @@ describe('interactive-turn sdk-conversation-engine tool expansion', () => {
       const store = initBridgeTestContext({ settings: makeBridgeSettings(), llm });
       const session = store.createSession('Cursor transport', 'default');
       store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: {
-        sessionId: 'bound-cursor-thread', provider: 'tmux', transport,
+        sessionId: 'bound-cursor-thread', provider: 'acp',
+        ...(transport === 'cli' ? { sessionProvider: 'acp' as const } : {}),
+        transport,
       } } });
       createConfigService({ migrate: false }).set({ kind: 'session', sessionId: session.id }, {
-        runtime: { cursor: { provider: 'tmux', model: 'configured-model', reasoningEffort: 'high', force: true } },
+        runtime: { cursor: { provider: 'acp', model: 'configured-model', reasoningEffort: 'high', force: true } },
       });
       const binding = store.upsertChannelChat({ channelType: 'feishu', chatId: `cursor-${transport}`, bridgeSessionId: session.id });
       await processMessage(binding, 'hello', undefined, undefined, undefined, undefined,
         undefined, undefined, undefined, undefined, undefined, createTestSdkConversationRuntime(store, llm));
       assert.equal(calls.length, 1);
-      assert.equal(calls[0]?.cursorProvider, 'tmux');
+      assert.equal(calls[0]?.cursorProvider, 'acp');
       assert.equal(calls[0]?.cursorTransport, transport);
       assert.equal(calls[0]?.cursorForce, transport === 'cli' ? true : undefined);
       assert.equal(calls[0]?.cursorDelivery, transport === 'desktop' ? 'auto' : undefined);
@@ -654,6 +679,30 @@ permission_mode = "plan"
     assert.match(messages[1]?.content || '', /"type":"tool_use"/);
     assert.match(messages[1]?.content || '', /"type":"tool_result"/);
   });
+
+  it('fills a completed native diff into the existing tool without duplicating the call or replaying new text', async () => {
+    resetBridgeTestState();
+    const patch={patch:'*** Begin Patch\n*** Update File: src/example.ts\n@@\n-before\n+after\n*** End Patch',workdir:'/test'};
+    const llm:LLMProvider={streamChat(){return new ReadableStream({start(controller){
+      controller.enqueue(sseEvent('tool_use',{id:'edit-one',name:'Edit',input:{path:'/test/src/example.ts'}}));
+      controller.enqueue(sseEvent('tool_result',{tool_use_id:'edit-one',name:'apply_patch',input:patch,content:'',is_error:false,show_output:false}));
+      controller.close();
+    }})}};
+    const store=initBridgeTestContext({settings:makeBridgeSettings(),llm});
+    const session=store.createSession('completed-native-diff','',undefined,'','normal');
+    const binding=store.upsertChannelChat({channelType:'feishu',chatId:'completed-native-diff',bridgeSessionId:session.id});
+    const toolEvents:any[]=[];const previews:string[]=[];
+    await processMessage(binding,'edit',undefined,undefined,undefined,text=>previews.push(text),(...args)=>toolEvents.push(args),undefined,undefined,undefined,
+      {streamPreview:{includeToolSnippets:true}},createTestSdkConversationRuntime(store,llm));
+    assert.equal(toolEvents.length,2);
+    assert.deepEqual(toolEvents[1],['edit-one','apply_patch','complete',{output:'',isError:false,input:patch,showOutput:false}]);
+    const assistant=store.getMessages(session.id).messages.find(message=>message.role==='assistant')!;
+    const blocks=JSON.parse(assistant.content);
+    const calls=blocks.filter((block:any)=>block.type==='tool_use');
+    assert.equal(calls.length,1);assert.equal(calls[0].id,'edit-one');assert.equal(calls[0].name,'apply_patch');assert.deepEqual(calls[0].input,patch);
+    assert.equal(blocks.filter((block:any)=>block.type==='tool_result').length,1);
+    assert.match(previews.at(-1) || '',/-before\n\+after/);
+  });
 });
 
 it('preserves a runtime-confirmed interrupted outcome without treating it as an SDK error', async () => {
@@ -693,4 +742,166 @@ for (const explicitResult of [false, true]) it(`separates the final SDK answer f
   assert.equal(result.finalResponseText, explicitResult ? 'AUTHORITATIVE_FINAL' : 'FINAL_ANSWER');
   assert.match(result.responseText, /BEFORE_TOOL/);
   assert.match(JSON.stringify(store.getMessages(session.id)), /BEFORE_TOOL/);
+});
+
+for (const scenario of ['acp-cancel', 'acp-replaced', 'codex-cancel'] as const) {
+  it(`${scenario}: drains only the ACP owner through cancellation, without overwriting a replacement`, async () => {
+    resetBridgeTestState();
+    const store = initBridgeTestContext();
+    const session = store.createSession(scenario, 'test-model');
+    const runtime = scenario === 'codex-cancel' ? 'codex' : 'cursor';
+    store.updateSession(session.id, { runtime: { activeRuntime: runtime, cursor: { provider: 'acp', sessionProvider: 'acp' } } });
+    createConfigService({ migrate: false }).set({ kind: 'session', sessionId: session.id }, { runtime: { cursor: { provider: 'acp' } } });
+    const binding = store.upsertChannelChat({ channelType: 'feishu', chatId: scenario, bridgeSessionId: session.id });
+    const abort = new AbortController();
+    let owner = true;
+    const previews: string[] = [];
+    const tools: unknown[][] = [];
+    const llm: LLMProvider = { streamChat() {
+      return new ReadableStream({ start(controller) {
+        controller.enqueue(sseEvent('text', '上半句，'));
+        controller.enqueue(sseEvent('text', '取消确认前的尾包。'));
+        controller.enqueue(sseEvent('tool_use', { id: 'last-tool', name: 'Shell', input: { command: 'pwd' } }));
+        controller.enqueue(sseEvent('tool_result', { tool_use_id: 'last-tool', content: '/test', is_error: false }));
+        controller.enqueue(sseEvent('result', { outcome: 'aborted' }));
+        controller.close();
+      } });
+    } };
+    const result = await processMessage(binding, '开始', undefined, abort.signal, undefined, text => {
+      previews.push(text);
+      if (!abort.signal.aborted) {
+        abort.abort('codelark:cursor-acp-follow-up');
+        if (scenario === 'acp-replaced') { owner = false; store.setSessionRuntimeStatus(session.id, 'running'); }
+      }
+    }, (...event) => tools.push(event), undefined, undefined, undefined,
+    { isCurrentTask: () => owner }, createTestSdkConversationRuntime(store, llm));
+    assert.equal(result.outcome, 'aborted');
+    const saved = store.getMessages(session.id).messages.filter(message => message.role === 'assistant');
+    if (scenario === 'acp-cancel') {
+      assert.equal(result.hasError, false);
+      assert.equal(result.responseText, '上半句，取消确认前的尾包。');
+      assert.match(previews.at(-1)!, /取消确认前的尾包/);
+      assert.equal(tools.length, 2);
+      assert.equal(saved.length, 1);
+      assert.match(saved[0]!.content, /取消确认前的尾包/);
+    } else {
+      assert.deepEqual(previews, ['上半句，']);
+      assert.equal(tools.length, 0);
+      assert.equal(saved.length, 0);
+      if (!owner) assert.equal(store.getSession(session.id)?.runtime_status, 'running');
+    }
+  });
+}
+
+it('auto-migrates a legacy Cursor CLI/tmux session to ACP when local CLI store.db exists, and errors clearly when missing', async () => {
+  resetBridgeTestState();
+  const tmpCursorDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codelark-engine-cursor-migrate-'));
+  const prevCursorConfigDir = process.env.CURSOR_CONFIG_DIR;
+  process.env.CURSOR_CONFIG_DIR = tmpCursorDir;
+
+  try {
+    const cwd = path.join(tmpCursorDir, 'workspace-exp');
+    const legacySessionId = 'a0fcb6f5-df09-422c-a36c-7ad353def799';
+    const cwdHash = crypto.createHash('md5').update(path.resolve(cwd)).digest('hex');
+    const legacyStorePath = path.join(tmpCursorDir, 'chats', cwdHash, legacySessionId, 'store.db');
+    fs.mkdirSync(path.dirname(legacyStorePath), { recursive: true });
+    const db = new DatabaseSync(legacyStorePath);
+    try {
+      db.exec('CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);');
+      db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);');
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run(
+        '0',
+        Buffer.from(JSON.stringify({ agentId: legacySessionId, name: 'exp', isRunEverything: true }), 'utf8').toString('hex'),
+      );
+      db.prepare('INSERT INTO blobs (id, data) VALUES (?, ?)').run('b1', Buffer.from('history', 'utf8'));
+    } finally {
+      db.close();
+    }
+
+    const store = initBridgeTestContext();
+    const session = store.createSession('exp-legacy', 'gemini-4-neon-high', undefined, cwd, 'code');
+    store.updateSession(session.id, {
+      runtime: {
+        activeRuntime: 'cursor',
+        cursor: { provider: 'tmux', sessionProvider: 'tmux', sessionId: legacySessionId, cwd },
+      },
+    });
+    createConfigService({ migrate: false }).set(
+      { kind: 'session', sessionId: session.id },
+      { runtime: { agent: 'cursor', cursor: { provider: 'acp', force: true } } },
+    );
+    const binding = store.upsertChannelChat({ channelType: 'feishu', chatId: 'exp-legacy-chat', bridgeSessionId: session.id });
+
+    let capturedCursorSessionId: string | undefined;
+    const llm: LLMProvider = {
+      streamChat(params) {
+        capturedCursorSessionId = params.cursorSessionId;
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(sseEvent('text', '已无缝恢复旧会话。'));
+            controller.enqueue(sseEvent('result', { session_id: legacySessionId }));
+            controller.close();
+          },
+        });
+      },
+    };
+
+    const result = await processMessage(
+      binding,
+      '继续任务',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      createTestSdkConversationRuntime(store, llm),
+    );
+    assert.equal(result.hasError, false);
+    assert.equal(result.responseText, '已无缝恢复旧会话。');
+    assert.equal(capturedCursorSessionId, legacySessionId);
+    const updatedSession = store.getSession(session.id)!;
+    assert.equal(updatedSession.runtime?.cursor?.sessionProvider, 'acp');
+    assert.equal(updatedSession.runtime?.cursor?.provider, 'acp');
+    assert.equal(updatedSession.runtime?.cursor?.sessionId, legacySessionId);
+    assert.ok(fs.existsSync(path.join(tmpCursorDir, 'acp-sessions', legacySessionId, 'store.db')));
+
+    // Missing legacy store.db still throws a clear migration error
+    const missingSession = store.createSession('missing-legacy', 'gemini-4-neon-high', undefined, cwd, 'code');
+    store.updateSession(missingSession.id, {
+      runtime: {
+        activeRuntime: 'cursor',
+        cursor: { provider: 'tmux', sessionProvider: 'tmux', sessionId: 'missing-cli-id-999', cwd },
+      },
+    });
+    createConfigService({ migrate: false }).set(
+      { kind: 'session', sessionId: missingSession.id },
+      { runtime: { agent: 'cursor', cursor: { provider: 'acp', force: true } } },
+    );
+    const missingBinding = store.upsertChannelChat({ channelType: 'feishu', chatId: 'missing-legacy-chat', bridgeSessionId: missingSession.id });
+    await assert.rejects(
+      () => processMessage(
+        missingBinding,
+        'hello',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        createTestSdkConversationRuntime(store, llm),
+      ),
+      /未能找到本地 CLI 历史库自动迁移到 ACP/,
+    );
+  } finally {
+    if (prevCursorConfigDir === undefined) delete process.env.CURSOR_CONFIG_DIR;
+    else process.env.CURSOR_CONFIG_DIR = prevCursorConfigDir;
+    fs.rmSync(tmpCursorDir, { recursive: true, force: true });
+  }
 });

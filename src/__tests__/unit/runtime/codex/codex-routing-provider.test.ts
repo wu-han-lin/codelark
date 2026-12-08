@@ -23,6 +23,13 @@ async function readStream(stream: ReadableStream<string>): Promise<string> {
 }
 
 describe('CodexRoutingProvider', () => {
+  it('routes Cursor ACP directly without invoking either tmux transport', async () => {
+    const provider = new CodexRoutingProvider() as any;
+    const params = { prompt: 'hello', sessionId: 'acp-session', runtime: 'cursor' as const, cursorProvider: 'acp' as const };
+    provider.cursorTmuxProvider = { streamChat() { throw new Error('ACP must not invoke tmux'); } };
+    provider.cursorAcpProvider = { streamChat(actual: unknown) { assert.equal(actual, params); return streamWithText('acp-stream'); } };
+    assert.equal(await readStream(provider.streamChat(params)), 'acp-stream');
+  });
   it('keeps one Cursor tmux provider while dispatching to the bound transport with no fallback', async () => {
     const provider = new CursorTmuxProvider() as any;
     const routes: string[] = [];
@@ -63,10 +70,16 @@ describe('CodexRoutingProvider', () => {
         return streamWithText('kimi-tmux-stream');
       },
     };
-    provider.cursorTmuxProvider = {
+    provider.cursorAcpProvider = {
       streamChat() {
-        routed.push('cursor-tmux');
-        return streamWithText('cursor-tmux-stream');
+        routed.push('cursor-acp');
+        return streamWithText('cursor-acp-stream');
+      },
+    };
+    provider.cursorDesktopProvider = {
+      streamChat() {
+        routed.push('cursor-desktop');
+        return streamWithText('cursor-desktop-stream');
       },
     };
 
@@ -128,7 +141,7 @@ describe('CodexRoutingProvider', () => {
       cursorSessionId: '11111111-1111-4111-8111-111111111111',
     }));
 
-    assert.deepEqual(routed, ['tmux', 'tmux', 'tmux', 'claude-tmux', 'claude-sdk', 'claude-tmux', 'kimi-tmux', 'cursor-tmux', 'cursor-tmux']);
+    assert.deepEqual(routed, ['tmux', 'tmux', 'tmux', 'claude-tmux', 'claude-sdk', 'claude-tmux', 'kimi-tmux', 'cursor-acp', 'cursor-desktop']);
     assert.equal(sdkOutput, 'tmux-stream');
     assert.equal(tmuxOutput, 'tmux-stream');
     assert.equal(defaultOutput, 'tmux-stream');
@@ -136,8 +149,8 @@ describe('CodexRoutingProvider', () => {
     assert.equal(claudeSdkOutput, 'claude-sdk-stream');
     assert.equal(claudeTmuxOutput, 'claude-tmux-stream');
     assert.equal(kimiOutput, 'kimi-tmux-stream');
-    assert.equal(cursorOutput, 'cursor-tmux-stream');
-    assert.equal(cursorDesktopOutput, 'cursor-tmux-stream');
+    assert.equal(cursorOutput, 'cursor-acp-stream');
+    assert.equal(cursorDesktopOutput, 'cursor-desktop-stream');
   });
 
 });

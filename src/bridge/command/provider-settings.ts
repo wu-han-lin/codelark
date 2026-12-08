@@ -1,3 +1,4 @@
+import type { OutboundRichCard } from '../../domain/index.js';
 import type {
   CodexReasoningEffort,
   CodexSandboxMode,
@@ -6,13 +7,17 @@ import { createConfigService } from '../../configuration/service.js';
 import { prepareCodexAppServerForBinding, scheduleCodexAppServerView } from './tmux.js';
 import { getCodexAppServerSession, releaseCodexAppServerSession } from '../../runtime/codex/app-server-registry.js';
 import { getProviderOwnedRuntimeTmuxTarget } from '../session/stop-running-session.js';
-import type { RuntimeProviderChoice } from '../../domain/session.js';
+import { tmuxCore } from '../../runtime/tmux/core.js';
+import type { CursorProviderChoice, RuntimeProviderChoice } from '../../domain/session.js';
 import type { BridgeStore, ChannelChat, InboundMessage } from '../../domain/index.js';
 import {
   getSessionClaudeSessionId,
   getSessionActiveRuntime,
   getSessionKimiSessionId,
   getSessionCursorSessionId,
+  getSessionCursorNativeProvider,
+  getSessionCursorSessionIdForProvider,
+  setSessionCursorProviderUpdate,
   getSessionZcodeSessionId,
   getSessionWorkingDirectory,
   mergeSessionRuntimeUpdates,
@@ -26,8 +31,8 @@ import {
 import { restartKimiTmuxInputSession } from '../../runtime/kimi/tmux-provider.js';
 import {
   cursorTmuxSessionName,
-  restartCursorTmuxInputSession,
 } from '../../runtime/cursor/tmux-provider.js';
+import { closeCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import {
   restartZcodeTmuxInputSession,
   zcodeTmuxSessionName,
@@ -39,10 +44,11 @@ import {
   cleanupRuntimeTmuxSession,
   codexTmuxSessionName,
   startRuntimeTmuxSession,
-} from '../tmux/runtime.js';
+} from '../../runtime/tmux/runtime.js';
 import { CliExecutableNotFoundError } from '../../runtime/codex/cli-executable.js';
 import { getCodexThreadId } from '../turn/turn-classifier.js';
 import {
+  scopedConfigForRuntime,
   resolveEffectiveClaudeProvider,
   resolveEffectiveCodexProvider,
   resolveClaudeRuntimeConfig,
@@ -70,7 +76,7 @@ import {
 } from './runtime-session.js';
 import * as router from '../session/channel-router.js';
 import type { SessionCommandResult } from '../session/command-use-cases/types.js';
-import { consumeTmuxRestart, requestTmuxRestart } from './tmux-restart-confirmation.js';
+import { consumeProviderTransition, pendingProviderTransitionId, requestProviderTransition } from './provider-transition-confirmation.js';
 import {
   CODEX_PROVIDER_OPTIONS_TEXT,
   CLAUDE_PROVIDER_OPTIONS_TEXT,
@@ -107,10 +113,10 @@ function clearSessionKimiProviderToml(sessionId: string): void {
   );
 }
 
-function setSessionCursorProviderToml(sessionId: string): void {
+function setSessionCursorProviderToml(sessionId: string, provider: CursorProviderChoice = 'acp'): void {
   createConfigService({ migrate: false }).set(
     { kind: 'session', sessionId },
-    { runtime: { cursor: { provider: 'tmux' } } },
+    { runtime: { cursor: { provider } } },
   );
 }
 
@@ -132,6 +138,20 @@ function clearSessionZcodeProviderToml(sessionId: string): void {
   createConfigService({ migrate: false }).unset(
     { kind: 'session', sessionId },
     'runtime.zcode.provider',
+  );
+}
+
+function setSessionDoubaoProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).set(
+    { kind: 'session', sessionId },
+    { runtime: { doubao: { provider: 'acp' } } },
+  );
+}
+
+function clearSessionDoubaoProviderToml(sessionId: string): void {
+  createConfigService({ migrate: false }).unset(
+    { kind: 'session', sessionId },
+    'runtime.doubao.provider',
   );
 }
 function claudeProviderSwitchNote(provider: RuntimeProviderChoice): string {
@@ -283,6 +303,7 @@ function formatClaudeTmuxLaunchFailure(
 }
 
 interface ProviderCommandOptions {
+  richCard?: (card: OutboundRichCard) => void;
   msg: InboundMessage;
   args: string;
   currentBinding: ChannelChat | null;
@@ -292,42 +313,83 @@ interface ProviderCommandOptions {
 }
 
 export async function handleProviderCommand(options: ProviderCommandOptions): Promise<SessionCommandResult> {
-  const confirmation = /^tmux --(restart|cancel-restart)=([a-f0-9-]+)$/i.exec(options.args.trim());
-  const isTmux = options.args.trim().toLowerCase() === 'tmux' || !!confirmation;
-  if (!isTmux) return { response: await applyProviderCommand(options) };
+  const confirmation = /^(tmux|acp) --(restart|cancel-restart)=([a-f0-9-]+)$/i.exec(options.args.trim());
+  const rawRequested = confirmation?.[1]?.toLowerCase() || options.args.trim().toLowerCase();
   const binding = options.currentBinding || router.resolve(options.msg.address);
   const session = options.store.getSession(binding.bridgeSessionId);
   if (!session) return { response: '当前会话不存在。' };
-  const task = options.deps.getActiveTask?.(session.id)?.abortController;
   const runtime = getSessionActiveRuntime(session) || 'codex';
-  if (runtime === 'cursor' && resolveCursorRuntimeConfig(session, binding).transport === 'desktop') {
+  const cursorAliasedFromTmux = runtime === 'cursor' && (rawRequested === 'tmux' || rawRequested === 'tmux --confirm');
+  const requested = cursorAliasedFromTmux
+    ? (rawRequested === 'tmux --confirm' ? 'acp --confirm' : 'acp')
+    : rawRequested;
+  if (runtime === 'cursor' && requested === 'acp --confirm') {
+    const id = pendingProviderTransitionId(binding, session, 'acp');
+    if (!id) return { response: '没有待确认的 ACP 切换，请先执行 /p acp。' };
+    return handleProviderCommand({ ...options, args: `acp --restart=${id}` });
+  }
+  const isCursorAcp = runtime === 'cursor' && requested === 'acp';
+  if (runtime === 'doubao' || (requested !== 'tmux' && !isCursorAcp)) {
+    let richCard: OutboundRichCard | undefined;
+    const response = await applyProviderCommand({ ...options, richCard: card => { richCard = card; } });
+    return { response, richCard };
+  }
+  const provider = isCursorAcp ? 'acp' : 'tmux';
+  const task = options.deps.getActiveTask?.(session.id)?.abortController;
+  if (cursorAliasedFromTmux && resolveCursorRuntimeConfig(session, binding).transport === 'desktop') {
     return { response: await applyProviderCommand({ ...options, args: 'tmux' }) };
   }
   if (confirmation) {
-    if (!consumeTmuxRestart(confirmation[2]!, binding, session, task)) {
-      return { response: '这个重启操作已失效，当前任务未受影响。' };
+    if (!consumeProviderTransition(confirmation[3]!, binding, session, provider, task)) {
+      return { response: provider === 'tmux' ? '这个重启操作已失效，当前任务未受影响。' : '这个切换操作已失效，当前任务未受影响。' };
     }
-    if (confirmation[1]!.toLowerCase() === 'cancel-restart') return { response: '已取消重启，当前对话保持不变。' };
+    if (confirmation[2]!.toLowerCase() === 'cancel-restart') return { response: provider === 'tmux' ? '已取消重启，当前对话保持不变。' : '已取消切换，当前对话保持不变。' };
     options.deps.cancelRuntimeWaits?.(session.id);
     options.deps.cancelQueuedSessionMessages?.(session.id);
-    if (options.deps.forceStopSession) await options.deps.forceStopSession(session.id, '用户确认 /p tmux，结束旧任务并重启当前对话。');
+    if (options.deps.forceStopSession) await options.deps.forceStopSession(session.id, `用户确认 /p ${provider}，结束旧任务并切换。`);
     else options.deps.getActiveTask?.(session.id)?.abortController.abort();
     if (options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId !== session.id
       || (getSessionActiveRuntime(options.store.getSession(session.id)) || 'codex') !== runtime) {
-      return { response: '当前聊天已切换会话，未重启旧对话。' };
+      return { response: '当前聊天已切换会话，未操作旧对话。' };
+    }
+    // ACP has a separate native store. Retire the bridge-owned TUI before
+    // committing the new owner; stale transcript state cannot block this choice.
+    if (isCursorAcp) {
+      const recordedTarget = session.runtime?.general?.tmuxSessionName;
+      const ownsOldTui = (session.runtime?.cursor?.sessionProvider || 'tmux') === 'tmux'
+        && session.runtime?.cursor?.transport !== 'desktop'
+        && recordedTarget === cursorTmuxSessionName(session.id);
+      if (ownsOldTui) {
+        const cleanup = await cleanupRuntimeTmuxSession({ runtime: 'cursor', sessionName: recordedTarget });
+        if (cleanup.error) throw new Error(`Cursor 原终端未能停止，尚未切换 Provider：${cleanup.error}`);
+      }
+      if (options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId !== session.id
+        || (getSessionActiveRuntime(options.store.getSession(session.id)) || 'codex') !== runtime
+        || (options.deps.getActiveTask?.(session.id)?.abortController && options.deps.getActiveTask?.(session.id)?.abortController !== task)) {
+        return { response: '停止期间会话已变化，未继续切换。' };
+      }
     }
   } else {
-    // A remote terminal is only a view: attaching it does not stop the shared turn.
     const shared = runtime === 'codex'
       && (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id));
-    if (!shared && (sessionHasActiveRuntimeTurn(options.deps, session) || getProviderOwnedRuntimeTmuxTarget(session, binding))) {
-      return requestTmuxRestart(binding, session, task);
+    const target = getProviderOwnedRuntimeTmuxTarget(session, binding);
+    const currentCursorProvider = resolveCursorRuntimeConfig(session, binding).provider;
+    const changingCursor = isCursorAcp && (currentCursorProvider !== 'acp'
+      || getSessionCursorNativeProvider(session, currentCursorProvider) !== 'acp');
+    if ((!isCursorAcp && !shared && (sessionHasActiveRuntimeTurn(options.deps, session) || Boolean(target)))
+      || (changingCursor && sessionHasActiveRuntimeTurn(options.deps, session))) {
+      return requestProviderTransition(binding, session, provider, task);
     }
   }
-  return { response: await applyProviderCommand({ ...options, args: 'tmux' }) };
+  return {
+    response: await applyProviderCommand(
+      { ...options, args: cursorAliasedFromTmux ? 'tmux' : provider },
+      Boolean(confirmation) && isCursorAcp,
+    ),
+  };
 }
 
-async function applyProviderCommand(options: ProviderCommandOptions): Promise<string> {
+async function applyProviderCommand(options: ProviderCommandOptions, confirmedCursorSwitch = false): Promise<string> {
   const binding = options.currentBinding || router.resolve(options.msg.address);
   const session = options.store.getSession(binding.bridgeSessionId);
   if (!session) {
@@ -362,7 +424,8 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
     if (requestedProvider !== 'tmux' && requestedProvider !== resolveEffectiveClaudeProvider(session, binding)
       && sessionHasActiveRuntimeTurn(options.deps, session)) {
       return buildRuntimeSwitchWhileRunningResponse({
-        commandLabel: '`/provider`',
+        sessionId: session.id, richCard: options.richCard,
+        commandLabel: `\`/provider ${requestedProvider}\``,
         runtime: 'claude',
         provider: requestedProvider,
         markdown: options.markdown,
@@ -546,108 +609,125 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
     );
   }
   if (getSessionActiveRuntime(session) === 'cursor') {
-    const requested = options.args.trim().toLowerCase();
+    const rawRequested = options.args.trim().toLowerCase();
+    const aliasedFromTmux = rawRequested === 'tmux';
+    const requested = aliasedFromTmux ? 'acp' : rawRequested;
     const currentCursorConfig = resolveCursorRuntimeConfig(session, binding);
     if (!requested) {
       return buildCommandFields(
         '当前 Cursor Provider',
-        [['Runtime', 'cursor'], ['Provider', currentCursorConfig.provider]],
+        [
+          ['Runtime', 'cursor'],
+          ['Provider', 'acp'],
+          ...(currentCursorConfig.transport === 'desktop' ? [['接管来源', 'Cursor Desktop'] as [string, string]] : []),
+        ],
         [currentCursorConfig.transport === 'desktop'
-          ? '当前会话由 Cursor Desktop 管理，继续使用已绑定对话。'
-          : '发送 `/provider tmux` 可重新启动官方 TUI，或 `/provider default` 清除会话级覆盖。'],
+          ? '当前会话由 Cursor Desktop 管理，继续使用已绑定对话。Cursor 不再支持 tmux，非 Desktop 会话统一使用 ACP；发送 `/provider acp` 可切换到新 ACP 会话。'
+          : 'Cursor 已统一使用 ACP 实时事件（不再支持 tmux，`/p tmux` 会自动按 `/p acp` 处理）；运行中的新消息会中断当前生成后继续。'],
+        options.markdown,
+      );
+    }
+    if (requested !== 'acp' && requested !== 'default') {
+      return buildCommandFields(
+        'Cursor Provider 用法',
+        [['命令', '`/provider acp|default` 或 `/p acp|default`']],
+        ['Cursor 不再支持 tmux（`/p tmux` 会自动解释为 `/p acp`）；已通过 `/t` 接管的 Cursor Desktop 对话会自动保持 Desktop 接管。'],
+        options.markdown,
+      );
+    }
+    if (aliasedFromTmux && currentCursorConfig.transport === 'desktop') {
+      return buildCommandFields(
+        '当前 Cursor Provider',
+        [['Runtime', 'cursor'], ['Provider', 'acp'], ['接管来源', 'Cursor Desktop']],
+        [
+          'Cursor 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。',
+          '当前会话由 Cursor Desktop 管理，继续使用已绑定对话；如需切换到全新 ACP 会话，请发送 `/p acp` 或 `/clear`。',
+        ],
+        options.markdown,
+      );
+    }
+    const nativeProvider = getSessionCursorNativeProvider(session, currentCursorConfig.provider);
+    const changingProvider = requested === 'acp'
+      && (currentCursorConfig.transport === 'desktop' || nativeProvider !== 'acp');
+    if (changingProvider && !confirmedCursorSwitch && sessionHasActiveRuntimeTurn(options.deps, session)) {
+      return buildRuntimeSwitchWhileRunningResponse({
+        sessionId: session.id, richCard: options.richCard, commandLabel: `/provider ${requested}`,
+        runtime: 'cursor', provider: currentCursorConfig.provider, markdown: options.markdown,
+      });
+    }
+    if (requested === 'default') {
+      clearSessionCursorProviderToml(session.id);
+      if (currentCursorConfig.transport === 'desktop') {
+        scheduleMirrorSubscriptionsBestEffort(options.deps, 'cursor provider default');
+        return buildCommandFields(
+          '已清除 Cursor Provider 配置覆盖',
+          [['Runtime', 'cursor'], ['Provider', 'acp'], ['接管来源', 'Cursor Desktop']],
+          ['当前会话由 Cursor Desktop 管理，继续使用已绑定对话。'],
+          options.markdown,
+        );
+      }
+    } else {
+      setSessionCursorProviderToml(session.id, 'acp');
+    }
+    const recycledAcpSession = requested === 'acp'
+      && (!sessionHasActiveRuntimeTurn(options.deps, session) || confirmedCursorSwitch);
+    if (recycledAcpSession) {
+      await closeCursorAcpSession(session.id).catch(() => {});
+    }
+    options.store.updateSession(session.id, {
+      ...setSessionCursorProviderUpdate(session, 'acp'),
+      ...(confirmedCursorSwitch ? { runtime_status: 'idle' as const, queued_count: 0, pending_user_input: undefined } : {}),
+    });
+    scheduleMirrorSubscriptionsBestEffort(options.deps, `cursor provider ${requested}`);
+    return buildCommandFields(
+      requested === 'default' ? '已清除 Cursor Provider 配置覆盖' : '已切换 Cursor Provider',
+      [['Runtime', 'cursor'], ['Provider', 'acp']],
+      [
+        ...(aliasedFromTmux ? ['Cursor 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。'] : []),
+        ...(recycledAcpSession ? ['已重置该会话现有的 Cursor ACP 子进程，下一条消息将重新拉起并加载最新登录状态与配置。'] : []),
+        '之后的消息使用 ACP 实时事件；运行中的新消息会中断当前生成，再继续处理新消息。',
+        ...(changingProvider && getSessionCursorSessionId(session)
+          ? ['旧会话记录和身份已保留，下一条消息会创建新的 ACP 会话。'] : []),
+      ],
+      options.markdown,
+    );
+  }
+  if (getSessionActiveRuntime(session) === 'doubao') {
+    const rawRequested = options.args.trim().toLowerCase();
+    const aliasedFromTmux = rawRequested === 'tmux';
+    const requested = aliasedFromTmux ? 'acp' : rawRequested;
+    if (!requested) {
+      return buildCommandFields(
+        '当前 Doubao Provider',
+        [['Runtime', 'doubao'], ['Provider', 'acp']],
+        ['Doubao 当前使用原生 ACP 实时事件路径（不支持 tmux，`/p tmux` 会自动按 `/p acp` 处理）；支持运行期热切换模型、思考级别与权限模式，运行中的新消息会自动中断当前生成后继续。'],
         options.markdown,
       );
     }
     if (requested === 'default') {
-      clearSessionCursorProviderToml(session.id);
-      const defaultCursorConfig = resolveCursorRuntimeConfig(options.store.getSession(session.id), binding);
-      scheduleMirrorSubscriptionsBestEffort(options.deps, 'cursor provider default');
+      clearSessionDoubaoProviderToml(session.id);
       return buildCommandFields(
-        '已清除 Cursor Provider 配置覆盖',
-        [['Runtime', 'cursor'], ['Provider', defaultCursorConfig.provider]],
-        [defaultCursorConfig.transport === 'desktop'
-          ? '当前会话由 Cursor Desktop 管理，继续使用已绑定对话。'
-          : '当前会话使用 Cursor Agent tmux。'],
+        '已恢复默认 Doubao Provider',
+        [['Runtime', 'doubao'], ['Provider', 'acp']],
+        ['Doubao 当前固定使用 `acp` Provider。'],
         options.markdown,
       );
     }
-    if (requested !== 'tmux') {
+    if (requested !== 'acp') {
       return buildCommandFields(
-        'Cursor Provider 用法',
-        [['命令', '`/provider tmux|default` 或 `/p tmux|default`']],
-        ['Cursor Agent 当前只支持 tmux Provider。'],
+        'Doubao Provider 用法',
+        [['命令', '`/provider acp|default` 或 `/p acp|default`']],
+        ['Doubao 当前只支持 `acp` Provider（`/p tmux` 会自动解释为 `/p acp`）。'],
         options.markdown,
       );
     }
-    if (currentCursorConfig.transport === 'desktop') {
-      return buildCommandFields(
-        '当前 Cursor Provider',
-        [['Runtime', 'cursor'], ['Provider', 'tmux']],
-        ['当前会话由 Cursor Desktop 管理，继续使用已绑定对话。'],
-        options.markdown,
-      );
-    }
-    const cursorConfig = currentCursorConfig;
-    const tmuxSessionName = cursorTmuxSessionName(session.id);
-    await options.deps.notifyBackgroundOperation?.(
-      `正在重新启动 Cursor Agent tmux 后台会话 \`${tmuxSessionName}\`；首次打开工作区时可能需要先建立索引。`,
-      { force: true },
-    );
-    let prepared: Awaited<ReturnType<typeof restartCursorTmuxInputSession>>;
-    try {
-      prepared = await (options.deps.restartCursorTmuxSession || restartCursorTmuxInputSession)({
-        prompt: '',
-        sessionId: session.id,
-        runtime: 'cursor',
-        cursorSessionId: getSessionCursorSessionId(session),
-        cursorForce: cursorConfig.force,
-        workingDirectory: getSessionWorkingDirectory(session),
-        model: resolveCursorInvocationModel(binding, session, {
-          resuming: Boolean(getSessionCursorSessionId(session)),
-        }),
-      });
-    } catch (error) {
-      const staleStart = await cancelStaleTmuxProviderStart({
-        store: options.store,
-        msg: options.msg,
-        sessionId: session.id,
-        runtime: 'cursor',
-        tmuxSessionName,
-        markdown: options.markdown,
-      });
-      if (staleStart) return staleStart;
-      throw error;
-    }
-    const staleStart = await cancelStaleTmuxProviderStart({
-      store: options.store,
-      msg: options.msg,
-      sessionId: session.id,
-      runtime: 'cursor',
-      tmuxSessionName: prepared.sessionName,
-      markdown: options.markdown,
-    });
-    if (staleStart) return staleStart;
-    const identityUpdate = setSessionCursorIdentityUpdate(prepared.sessionId, prepared.cwd);
-    options.store.updateSession(session.id, {
-      ...identityUpdate,
-      runtime: {
-        ...identityUpdate.runtime,
-        general: {
-          tmuxSessionName: prepared.sessionName,
-          autoEnter: true,
-        },
-      },
-    });
-    setSessionCursorProviderToml(session.id);
-    scheduleMirrorSubscriptionsBestEffort(options.deps, 'cursor provider tmux');
+    setSessionDoubaoProviderToml(session.id);
     return buildCommandFields(
-      'Cursor Provider · tmux 已启动',
-      [['Runtime', 'cursor'], ['Provider', 'tmux'], ['tmux session', prepared.sessionName]],
+      '已确认 Doubao Provider',
+      [['Runtime', 'doubao'], ['Provider', 'acp']],
       [
-        prepared.existed
-          ? '同名 tmux session 已存在，已先销毁并重新启动 Cursor Agent TUI。'
-          : '已启动 Cursor Agent TUI。',
-        '之后的普通消息会使用 Cursor Agent tmux/transcript 路径。',
+        ...(aliasedFromTmux ? ['Doubao 不支持 tmux，已将 `/p tmux` 解释为 `/p acp`。'] : []),
+        '之后的消息继续使用 Doubao ACP 实时事件；支持运行期热更新配置。',
       ],
       options.markdown,
     );
@@ -759,7 +839,12 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
     );
   }
   const currentProvider = resolveEffectiveCodexProvider(session, binding);
-  const protocol = await prepareCodexAppServerForBinding(options.store, binding, session);
+  let recoveredMissingThreadNotice: string | undefined;
+  const protocol = await prepareCodexAppServerForBinding(options.store, binding, session, {
+    onRecoveredMissingThread: (oldThreadId, newThreadId) => {
+      recoveredMissingThreadNotice = `原 Codex thread \`${oldThreadId}\` 的本地 rollout 已不存在，已自动新建 thread \`${newThreadId}\`。`;
+    },
+  });
   if (protocol) {
     const currentBinding = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId);
     if (currentBinding?.bridgeSessionId !== session.id) {
@@ -770,7 +855,10 @@ async function applyProviderCommand(options: ProviderCommandOptions): Promise<st
     scheduleMirrorSubscriptionsBestEffort(options.deps, 'app-server thread prepared');
     void scheduleCodexAppServerView({ store: options.store, binding, session, handle: protocol,
       notify: (message) => options.deps.notifyBackgroundOperation?.(message, { force: true }) });
-    return '共享 Codex 线程已就绪，可直接发送消息；正在后台准备 tmux 查看入口。';
+    return [
+      recoveredMissingThreadNotice,
+      '共享 Codex 线程已就绪，可直接发送消息；正在后台准备 tmux 查看入口。',
+    ].filter(Boolean).join('\n');
   }
   const runtimeConfig = resolveSessionRuntimeConfig(binding, session);
   const mode = runtimeConfig.mode;

@@ -15,7 +15,7 @@ import type { ConfigV2 } from '../../configuration/schema.js';
 import type { ConfigPath } from '../../configuration/fields.js';
 import {
   resetDraftSession as resetDraftSessionForStore,
-} from '../session/internal-sessions.js';
+} from './internal-sessions.js';
 import {
   findSelectableCodexModel,
   isCliOnlyCodexModel,
@@ -31,6 +31,7 @@ import {
   getSessionActiveRuntime,
   getSessionCodexThreadId,
   getSessionCursorSessionId,
+  getSessionDoubaoSessionId,
   getSessionWorkingDirectory,
 } from '../../domain/session-runtime.js';
 import type { ChannelChat } from '../../domain/channel.js';
@@ -43,6 +44,9 @@ import type {
   CursorProviderChoice,
   CursorTransport,
   CursorReasoningEffort,
+  DoubaoMode,
+  DoubaoProviderChoice,
+  DoubaoReasoningEffort,
   RuntimeAgent,
   RuntimeProviderChoice,
   RuntimeProviderIdentity,
@@ -207,6 +211,14 @@ export interface ZcodeRuntimeConfig {
   mode: ZcodeMode;
 }
 
+export interface DoubaoRuntimeConfig {
+  runtime: 'doubao';
+  provider: DoubaoProviderChoice;
+  model?: string;
+  mode: DoubaoMode;
+  reasoningEffort?: DoubaoReasoningEffort;
+}
+
 export interface RuntimeMetadataConfig {
   runtime: RuntimeAgent;
   reasoningEffort: string;
@@ -242,7 +254,7 @@ export function hasSessionKimiProviderOverride(session?: BridgeSession | null): 
 
 export function getSessionCursorProviderOverride(session?: BridgeSession | null): CursorProviderChoice | undefined {
   const tomlProvider = getSessionTomlOverride<CursorProviderChoice>(session, 'runtime.cursor.provider');
-  if (tomlProvider === 'tmux') return 'tmux';
+  if (tomlProvider === 'tmux' || tomlProvider === 'acp') return 'acp';
   return undefined;
 }
 
@@ -256,6 +268,14 @@ export function getSessionZcodeProviderOverride(session?: BridgeSession | null):
 
 export function hasSessionZcodeProviderOverride(session?: BridgeSession | null): boolean {
   return getSessionZcodeProviderOverride(session) !== undefined;
+}
+
+export function getSessionDoubaoProviderOverride(session?: BridgeSession | null): DoubaoProviderChoice | undefined {
+  return getSessionTomlOverride<DoubaoProviderChoice>(session, 'runtime.doubao.provider') === 'acp' ? 'acp' : undefined;
+}
+
+export function hasSessionDoubaoProviderOverride(session?: BridgeSession | null): boolean {
+  return getSessionDoubaoProviderOverride(session) !== undefined;
 }
 
 export function resolveEffectiveMode(
@@ -283,6 +303,9 @@ export function resolveEffectiveRuntimeMode(
   if (activeRuntime === 'zcode') {
     return resolveZcodeRuntimeConfig(session, binding).mode === 'yolo' ? 'yolo' : 'normal';
   }
+  if (activeRuntime === 'doubao') {
+    return resolveDoubaoRuntimeConfig(session, binding).mode === 'yolo' ? 'yolo' : 'normal';
+  }
   return resolveEffectiveMode(binding, session);
 }
 
@@ -304,7 +327,7 @@ export function hasSessionCodexProviderOverride(session?: BridgeSession | null):
 
 export interface EffectiveRuntimeProvider {
   runtime: RuntimeAgent;
-  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice;
+  provider: RuntimeProviderChoice | KimiProviderChoice | CursorProviderChoice | ZcodeProviderChoice | DoubaoProviderChoice;
   identity: RuntimeProviderIdentity;
 }
 
@@ -314,7 +337,9 @@ export function resolveEffectiveRuntimeProvider(
 ): EffectiveRuntimeProvider {
   const configuredRuntime = scopedConfigForRuntime(binding, session).config.runtime.agent;
   const runtime = getSessionActiveRuntime(session) || configuredRuntime;
-  const provider = runtime === 'zcode'
+  const provider = runtime === 'doubao'
+    ? resolveDoubaoRuntimeConfig(session, binding).provider
+    : runtime === 'zcode'
     ? resolveZcodeRuntimeConfig(session, binding).provider
     : runtime === 'cursor'
     ? resolveCursorRuntimeConfig(session, binding).provider
@@ -427,11 +452,12 @@ export function resolveKimiRuntimeConfig(session?: BridgeSession | null, binding
 export function resolveCursorRuntimeConfig(session?: BridgeSession | null, binding?: ChannelChat | null): CursorRuntimeConfig {
   const { config } = scopedConfigForRuntime(binding, session);
   const capabilities = resolveCursorCapabilities(session);
-  const configuresModelAtLaunch = capabilities.modelConfiguration === 'process-launch';
+  const transport = capabilities.transport;
+  const configuresModelAtLaunch = transport !== 'desktop';
   return {
     runtime: 'cursor',
-    provider: capabilities.provider,
-    transport: capabilities.transport,
+    provider: 'acp',
+    transport,
     // Desktop owns its conversation model. The bridge protocol has no model
     // override or model-query field, so do not claim or force the CLI default.
     model: configuresModelAtLaunch ? config.runtime.cursor.model.trim() || DEFAULT_CURSOR_MODEL : undefined,
@@ -451,8 +477,8 @@ export function resolveCursorInvocationModel(
   session?: BridgeSession | null,
   options: { resuming: boolean } = { resuming: false },
 ): string | undefined {
-  if (resolveCursorCapabilities(session).modelConfiguration !== 'process-launch') return undefined;
   const { effective, config } = scopedConfigForRuntime(binding, session);
+  if (resolveCursorCapabilities(session).modelConfiguration === 'external') return undefined;
   const model = config.runtime.cursor.model.trim() || DEFAULT_CURSOR_MODEL;
   if (!options.resuming) return model;
   return effective.provenance.get('runtime.cursor.model')?.source === 'session'
@@ -464,13 +490,15 @@ export function resolveDisplayedCursorModel(
   session?: BridgeSession | null,
   binding?: ChannelChat | null,
 ): string {
-  if (resolveCursorCapabilities(session).modelConfiguration === 'external') return '跟随 Cursor Desktop';
   const { effective, config } = scopedConfigForRuntime(binding, session);
+  if (resolveCursorCapabilities(session).modelConfiguration === 'external') return '跟随 Cursor Desktop';
   const configured = config.runtime.cursor.model.trim();
   if (configured && effective.provenance.get('runtime.cursor.model')?.source === 'session') return configured;
   const cursorSessionId = getSessionCursorSessionId(session);
   if (cursorSessionId) {
-    const stored = findCursorSessionFileById(cursorSessionId, getSessionWorkingDirectory(session) || undefined)?.model?.trim();
+    const stored = session?.runtime?.cursor?.sessionProvider === 'acp'
+      ? session.runtime.cursor.model?.trim()
+      : findCursorSessionFileById(cursorSessionId, getSessionWorkingDirectory(session) || undefined)?.model?.trim();
     if (stored) return stored;
     return '跟随会话';
   }
@@ -487,6 +515,33 @@ export function resolveZcodeRuntimeConfig(session?: BridgeSession | null, bindin
   };
 }
 
+export function resolveDoubaoRuntimeConfig(session?: BridgeSession | null, binding?: ChannelChat | null): DoubaoRuntimeConfig {
+  const { config } = scopedConfigForRuntime(binding, session);
+  return {
+    runtime: 'doubao',
+    provider: 'acp',
+    model: config.runtime.doubao.model.trim() || undefined,
+    mode: config.runtime.doubao.mode,
+    ...(config.runtime.doubao.reasoningEffort ? { reasoningEffort: config.runtime.doubao.reasoningEffort } : {}),
+  };
+}
+
+export function resolveDisplayedDoubaoModel(
+  session?: BridgeSession | null,
+  binding?: ChannelChat | null,
+): string {
+  const { effective, config } = scopedConfigForRuntime(binding, session);
+  const configured = config.runtime.doubao.model.trim();
+  if (configured && effective.provenance.get('runtime.doubao.model')?.source === 'session') return configured;
+  const doubaoSessionId = getSessionDoubaoSessionId(session);
+  if (doubaoSessionId) {
+    const stored = session?.runtime?.doubao?.model?.trim();
+    if (stored) return stored;
+    return configured || '跟随会话';
+  }
+  return configured || 'default';
+}
+
 export function resolveRuntimeMetadataConfig(
   session: BridgeSession | null | undefined,
   runtime: RuntimeAgent = session?.runtime?.activeRuntime === 'claude'
@@ -497,6 +552,8 @@ export function resolveRuntimeMetadataConfig(
         ? 'cursor'
         : session?.runtime?.activeRuntime === 'zcode'
           ? 'zcode'
+          : session?.runtime?.activeRuntime === 'doubao'
+            ? 'doubao'
         : 'codex',
   binding?: ChannelChat | null,
 ): RuntimeMetadataConfig {
@@ -530,6 +587,14 @@ export function resolveRuntimeMetadataConfig(
       runtime: 'zcode',
       reasoningEffort: '',
       model: zcodeConfig.model || 'default',
+    };
+  }
+  if (runtime === 'doubao') {
+    const doubaoConfig = resolveDoubaoRuntimeConfig(session, binding);
+    return {
+      runtime: 'doubao',
+      reasoningEffort: doubaoConfig.reasoningEffort || '',
+      model: resolveDisplayedDoubaoModel(session, binding),
     };
   }
   const codexThreadId = getSessionCodexThreadId(session);

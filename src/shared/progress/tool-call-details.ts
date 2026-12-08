@@ -6,10 +6,11 @@ import { buildFencedCodeBlock } from '../markdown/fence.js';
 import { sanitizeInput } from '../security/validators.js';
 import { createTextPreview, type TextPreviewOptions } from '../text-preview.js';
 
-export const TOOL_DETAIL_PREVIEW_CHAR_LIMIT = 4_000;
-export const TOOL_DETAIL_PREVIEW_LINE_LIMIT = 80;
-export const PATCH_DETAIL_PREVIEW_CHAR_LIMIT = 8_000;
-export const PATCH_DETAIL_PREVIEW_LINE_LIMIT = 160;
+export const TOOL_DETAIL_PREVIEW_CHAR_LIMIT = 1_200;
+export const TOOL_DETAIL_PREVIEW_LINE_LIMIT = 30;
+export const TOOL_DETAIL_PREVIEW_BYTE_LIMIT = 1_500;
+export const PATCH_DETAIL_PREVIEW_CHAR_LIMIT = 2_400;
+export const PATCH_DETAIL_PREVIEW_LINE_LIMIT = 60;
 export const EXEC_COMMAND_RENDER_OUTPUT_CHAR_LIMIT = TOOL_DETAIL_PREVIEW_CHAR_LIMIT;
 
 function sanitizeToolText(value: string): string {
@@ -84,7 +85,7 @@ function isReadTool(name: string | undefined): boolean {
 }
 
 function isSearchTool(name: string | undefined): boolean {
-  return /^(grep|search|search_files)$/.test(normalizeToolName(name));
+  return /^(glob|grep|search|search_files)$/.test(normalizeToolName(name));
 }
 
 function isEditTool(name: string | undefined): boolean {
@@ -371,8 +372,8 @@ export function buildToolCallDetailFromInput(toolName: string | undefined, input
     };
   }
   if (isSearchTool(toolName)) {
-    const query = record ? extractTextRecordValue(record, ['pattern', 'query', 'q']) : '';
-    const searchPath = record ? extractTextRecordValue(record, ['path', 'directory', 'cwd']) : '';
+    const query = record ? extractTextRecordValue(record, ['glob_pattern', 'pattern', 'query', 'q']) : '';
+    const searchPath = record ? extractTextRecordValue(record, ['target_directory', 'path', 'directory', 'cwd']) : '';
     const outputMode = record ? extractTextRecordValue(record, ['output_mode', 'outputMode']) : '';
     const headLimit = numberFromRecord(record, ['head_limit', 'headLimit', 'limit']);
     return {
@@ -496,10 +497,14 @@ export function buildToolCallDetailFromOutput(
   }
   if (existing?.kind === 'file_search' || isSearchTool(toolName)) {
     const outputText = sanitizeToolText(raw);
-    const matchCount = outputText ? outputText.split(/\r?\n/).filter(Boolean).length : 0;
+    const counts = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+    const matchCount = typeof counts?.totalMatches === 'number' && Number.isInteger(counts.totalMatches) && counts.totalMatches >= 0
+      ? counts.totalMatches
+      : counts && 'totalFiles' in counts ? undefined
+        : outputText ? outputText.split(/\r?\n/).filter(Boolean).length : undefined;
     return {
       kind: 'file_search',
-      ...(matchCount > 0 ? { matchCount } : {}),
+      ...(matchCount !== undefined ? { matchCount } : {}),
       ...(outputText ? { output: outputText } : {}),
     };
   }
@@ -576,10 +581,11 @@ function renderPreview(value: string, language: string, options: TextPreviewOpti
   return [buildFencedCodeBlock(preview.text, language), note ? `_${note}_` : ''].filter(Boolean).join('\n\n');
 }
 
-function renderStandardPreview(value: string, language: string): string {
+export function renderStandardPreview(value: string, language: string): string {
   return renderPreview(value, language, {
     maxChars: TOOL_DETAIL_PREVIEW_CHAR_LIMIT,
     maxLines: TOOL_DETAIL_PREVIEW_LINE_LIMIT,
+    maxBytes: TOOL_DETAIL_PREVIEW_BYTE_LIMIT,
   });
 }
 
@@ -738,7 +744,7 @@ export function renderToolCallDetailMarkdown(tool: ToolCallInfo): string {
       typeof detail.tty === 'boolean' ? `tty: \`${String(detail.tty)}\`` : '',
     ].filter(Boolean).join('  ');
     if (meta) sections.push(meta);
-    if (detail.command) sections.push(buildFencedCodeBlock(detail.command, 'bash'));
+    if (detail.command) sections.push(renderStandardPreview(detail.command, 'bash'));
     const output = renderStandardPreview(detail.output || '', 'text');
     if (output) sections.push(output);
     return sections.join('\n\n');
@@ -788,7 +794,7 @@ export function renderToolCallDetailMarkdown(tool: ToolCallInfo): string {
     return sections.join('\n\n');
   }
   if (detail.kind === 'file_change') {
-    if (!detail.before && !detail.after && !detail.content && !detail.output && detail.path) sections.push(`path: \`${detail.path}\``);
+    if (detail.path) sections.push(`path: \`${detail.path}\``);
     if (detail.mode) sections.push(`mode: \`${detail.mode}\``);
     if (detail.before) sections.push(`before:\n${renderStandardPreview(detail.before, 'text')}`);
     if (detail.after) sections.push(`after:\n${renderStandardPreview(detail.after, 'text')}`);
@@ -838,22 +844,22 @@ export function renderToolCallDetailMarkdown(tool: ToolCallInfo): string {
         const language = /^(js|javascript|evaluate|run_code)$/iu.test(detail.tool || '')
           ? 'javascript'
           : /^(python|py)$/iu.test(detail.tool || '') ? 'python' : 'text';
-        sections.push(buildFencedCodeBlock(parameters.code, language));
+        sections.push(renderStandardPreview(parameters.code, language));
         delete parameters.code;
       }
-      if (Object.keys(parameters).length > 0) sections.push(buildFencedCodeBlock(stringifyToolValue(parameters), 'json'));
+      if (Object.keys(parameters).length > 0) sections.push(renderStandardPreview(stringifyToolValue(parameters), 'json'));
     } else if (input != null) {
-      sections.push(buildFencedCodeBlock(stringifyToolValue(input), typeof input === 'string' ? 'text' : 'json'));
+      sections.push(renderStandardPreview(stringifyToolValue(input), typeof input === 'string' ? 'text' : 'json'));
     }
-    if (detail.output) sections.push(buildFencedCodeBlock(detail.output, 'text'));
-    if (detail.errorText && detail.errorText !== detail.output) sections.push(buildFencedCodeBlock(detail.errorText, 'text'));
+    if (detail.output) sections.push(renderStandardPreview(detail.output, 'text'));
+    if (detail.errorText && detail.errorText !== detail.output) sections.push(renderStandardPreview(detail.errorText, 'text'));
     return sections.join('\n\n');
   }
   if (detail.kind === 'dynamic') {
     if (detail.tool) sections.push(`tool: \`${detail.tool}\``);
-    if (detail.input != null) sections.push(buildFencedCodeBlock(stringifyToolValue(detail.input), 'json'));
-    if (detail.output) sections.push(buildFencedCodeBlock(detail.output, 'text'));
-    if (detail.errorText) sections.push(buildFencedCodeBlock(detail.errorText, 'text'));
+    if (detail.input != null) sections.push(renderStandardPreview(stringifyToolValue(detail.input), 'json'));
+    if (detail.output) sections.push(renderStandardPreview(detail.output, 'text'));
+    if (detail.errorText) sections.push(renderStandardPreview(detail.errorText, 'text'));
     return sections.join('\n\n');
   }
   if (detail.kind === 'orchestration') {

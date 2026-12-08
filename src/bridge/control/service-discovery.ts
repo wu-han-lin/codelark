@@ -63,28 +63,6 @@ function descriptorPath(codelarkHome: string, directory: string): string {
   return path.join(directory, `${key}.json`);
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-function removeDescriptorIfStale(
-  descriptor: BridgeServiceDescriptor,
-  directory: string,
-): void {
-  if (isProcessAlive(descriptor.pid)) return;
-  const filePath = descriptorPath(descriptor.codelarkHome, directory);
-  try {
-    const current = JSON.parse(fs.readFileSync(filePath, 'utf8')) as BridgeServiceDescriptor;
-    if (current.runId === descriptor.runId) fs.rmSync(filePath, { force: true });
-  } catch { /* already removed or replaced */ }
-}
-
 function writeDescriptor(filePath: string, descriptor: BridgeServiceDescriptor): void {
   const directory = path.dirname(filePath);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -149,7 +127,9 @@ function isManualInputRequest(value: unknown): value is ManualInputRequest {
     && Boolean(source)
     && ['codelarkHome', 'internalChatId', 'platformChatId', 'bridgeSessionId', 'chatName', 'botName']
       .every((key) => typeof source?.[key as keyof AgentMessageSource] === 'string')
-    && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string');
+    && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string')
+    && (request.replyToMessageId === undefined || (typeof request.replyToMessageId === 'string'
+      && Boolean(request.replyToMessageId.trim()) && !request.replyToMessageId.startsWith('manual:')));
 }
 
 function isAgentInputRequest(value: unknown): value is AgentInputRequest {
@@ -174,6 +154,7 @@ function isPlatformMessageRequest(value: unknown): value is PlatformMessageReque
     && typeof message?.msgType === 'string'
     && Boolean(message.msgType.trim())
     && message.content !== undefined
+    && (request.replyToMessageId === undefined || typeof request.replyToMessageId === 'string')
     && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string');
 }
 
@@ -423,8 +404,11 @@ async function discoverBridgeSessionsDetailed(options: {
       const payload = await requestDescriptor<{ sessions: DiscoveredBridgeSession[] }>(descriptor, `/v1/sessions${query}`, undefined, 500);
       return { sessions: payload.sessions, failure: null };
     } catch (error) {
-      const directory = options.discoveryDirectory || getBridgeDiscoveryDirectory();
-      removeDescriptorIfStale(descriptor, directory);
+      // A caller can run in a PID and network namespace that cannot observe
+      // the host Bridge. Neither an endpoint failure nor kill(pid, 0) ESRCH
+      // proves that the owner is dead there. Keep the descriptor: a restart
+      // for the same Home atomically replaces it, while callers already omit
+      // unreachable instances from discovery results.
       return {
         sessions: [],
         failure: {
@@ -599,8 +583,15 @@ export async function deliverPlatformMessageToSession(options: {
   platformMessage: OutboundPlatformMessage;
   idempotencyKey?: string;
   discoveryDirectory?: string;
+  callerTmuxSession?: string;
+  separateMessage?: boolean;
+  replyToMessageId?: string;
 }): Promise<DiscoveredBridgeSession> {
   const target = await resolveBridgeSessionTarget(options);
+  if (!options.separateMessage && ['text', 'post'].includes(options.platformMessage.msgType)
+    && options.callerTmuxSession === `clk-cursor-${target.bridgeSessionId}`) {
+    throw new Error('当前群的普通回答已由 CodeLark 自动同步到对话卡片，请直接回复正文，不要调用 send message 补发。仅当用户明确要求独立消息时才使用 --separate-message；读取群历史失败不代表卡片发送失败。');
+  }
   const descriptor = descriptorForSession(target, options.discoveryDirectory);
   await requestDescriptor(descriptor, '/v1/platform-message', {
     method: 'POST',
@@ -608,6 +599,7 @@ export async function deliverPlatformMessageToSession(options: {
     body: JSON.stringify({
       targetInternalChatId: target.internalChatId,
       platformMessage: options.platformMessage,
+      replyToMessageId: options.replyToMessageId,
       idempotencyKey: options.idempotencyKey,
     }),
   }, 15_000);

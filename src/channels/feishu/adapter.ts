@@ -14,6 +14,8 @@
  * structured callbacks.
  */
 
+import { attachmentPromptReference } from '../../domain/message.js';
+import { describeDeferredFeishuAttachment, feishuResourceReference } from './attachment-context.js';
 import crypto from 'crypto';
 import { conciseProgressHistory, conciseProgressText } from '../../shared/progress/concise.js';
 import { CONCISE_CARD_BYTES, CONCISE_CARD_COMPONENTS, CONCISE_UPDATE_RESERVE_BYTES,
@@ -48,13 +50,14 @@ import type {
 } from '../../domain/index.js';
 import type { FileAttachment } from '../../domain/index.js';
 import type { ToolCallInfo } from '../../domain/index.js';
-import type { FeishuChannelConfig } from '../../channels/types.js';
+import type { FeishuChannelConfig } from '../types.js';
 import {
   feishuSiteToApiBaseUrl,
   normalizeFeishuSite,
 } from './site.js';
-import { fetchFeishuBotIdentity, readFeishuAppCreator } from './bot-identity.js';
+import { fetchFeishuBotIdentity, readFeishuAppCreator, buildFeishuChatOpenLink } from './bot-identity.js';
 import groupAuthorizationImageDataUrl from './assets/group-authorization-image.js';
+import { FeishuCardMath, findMarkdownFormulas, findMarkdownMathTables, formulaInlineMarkdown, renderedElementHasFormula } from './math.js';
 import {
   BaseChannelAdapter,
   registerAdapterFactory,
@@ -64,6 +67,7 @@ import {
   type GroupChatInfo,
   type StructuredStreamingUiMetadata,
   type StructuredStreamingUiSnapshot,
+  type StreamingCardHandle,
 } from '../contracts.js';
 import { enqueueDelivery } from '../delivery/deliver.js';
 import { getBridgeContext } from '../../bridge/host/context.js';
@@ -91,7 +95,7 @@ import {
   formatElapsed,
   type FeishuCardActionButton,
 } from './markdown.js';
-import { buildHistoryPage, type HistoryPageCursor } from './streaming-history-page.js';
+import { buildHistoryPage, historyTextCursorMatches, type HistoryPageCursor } from './streaming-history-page.js';
 import { saveCardForkCheckpoint } from '../../storage/card-fork-checkpoints.js';
 import type { HistoryForkSource } from '../../domain/progress.js';
 import { buildFencedCodeBlock } from '../../shared/markdown/fence.js';
@@ -136,11 +140,16 @@ const GROUP_AUTHORIZATION_IMAGE_FILE_NAME = 'codelark-group-authorization.png';
 /** State for an active CardKit v2 streaming card. */
 interface FeishuCardState {
   conciseEvicted?: Set<string>;
+  /** Hold remote writes until the durable turn's history has been reconstructed. */
+  restoringHistory?: boolean;
   chatId: string;
   cardId: string;
   messageId: string;
   replyToMessageId?: string;
+  replyInThread?: boolean;
   sequence: number;
+  /** CardKit streaming lifetime ended; keep updating this message as a normal card. */
+  streamingModeExpired?: boolean;
   continuationIndex: number;
   startTime: number;
   taskItems: TaskProgressInfo[];
@@ -151,6 +160,7 @@ interface FeishuCardState {
   historyItemOffset: number;
   historyToolCallOffset: number;
   historyTextOffset?: number;
+  historyPayloadBytesLimit?: number;
   toolCallOffset: number;
   historyDriven: boolean;
   thinking: boolean;
@@ -377,6 +387,7 @@ interface StreamingCardRolloverOffsets {
 interface StreamingCardInitialState {
   conciseEvicted?: Set<string>;
   userMessageCount?: number;
+  replyInThread?: boolean;
   content: string;
   tasksText: string;
   statusText: string;
@@ -393,6 +404,7 @@ interface StreamingCardInitialState {
   historyItemOffset: number;
   historyToolCallOffset: number;
   historyTextOffset?: number;
+  historyPayloadBytesLimit?: number;
   toolCallOffset: number;
   continuationIndex: number;
   startTime: number;
@@ -404,6 +416,7 @@ interface InjectedStreamingHistoryItem {
 }
 
 interface PendingStreamingCardCreateState {
+  replyTarget?: { messageId?: string; inThread: boolean };
   text?: string;
   statusText?: string;
   tasks?: TaskProgressInfo[];
@@ -414,6 +427,7 @@ interface PendingStreamingCardCreateState {
   historyItemOffset?: number;
   historyToolCallOffset?: number;
   historyTextOffset?: number;
+  historyPayloadBytesLimit?: number;
 }
 
 interface RichCardUpdateState {
@@ -437,8 +451,9 @@ const CARD_FULL_REFRESH_INTERVAL_MS = 5 * 60_000;
 const CARD_SLOW_BATCH_REFRESH_THRESHOLD_MS = 5_000;
 const STREAMING_CARD_COMPONENT_LIMIT = 160;
 const STREAMING_CARD_DIRECT_REFRESH_COMPONENT_THRESHOLD = 20;
-const STREAMING_CARD_PAYLOAD_BYTES_LIMIT = 18_000;
-const STREAMING_CARD_PAYLOAD_CHARS_LIMIT = 18_000;
+// CardKit documents a 30 KB content limit; keep room for serialization and final metadata.
+const STREAMING_CARD_PAYLOAD_BYTES_LIMIT = 28_000;
+const STREAMING_CARD_FOOTER_RESERVE_BYTES = 1_024;
 const STREAMING_CARD_MARKDOWN_COUNT_LIMIT = 150;
 const RICH_CARD_DEFAULT_UPDATE_TTL_MS = 60_000;
 const INITIAL_STREAMING_STATUS = '处理中';
@@ -463,6 +478,7 @@ type FeishuWsClientOptions = {
 type FeishuResourceInfo = {
   fileKey: string | null;
   name?: string;
+  size?: number;
 };
 
 function normalizeFeishuChatKind(value: unknown): ChannelChatKind | null {
@@ -510,6 +526,7 @@ function extractFeishuResourceInfo(content: string): FeishuResourceInfo {
     const parsed = JSON.parse(content);
     return {
       fileKey: parsed.image_key || parsed.file_key || parsed.imageKey || parsed.fileKey || null,
+      ...(Number.isFinite(Number(parsed.file_size ?? parsed.size)) && Number(parsed.file_size ?? parsed.size) >= 0 ? { size: Number(parsed.file_size ?? parsed.size) } : {}),
       name: sanitizeInboundResourceName(
         parsed.file_name
         || parsed.fileName
@@ -1230,22 +1247,21 @@ function isFeishuCardElementLimitError(error: unknown): boolean {
     || /\belement exceeds the limit\b/i.test(message);
 }
 
+function isFeishuCardStreamingExpiredError(error: unknown): boolean {
+  const code = error && typeof error === 'object' ? (error as Record<string, unknown>).code : undefined;
+  const message = error instanceof Error ? error.message : String((error as { msg?: string })?.msg || error || '');
+  return code === 300309 || code === '300309'
+    || /(?:code=|code:\s*)300309\b|card streaming timeout|streaming mode is closed/i.test(message);
+}
+
 function isFeishuCardPayloadLimitError(error: unknown): boolean {
+  if (isFeishuCardStreamingExpiredError(error)) return false;
   const code = error && typeof error === 'object'
     ? (error as Record<string, unknown>).code
     : undefined;
   if (code === 200860 || code === '200860') return true;
   const message = error instanceof Error ? error.message : String(error || '');
   return /(?:code=|code:\s*)200860\b/.test(message);
-}
-
-function isFeishuCardStreamClosedError(error: unknown): boolean {
-  const code = error && typeof error === 'object'
-    ? (error as Record<string, unknown>).code
-    : undefined;
-  if ([200850, 300309, '200850', '300309'].includes(code as number | string)) return true;
-  const message = error instanceof Error ? error.message : String(error || '');
-  return /(?:code=|code:\s*)(?:200850|300309)\b/.test(message);
 }
 
 function isFeishuCardInvalidError(error: unknown): boolean {
@@ -1277,15 +1293,14 @@ function measureStreamingCardPayload(body: Record<string, unknown>): StreamingCa
 function streamingCardLimits(metadata?: StructuredStreamingUiMetadata) {
   return metadata?.concise
     ? { components: CONCISE_CARD_COMPONENTS, bytes: CONCISE_CARD_BYTES,
-      chars: CONCISE_CARD_BYTES, markdown: CONCISE_CARD_COMPONENTS }
+      markdown: CONCISE_CARD_COMPONENTS }
     : { components: STREAMING_CARD_COMPONENT_LIMIT, bytes: STREAMING_CARD_PAYLOAD_BYTES_LIMIT,
-      chars: STREAMING_CARD_PAYLOAD_CHARS_LIMIT, markdown: STREAMING_CARD_MARKDOWN_COUNT_LIMIT };
+      markdown: STREAMING_CARD_MARKDOWN_COUNT_LIMIT };
 }
 
 function describeStreamingCardPayloadPressure(payload: StreamingCardPayloadStats, metadata?: StructuredStreamingUiMetadata): string | null {
   const limits = streamingCardLimits(metadata);
   if (payload.payloadBytes >= limits.bytes) return 'payload_bytes';
-  if (payload.payloadChars >= limits.chars) return 'payload_chars';
   if (payload.markdownCount >= limits.markdown) return 'markdown_count';
   return null;
 }
@@ -1359,6 +1374,12 @@ function countFeishuCardComponents(value: unknown): number {
   }
   const record = value as Record<string, unknown>;
   let count = typeof record.tag === 'string' && record.tag.trim() ? 1 : 0;
+  if (record.tag === 'markdown' && typeof record.content === 'string') {
+    const tables = findMarkdownMathTables(record.content);
+    const formulas = findMarkdownFormulas(record.content).filter(formula => formulaInlineMarkdown(formula) === null
+      && !tables.some(table => formula.start >= table.start && formula.end <= table.end)).length;
+    if (formulas || tables.length) count += 3 * (formulas + tables.length) + 2; // Each table becomes one image, not one image per cell formula.
+  }
   for (const child of Object.values(record)) {
     count += countFeishuCardComponents(child);
   }
@@ -1384,6 +1405,8 @@ function buildStreamingCardRender(params: {
   toolCallOffset?: number;
   maxComponents?: number;
   conciseEvicted?: Set<string>;
+  payloadBytesLimit?: number;
+  splitOnUserInput?: boolean;
 }): StreamingCardRenderResult {
   const historyItemOffset = Math.max(0, params.historyItemOffset || 0);
   const historyToolCallOffset = Math.max(0, params.historyToolCallOffset || 0);
@@ -1424,12 +1447,12 @@ function buildStreamingCardRender(params: {
         historyToolCallOffset: 0, toolCallOffset, hasMore: false };
     }
     const page = buildHistoryPage(history, { historyItemOffset: finalIndex, historyToolCallOffset: 0,
-      historyTextOffset: params.historyTextOffset || 0 }, items => fits([...window.items, ...items]));
+      historyTextOffset: params.historyTextOffset || 0 }, items => fits([...window.items, ...items]), params.splitOnUserInput);
     return { ...render([...window.items, ...page.items]), historyItemOffset,
       historyToolCallOffset: 0, historyTextOffset: params.historyTextOffset || 0,
       toolCallOffset, next: page.next, hasMore: page.hasMore };
   }
-  // 容量探测也遵守用户消息边界，不能把下一条输入计入当前卡片。
+  // 容量探测与实际渲染使用相同的分页规则。
   if (params.historyItems) {
     const page = buildHistoryPage(params.historyItems, {
       historyItemOffset, historyToolCallOffset, historyTextOffset: params.historyTextOffset,
@@ -1439,9 +1462,9 @@ function buildStreamingCardRender(params: {
       // 为最终状态、任务标签和续接提示预留容量。
       const payload = measureStreamingCardPayload(candidate.body);
       return candidate.componentCount <= maxComponents
-        && payload.payloadBytes < STREAMING_CARD_PAYLOAD_BYTES_LIMIT - 1024
+        && payload.payloadBytes < (params.payloadBytesLimit || STREAMING_CARD_PAYLOAD_BYTES_LIMIT) - STREAMING_CARD_FOOTER_RESERVE_BYTES
         && payload.markdownCount < STREAMING_CARD_MARKDOWN_COUNT_LIMIT;
-    });
+    }, params.splitOnUserInput);
     return { ...render(page.items), historyItemOffset, historyToolCallOffset,
       historyTextOffset: params.historyTextOffset || 0, toolCallOffset, next: page.next, hasMore: page.hasMore };
   }
@@ -1663,15 +1686,11 @@ function buildStreamingToolAppendOperations(
   };
 }
 
-function isToolPanelElementId(elementId: string): boolean {
-  return /^stream_tool(?:_panel)?_\d+$/.test(elementId);
-}
-
 /** Only patch panel decoration and markdown contents. Never send `expanded`
- * or replace an existing panel's children, so an open tool stays open. Each
+ * or replace an existing panel's children, so an open panel stays open. Each
  * operation records its own intermediate shadow for retries after partial success.
  */
-function buildToolPanelUpdateOperations(
+function buildPanelUpdateOperations(
   previousJson: string,
   desired: Record<string, any>,
   snapshot?: string,
@@ -1703,10 +1722,18 @@ function buildToolPanelUpdateOperations(
   if (current.tag !== 'collapsible_panel' || desired.tag !== current.tag
     || !Array.isArray(current.elements) || !Array.isArray(desired.elements)
     || current.elements.length > desired.elements.length) return null;
-  if (!patchDecoration(current, desired)) return null;
   for (let i = 0; i < desired.elements.length; i++) {
     const after = desired.elements[i];
     const before = current.elements[i];
+    if (after?.tag === 'markdown') {
+      if (!after.element_id || !before || !same(omit(before, ['content']), omit(after, ['content']))) return null;
+      if (!same(before, after)) {
+        current.elements[i] = after;
+        push({ kind: 'content', elementId: after.element_id, targetElementId: after.element_id,
+          element: after, content: after.content });
+      }
+      continue;
+    }
     if (!after?.element_id || after.tag !== 'collapsible_panel') return null;
     if (!before) {
       current.elements.push(after);
@@ -1727,6 +1754,9 @@ function buildToolPanelUpdateOperations(
         element: detail, content: detail.content });
     }
   }
+  // Update the group header count only after new child panels exist, so a mid-batch rollover
+  // never freezes a source card whose header claims more tools than it rendered.
+  if (!patchDecoration(current, desired)) return null;
   if (!same(current, desired)) return null;
   if (operations.length && snapshot) operations.at(-1)!.snapshot = snapshot;
   return operations;
@@ -1762,7 +1792,7 @@ function buildStreamingHistoryAppendOperations(
         elementJson,
         ...(snapshot ? { snapshot } : {}),
         ...(eventCount ? { eventCount } : {}),
-        ...(isToolPanelElementId(elementId) ? { preservesPanelState: true } : {}),
+        ...(element.tag === 'collapsible_panel' ? { preservesPanelState: true } : {}),
       });
       continue;
     }
@@ -1781,12 +1811,12 @@ function buildStreamingHistoryAppendOperations(
       continue;
     }
 
-    if (!isToolPanelElementId(elementId)) {
+    if (element.tag !== 'collapsible_panel') {
       return { operations: [], requiresFullRefresh: true };
     }
 
     const panelUpdates = canPatchPanels
-      ? buildToolPanelUpdateOperations(state.renderedHistoryElementJson[elementId]!, element, desired.toolSnapshots[elementId])
+      ? buildPanelUpdateOperations(state.renderedHistoryElementJson[elementId]!, element, desired.toolSnapshots[elementId])
       : null;
     if (!panelUpdates) return { operations: [], requiresFullRefresh: true };
     operations.push(...panelUpdates);
@@ -2329,7 +2359,7 @@ function describeUnsupportedPostElementFields(element: Record<string, unknown>, 
   return [`第 ${index + 1} 个 ${tag} 元素包含暂未支持的字段：${unsupported.join(', ')}`];
 }
 
-function parseFeishuPostContent(content: string): FeishuPostParseResult {
+function parseFeishuPostContent(content: string, renderImage?: (key: string) => string): FeishuPostParseResult {
   const imageKeys: string[] = [];
   const textParts: string[] = [];
   const warnings: string[] = [];
@@ -2361,7 +2391,7 @@ function parseFeishuPostContent(content: string): FeishuPostParseResult {
             // Mention in post — handled by isBotMentioned for group policy
           } else if (element.tag === 'img') {
             const key = element.image_key || element.file_key || element.imageKey;
-            if (key) imageKeys.push(key);
+            if (key) { imageKeys.push(key); if (renderImage) textParts.push(renderImage(key)); }
           } else if (element.tag === 'code_block' && typeof element.text === 'string') {
             appendPostBlock(
               textParts,
@@ -2531,6 +2561,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private running = false;
   private wsClient: lark.WSClient | null = null;
   private restClient: lark.Client | null = null;
+  private readonly cardMath = new FeishuCardMath(async (png) => {
+    const response = await this.withFeishuRequestTimeout<any>('formula', 'im.image.create:formula',
+      () => this.restClient!.im.image.create({ data: { image_type: 'message', image: png } }));
+    assertFeishuApiOk(response, 'im.image.create:formula');
+    const key = response?.data?.image_key || response?.image_key;
+    if (!key) throw new Error('Formula image upload returned no image key');
+    return String(key);
+  });
   private seenMessageIds = new Map<string, boolean>();
   private botOpenId: string | null = null;
   private botId: string | null = null;
@@ -2558,6 +2596,21 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private cardFinalizePromises = new Map<string, Promise<boolean>>();
   /** Desired stream state that arrives while the first CardKit card is still being created. */
   private pendingCardCreateStates = new Map<string, PendingStreamingCardCreateState>();
+  // Input-owned routing survives card creation failures and card replacements.
+  private streamReplyTargets = new Map<string, { chatId: string; messageId?: string; rootId?: string; threadId?: string; inThread: boolean }>();
+  private streamReplyChanges = new Map<string, Promise<boolean>>();
+
+  private rememberStreamReplyTarget(chatId: string, streamKey: string, messageId?: string): void {
+    // 无平台来源也是明确的路由，后续刷新不能借用群里最后一条输入。
+    if (!this.streamReplyTargets.has(streamKey)) {
+      if (messageId && /^(?:manual|every|then):/.test(messageId)) messageId = undefined;
+      // Feishu replies to a thread member stay in that thread even when
+      // reply_in_thread=false. Ordinary timeline streams must use message.create.
+      if (!parseTopicConversationId(chatId) && !this.isThreadReplyChat(chatId)) messageId = undefined;
+      this.streamReplyTargets.set(streamKey, { chatId, messageId, inThread: Boolean(messageId) && this.isThreadReplyChat(chatId) });
+    }
+  }
+
   /** Scheduled card creation promises per stream key — coalesces retries while congested. */
   private scheduledCardCreatePromises = new Map<string, Promise<boolean>>();
   private cardCreateRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2780,6 +2833,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
     this.inputCards.set(key, this.inputCards.size);
     this.updateCardMetadata(chatId, { ...metadata, userMessageCount: 1 }, key);
+    const replyToMessageId = this.isThreadReplyChat(chatId) ? messageId : undefined;
+    if (replyToMessageId) this.rememberStreamReplyTarget(chatId, key, replyToMessageId);
     Object.assign(this.pendingCardCreateState(key), {
       historyItems: metadata.concise ? conciseProgressHistory(0) : [], historyDriven: true,
     });
@@ -2787,7 +2842,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const previous = this.inputChatQueues.get(chatId) || Promise.resolve(true);
     const creating = previous.then(() => {
       this.inputCardCreates.delete(key);
-      return this.createStreamingCard(chatId, undefined, key);
+      return this.createStreamingCard(chatId, replyToMessageId, key);
     });
     this.inputCardCreates.set(key, creating);
     this.inputChatQueues.set(chatId, creating);
@@ -2998,7 +3053,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       siblings.push(item); children.set(item.upper_message_id, siblings);
     }
     const seen = new Set<string>();
-    const resources = new Set<string>();
+    const resources = new Map<string, string>();
     let remainingChars = 64_000;
     let count = 0;
     let bytes = attachments.reduce((total, file) => total + file.size, 0);
@@ -3020,48 +3075,49 @@ export class FeishuAdapter extends BaseChannelAdapter {
         }
         content = rendered.length ? `<merged_messages>\n${rendered.join('\n')}\n</merged_messages>` : '[合并消息未返回可读取的子消息]';
       } else {
-        const resourceRefs = (value: string): Array<{ key: string; kind: string; name?: string }> => {
+        const resourceRefs = (value: string): Array<{ key: string; kind: string; name?: string; size?: number }> => {
           if (type === 'post') return parseFeishuPostContent(value).imageKeys.map((key) => ({ key, kind: 'image' }));
           if (!['image', 'file', 'audio', 'video', 'media'].includes(type)) return [];
           const resource = extractFeishuResourceInfo(value);
-          return resource.fileKey ? [{ key: resource.fileKey, kind: type, name: resource.name }] : [];
+          return resource.fileKey ? [{ key: resource.fileKey, kind: type, name: resource.name, size: resource.size }] : [];
         };
         const keys = resourceRefs(body);
         let originalKeys: ReturnType<typeof resourceRefs> | undefined;
-        if (item.upper_message_id && keys.length && downloadAttachments && resources.size < 20 && bytes < MAX_FILE_SIZE) {
+        if (item.upper_message_id && keys.length && downloadAttachments) {
           // Merged children retain original message IDs but contain different resource keys.
-          // Resolve the original only inside this chat; never assume merged keys are downloadable.
+          // The user forwarded this exact original message. Resolve its key across chats when the bot can read it; never guess by filename.
           const original = (await this.fetchMessagesById(id)).find((candidate) => candidate.message_id === id
-            && !candidate.upper_message_id && !candidate.deleted && !candidate.updated && candidate.msg_type === type
-            && Boolean(expectedChatId) && candidate.chat_id === expectedChatId);
+            && !candidate.upper_message_id && !candidate.deleted && !candidate.updated && candidate.msg_type === type);
           if (original) {
             const refs = resourceRefs(original.body?.content || '');
             if (refs.length === keys.length) originalKeys = refs;
           }
         }
-        const notes: string[] = [];
+        const notes = new Map<string, string>();
         for (const [index, resource] of keys.entries()) {
-          if (!downloadAttachments) break;
           const key = `${id}:${resource.key}`;
-          if (resources.has(key)) continue;
-          if (attachments.length >= 20 || resources.size >= 20 || bytes >= MAX_FILE_SIZE) { notes.push('[附件总量超限，未继续下载]'); break; }
-          resources.add(key);
-          // Feishu message-resource/get rejects merged children with 234043.
-          // Preserve their identity without claiming the bytes were attached.
-          if (item.upper_message_id && !originalKeys) {
-            notes.push(`合并转发附件：${resource.name || resource.key}（${resource.kind}）。飞书资源接口不支持下载合并转发子消息；需要直接发送附件，或引用非合并的原始附件消息。`);
-            continue;
-          }
+          const cached = resources.get(key);
+          if (cached) { notes.set(resource.key, cached); continue; }
+          let note: string;
+          const merged = Boolean(item.upper_message_id && !originalKeys);
           const download = originalKeys?.[index] || resource;
-          const file = await this.downloadResource(id, download.key, download.kind, download.name);
-          if (!file) { notes.push(`附件下载失败：${resource.name || resource.key}；原消息 ID：${id}`); continue; }
-          if (bytes + file.size > MAX_FILE_SIZE) { notes.push(`附件总量超限，未附加：${file.name}`); continue; }
-          attachments.push(file); bytes += file.size;
-          notes.push(`已附加${file.type.startsWith('image/') ? '图片' : '文件'}：${file.name}（${file.type}，${file.size} 字节）`);
+          const describe = (reason: string) => describeDeferredFeishuAttachment({ messageId: id,
+            fileKey: download.key, type: download.kind, name: download.name, size: download.size,
+            appId: this.appId, reason, merged });
+          if (!downloadAttachments) note = describe('当前消息为控制命令，未自动下载引用附件。');
+          else if (attachments.length >= 20 || resources.size >= 20 || bytes >= MAX_FILE_SIZE) note = describe('附件总量超限，未继续自动下载。');
+          else if (merged) note = describe('飞书资源接口不支持下载合并转发子消息，尚未取得可访问的原始附件。');
+          else {
+            const result = await this.readInboundAttachment(id, download.key, download.kind, download.name, download.size, MAX_FILE_SIZE - bytes);
+            note = result.content;
+            if (result.file) { attachments.push(result.file); bytes += result.file.size; }
+          }
+          resources.set(key, note); notes.set(resource.key, note);
         }
-        if (notes.length) {
-          const rendered = type === 'post' ? parseFeishuPostContent(body).extractedText : type === 'image' ? '引用的图片' : body;
-          content = [rendered, ...notes].filter(Boolean).join('\n');
+        if (keys.length) {
+          content = type === 'post'
+            ? parseFeishuPostContent(body, (key) => notes.get(key) || '').extractedText
+            : [...notes.values()].join('\n');
         }
       }
       if (type !== 'merge_forward') {
@@ -3466,6 +3522,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
     };
   }
 
+  buildChatOpenLink(chatId: string): string | null {
+    return buildFeishuChatOpenLink(this.site, chatId);
+  }
+
   async notifyGroupChatCreated(address: ChannelAddress, _group: CreatedGroupChat): Promise<void> {
     if (this.isGroupAuthorized()) return;
     const result = await this.send({
@@ -3473,8 +3533,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       text: '群聊消息权限确认',
       richCard: await this.buildGroupAuthorizationCard(),
     });
-    if (!result.ok) {
-      console.warn('[feishu-adapter] Failed to send group authorization card:', result.error || result.httpStatus);
+    if (!result.ok) {      console.warn('[feishu-adapter] Failed to send group authorization card:', result.error || result.httpStatus);
     }
   }
 
@@ -3645,14 +3704,155 @@ export class FeishuAdapter extends BaseChannelAdapter {
    * Create the streaming card as early as possible.
    * Called by bridge-manager via onMessageStart().
    */
-  onMessageStart(chatId: string, streamKey?: string): void {
+  onMessageStart(chatId: string, streamKey?: string, requestMessageId?: string): void {
     if (this.isCloudDocumentChatId(chatId)) return;
-    const messageId = this.lastIncomingMessageId.get(chatId);
+    const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const messageId = requestMessageId ?? this.lastIncomingMessageId.get(chatId);
+    this.rememberStreamReplyTarget(chatId, cardKey, messageId);
+
+    // If this stream adopted an existing card across a bridge restart, reuse it directly.
+    if (this.activeCards.has(cardKey)) return;
 
     // Create streaming card (fire-and-forget — fallback to traditional if fails)
     if (messageId && this.isStreamingEnabled()) {
       this.createStreamingCard(chatId, messageId, streamKey).catch(() => {});
     }
+  }
+
+  getStreamingCardHandle(chatId: string, streamKey?: string) {
+    const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const state = this.activeCards.get(cardKey);
+    if (!state || state.restoringHistory) return null;
+    return {
+      cardId: state.cardId,
+      messageId: state.messageId,
+      sequence: state.sequence,
+      ...(state.replyToMessageId ? { replyToMessageId: state.replyToMessageId } : {}),
+      ...(state.replyInThread !== undefined ? { replyInThread: state.replyInThread } : {}),
+      startTime: state.startTime,
+      page: {
+        continuationIndex: state.continuationIndex,
+        historyItemOffset: state.historyItemOffset,
+        historyToolCallOffset: state.historyToolCallOffset,
+        historyTextOffset: state.historyTextOffset || 0,
+        toolCallOffset: state.toolCallOffset,
+        historyPayloadBytesLimit: state.historyPayloadBytesLimit,
+      },
+    };
+  }
+
+  adoptStreamingCardHandle(
+    chatId: string,
+    streamKey: string,
+    handle: StreamingCardHandle,
+  ): boolean {
+    if (!handle.cardId || !handle.messageId || !this.restClient) return false;
+    const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const now = Date.now();
+    const metadata = normalizeStreamMetadata(this.pendingStreamMetadata.get(cardKey));
+    const actionRows = this.streamActionRows.get(cardKey) || [];
+    const perf = createFeishuCardPerfStats({
+      now,
+      createCardMs: 0,
+      sendMessageMs: 0,
+      initialPayloadBytes: 0,
+      initialComponentCount: 0,
+    });
+    const state: FeishuCardState = {
+      chatId,
+      cardId: handle.cardId,
+      messageId: handle.messageId,
+      replyToMessageId: handle.replyToMessageId,
+      replyInThread: handle.replyInThread,
+      // Advance sequence safely past any pre-restart in-flight CardKit request.
+      sequence: Math.max(0, handle.sequence) + 20,
+      continuationIndex: handle.page?.continuationIndex || 1,
+      restoringHistory: true,
+      startTime: handle.startTime || now,
+      taskItems: [],
+      toolCalls: [],
+      historyItems: [],
+      injectedHistoryItems: [],
+      historyItemOffset: handle.page?.historyItemOffset || 0,
+      historyToolCallOffset: handle.page?.historyToolCallOffset || 0,
+      historyTextOffset: handle.page?.historyTextOffset || 0,
+      historyPayloadBytesLimit: handle.page?.historyPayloadBytesLimit,
+      toolCallOffset: handle.page?.toolCallOffset || 0,
+      historyDriven: false,
+      thinking: false,
+      pendingText: '',
+      pendingTasksText: '',
+      pendingStatusText: INITIAL_STREAMING_STATUS,
+      terminalContextUsageText: '',
+      terminalLastResponseText: '',
+      terminalLastIoText: '',
+      renderedText: '',
+      renderedTextLayoutSignature: '',
+      renderedTasksText: '',
+      renderedHistoryElementIds: [],
+      renderedHistoryItemCount: 0,
+      renderedHistoryElementJson: {},
+      renderedToolSnapshots: {},
+      renderedToolEventCounts: {},
+      renderedStatusText: '',
+      renderedHistorySignature: '',
+      actionRows,
+      renderedActionSignature: '',
+      metadata,
+      renderedMetadataSignature: '',
+      renderedComponentCount: 0,
+      desiredRevision: 1,
+      shadowRevision: 0,
+      // Force full card.update on first post-restart flush since remote DOM shadow is unknown.
+      shadowTrust: 'unknown',
+      lastUpdateAt: 0,
+      throttleTimer: null,
+      flushInFlight: null,
+      backgroundFlushInFlight: null,
+      flushQueued: false,
+      lastFlushStartedAt: null,
+      nextFlushEarliestAt: null,
+      lastSuccessfulFlushAt: null,
+      lastFlushErrorAt: null,
+      lastFlushError: null,
+      consecutiveFlushFailures: 0,
+      lastFullRefreshAttemptAt: now,
+      lastSuccessfulFullRefreshAt: null,
+      perf,
+    };
+    this.activeCards.set(cardKey, state);
+    if (handle.replyToMessageId) {
+      this.streamReplyTargets.set(cardKey, {
+        chatId,
+        messageId: handle.replyInThread || parseTopicConversationId(chatId) ? handle.replyToMessageId : undefined,
+        inThread: Boolean(handle.replyInThread),
+      });
+    }
+    return true;
+  }
+
+  onStreamHistoryReplayComplete(chatId: string, streamKey: string): void {
+    const cardKey = this.resolveStreamKey(chatId, streamKey);
+    const state = this.activeCards.get(cardKey);
+    if (!state?.restoringHistory) return;
+    // Older checkpoints have no page cursor. Rebuild pages locally and refresh
+    // the latest page once; never publish a backlog as a burst of new messages.
+    if (state.historyItemOffset >= state.historyItems.length) {
+      state.historyItemOffset = 0;
+      state.historyToolCallOffset = 0;
+      state.historyTextOffset = 0;
+    }
+    if (state.historyDriven) {
+      while (true) {
+        const page = this.currentStreamingCardRender(state, state.pendingText || '',
+          state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
+        if (!page.hasMore || !page.next) break;
+        Object.assign(state, page.next);
+      }
+    }
+    state.restoringHistory = false;
+    this.markStreamingDesiredDirty(state);
+    this.scheduleCardFlush(cardKey);
   }
 
   /**
@@ -3664,6 +3864,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId));
     // Clean up any orphaned card state (normally cleaned by finalizeCard)
     this.cleanupCard(chatId, streamKey);
+    const key = this.resolveStreamKey(chatId, streamKey);
+    this.streamReplyTargets.delete(key);
+    this.streamReplyChanges.delete(key);
   }
 
   // ── Card Action Handler ─────────────────────────────────────
@@ -3824,6 +4027,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const cardKey = this.resolveStreamKey(chatId, streamKey);
     if (!this.restClient || this.activeCards.has(cardKey)) return Promise.resolve(false);
 
+    // Only acknowledged input can change the logical destination; never the latest chat message.
+    this.rememberStreamReplyTarget(chatId, cardKey, replyToMessageId);
+    const pending = this.pendingCardCreateState(cardKey);
+    pending.replyTarget = this.streamReplyTargets.get(cardKey) || pending.replyTarget
+      || { messageId: replyToMessageId, inThread: this.isThreadReplyChat(chatId) };
+    replyToMessageId = pending.replyTarget.messageId;
+
     // In-flight guard: if creation is already in progress, return the existing promise
     const existing = this.inputCardCreates.get(cardKey) || this.cardCreatePromises.get(cardKey);
     if (existing) return existing;
@@ -3961,6 +4171,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (!this.restClient) return false;
     // Callers already resolved the key. It must stay stable across native input handoffs.
     const cardKey = streamKey?.trim() || chatId;
+    const replyInThread = initialState?.replyInThread
+      ?? this.pendingCardCreateStates.get(cardKey)?.replyTarget?.inThread
+      ?? this.isThreadReplyChat(chatId);
     const cardkit = (this.restClient as any).cardkit?.v1;
     if (!cardkit?.card) {
       console.warn('[feishu-adapter] CardKit v1 API is unavailable in the current Feishu SDK client');
@@ -4003,14 +4216,16 @@ export class FeishuAdapter extends BaseChannelAdapter {
         chatId,
         metadata: initialMetadata,
         historyItems: initialHistoryItems,
+        splitOnUserInput: !replyInThread,
         historyItemOffset: initialState?.historyItemOffset,
         historyToolCallOffset: initialState?.historyToolCallOffset,
         historyTextOffset: initialState?.historyTextOffset,
+        payloadBytesLimit: initialState?.historyPayloadBytesLimit,
         toolCallOffset: initialState?.toolCallOffset,
         conciseEvicted,
       });
       const cardBody = render.body;
-      const initialCardJson = JSON.stringify(cardBody);
+      const initialCardJson = await this.cardMath.json(JSON.stringify(cardBody));
       const initialPayloadBytes = Buffer.byteLength(initialCardJson, 'utf8');
       console.log('[feishu-adapter] Streaming card create payload:', {
         stream_key: cardKey,
@@ -4050,7 +4265,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       // Step 2: Send card as IM message
       const cardContent = JSON.stringify({ type: 'card', data: { card_id: cardId } });
       const sendStartedAt = Date.now();
-      const msgResp = await this.createImMessage(chatId, 'interactive', cardContent, replyToMessageId);
+      const msgResp = await this.createImMessage(chatId, 'interactive', cardContent, replyToMessageId, undefined, replyInThread);
       const sendMessageMs = Date.now() - sendStartedAt;
 
       const messageId = msgResp?.data?.message_id;
@@ -4091,6 +4306,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         cardId,
         messageId,
         replyToMessageId,
+        replyInThread,
         sequence: 0,
         continuationIndex: initialState?.continuationIndex ?? 1,
         startTime: initialState?.startTime ?? now,
@@ -4101,6 +4317,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         historyItemOffset: render.historyItemOffset,
         historyToolCallOffset: render.historyToolCallOffset,
         historyTextOffset: render.historyTextOffset,
+        historyPayloadBytesLimit: initialState?.historyPayloadBytesLimit,
         renderedPageNext: render.next,
         renderedPageHasMore: render.hasMore,
         renderedForkSource: renderedForkSource(render),
@@ -4151,6 +4368,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
         perf,
       };
       this.activeCards.set(cardKey, state);
+      const desiredTarget = this.streamReplyTargets.get(cardKey);
+      if (desiredTarget && (desiredTarget.messageId !== state.replyToMessageId || desiredTarget.inThread !== state.replyInThread)) {
+        this.markStreamingDesiredDirty(state);
+        this.scheduleCardFlush(cardKey);
+      }
+
 
       const latestActionRows = this.streamActionRows.get(cardKey) || [];
       if (!initialState && cardActionRowsSignature(latestActionRows) !== cardActionRowsSignature(actionRows)) {
@@ -4256,15 +4479,18 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   private enqueueCardFlush(streamKey: string): void {
     const state = this.activeCards.get(streamKey);
-    if (!state || state.closingStream) return;
+    if (!state || state.closingStream || state.restoringHistory) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
     }
 
     state.lastFlushStartedAt = Date.now();
-    const flushPromise = this.flushCardUpdate(streamKey)
+    // 先登记请求，再开始渲染；同步进入续卡时也必须继承同一个 in-flight promise。
+    const flushPromise = Promise.resolve().then(() => this.flushCardUpdate(streamKey))
       .catch((err: unknown) => {
+        const current = this.activeCards.get(streamKey);
+        if (current) this.markCardFlushFailure(current, err);
         console.warn('[feishu-adapter] cardElement.content failed:', err instanceof Error ? err.message : err);
       })
       .finally(() => {
@@ -4283,7 +4509,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private scheduleCardFlush(streamKey: string): void {
     if (this.runtimeHandoffInProgress) return;
     const state = this.activeCards.get(streamKey);
-    if (!state || state.closingStream) return;
+    if (!state || state.closingStream || state.restoringHistory) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
@@ -4327,9 +4553,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
       chatId: state.chatId,
       metadata,
       historyItems: state.historyDriven ? state.historyItems : undefined,
+      splitOnUserInput: !state.replyInThread,
       historyItemOffset: state.historyItemOffset,
       historyToolCallOffset: state.historyToolCallOffset,
       historyTextOffset: state.historyTextOffset,
+      payloadBytesLimit: state.historyPayloadBytesLimit,
       toolCallOffset: state.toolCallOffset,
       maxComponents,
       conciseEvicted: state.conciseEvicted ??= new Set(),
@@ -4435,6 +4663,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     actionRows: FeishuCardActionButton[][],
     metadata: StructuredStreamingUiMetadata,
     reason = 'component_count',
+    replyTarget?: { messageId?: string; inThread: boolean },
   ): Promise<boolean> {
     const cardkit = (this.restClient as any)?.cardkit?.v1;
     if (!cardkit?.card?.settings) return false;
@@ -4443,6 +4672,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const nextInitialState: StreamingCardInitialState = {
       conciseEvicted: reason === 'user_message' ? undefined : state.conciseEvicted,
       userMessageCount: reason === 'user_message' ? (state.userMessageCount ?? 0) + 1 : state.userMessageCount,
+      replyInThread: replyTarget?.inThread ?? state.replyInThread,
       content,
       tasksText,
       statusText,
@@ -4459,6 +4689,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       historyItemOffset: offsets.historyItemOffset,
       historyToolCallOffset: offsets.historyToolCallOffset,
       historyTextOffset: offsets.historyTextOffset,
+      historyPayloadBytesLimit: state.historyPayloadBytesLimit,
       toolCallOffset: offsets.toolCallOffset,
       continuationIndex: state.continuationIndex + 1,
       startTime: state.startTime,
@@ -4472,7 +4703,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     };
     const created = await this._doCreateStreamingCard(
       state.chatId,
-      state.replyToMessageId,
+      replyTarget ? replyTarget.messageId : state.replyToMessageId,
       streamKey,
       nextInitialState,
       flushCarry,
@@ -4489,6 +4720,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         this.markCardFlushQueued(next);
       }
       if (state.desiredRevision !== initialRevision) {
+        this.rebaseStreamingHistoryPage(next, state.historyItems);
         next.historyItems = state.historyItems;
         next.toolCalls = state.toolCalls;
         next.pendingText = state.pendingText;
@@ -4505,7 +4737,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         next.flushQueued = true;
       }
       try {
-        await this.finalizeRolloverSourceCard(streamKey, state);
+        await this.finalizeRolloverSourceCard(streamKey, state, reason === 'input_topic_changed' ? next.messageId : undefined);
       } catch (error) {
         // 新卡已发送，不能回滚到旧卡继续输出。
         console.warn('[feishu-adapter] Continuation sent but previous card finalization failed:', error);
@@ -4537,7 +4769,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     metadata: StructuredStreamingUiMetadata,
     reason: string,
   ): Promise<boolean> {
-    // 飞书 payload 限制不是组件数问题；从“上一个已渲染 group”后续接，保留当前正在更新的 group。
+    // 真正的 payload 限制从“上一个已渲染 group”后续接，保留当前正在更新的 group。
     const offsets = this.streamingCardContinuationOffsets(state);
     console.log('[feishu-adapter] Streaming card forcing continuation rollover:', {
       streamKey,
@@ -4563,11 +4795,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private async finalizeRolloverSourceCard(
     streamKey: string,
     state: FeishuCardState,
+    nextTopicMessageId?: string,
   ): Promise<void> {
     const cardkit = (this.restClient as any)?.cardkit?.v1;
     const nowMs = Date.now();
     const statusText = joinFooterParts([
-      '已续接到下一条',
+      nextTopicMessageId ? `回复已转到[新话题](https://${this.site === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn'}/client/message/open?message_id=${encodeURIComponent(nextTopicMessageId)})` : '已续接到下一条',
       formatFooterClockTime(nowMs),
       `耗时 ${formatFooterDuration(nowMs - state.startTime)}`,
       resolveTerminalLastResponse(state),
@@ -4616,10 +4849,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
         : state.toolCalls.slice(state.toolCallOffset, state.toolCallOffset + renderedToolCount);
       const staticCard = buildStreamingCardBody(
         state.historyDriven ? state.pendingText || '' : state.renderedText || '',
-        state.renderedTasksText || EMPTY_STREAMING_TASKS,
+        // The successfully delivered continuation now owns the live todo list.
+        EMPTY_STREAMING_TASKS,
         statusText,
         renderedTools,
-        state.actionRows,
+        [],
         state.chatId,
         { ...state.metadata, template: 'grey' },
         renderedHistoryItems,
@@ -4632,7 +4866,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           .map((id) => JSON.parse(state.renderedHistoryElementJson[id]!));
       }
       staticCard.config = { wide_screen_mode: true };
-      const staticCardJson = JSON.stringify(staticCard);
+      const staticCardJson = await this.cardMath.json(JSON.stringify(staticCard));
       if (describeStreamingCardPayloadPressure(measureStreamingCardPayload(staticCard), state.metadata)) {
         throw new Error('Rollover source card exceeds payload budget');
       }
@@ -4787,7 +5021,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     });
 
     let fullRefreshReason: string | null = null;
-    if (desiredRender.render.hasMore || state.historyTextOffset) {
+    if (state.streamingModeExpired && (state.shadowTrust !== 'trusted' || snapshot.revision !== state.shadowRevision)) {
+      fullRefreshReason = 'streaming_mode_expired';
+    } else if (desiredRender.render.hasMore || state.historyTextOffset) {
       fullRefreshReason = 'history_page';
     } else if (snapshot.metadata.concise && historySignature !== state.renderedHistorySignature
       && desiredRender.render.historyItems?.some(item => item.type !== 'markdown' || item.variant !== 'concise_progress')) {
@@ -4937,12 +5173,21 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   private async flushCardUpdate(streamKey: string): Promise<void> {
     const state = this.activeCards.get(streamKey);
-    if (!state || !this.restClient) return;
+    if (!state || state.restoringHistory || !this.restClient) return;
     const cardkit = (this.restClient as any).cardkit?.v1;
     if (!cardkit?.cardElement?.content) return;
 
     const snapshot = this.snapshotStreamingDesiredState(state);
     const limits = streamingCardLimits(snapshot.metadata);
+    const replyTarget = this.streamReplyTargets.get(streamKey);
+    if (replyTarget && (replyTarget.messageId !== state.replyToMessageId || replyTarget.inThread !== state.replyInThread)) {
+      await this.rolloverStreamingCard(streamKey, state, {
+        historyItemOffset: state.historyItemOffset, historyToolCallOffset: state.historyToolCallOffset,
+        historyTextOffset: state.historyTextOffset, toolCallOffset: state.toolCallOffset,
+      }, snapshot.rawContent, snapshot.tasksText, snapshot.statusText, snapshot.actionRows, snapshot.metadata,
+      'input_topic_changed', replyTarget);
+      return;
+    }
     const rolloverOffsets = this.shouldRolloverStreamingCard(
       state,
       snapshot.rawContent,
@@ -4962,7 +5207,6 @@ export class FeishuAdapter extends BaseChannelAdapter {
         markdown_count: rolloverOffsets.payload?.markdownCount,
         limit: limits.components,
         payload_bytes_limit: limits.bytes,
-        payload_chars_limit: limits.chars,
         markdown_count_limit: limits.markdown,
       });
       await this.rolloverStreamingCard(
@@ -5108,26 +5352,26 @@ export class FeishuAdapter extends BaseChannelAdapter {
           && (batchableUpdates.length > 1 || batchableUpdates.some((item) => item.kind === 'patch'))
           && typeof cardkit.card?.batchUpdate === 'function'
         ) {
-          const actions = batchableUpdates.map((item) => {
+          const actions = await Promise.all(batchableUpdates.map(async (item) => {
             if (item.kind === 'patch') {
               if (!item.partialElement) throw new Error('batch patch partialElement is unavailable');
               return {
                 action: 'partial_update_element',
                 element_id: item.elementId,
-                partial_element: JSON.stringify(item.partialElement),
+                partial_element: await this.cardMath.json(JSON.stringify(item.partialElement)),
               };
             }
             if (!item.element) throw new Error('batch create element is unavailable');
             const action: Record<string, unknown> = {
               action: 'add_elements',
               type: 'append',
-              elements: JSON.stringify([item.element]),
+              elements: await this.cardMath.json(JSON.stringify([item.element])),
             };
             if (item.targetElementId) action.target_element_id = item.targetElementId;
             return action;
-          });
+          }));
           const batchStartedAt = Date.now();
-          const result = await this.withStreamingCardRequest(streamKey, state, `card.batchUpdate:${batchableUpdates.map((item) => item.elementId).join(',')}`, () => cardkit.card.batchUpdate({
+          const result = await this.withFeishuRequestTimeout(streamKey, `card.batchUpdate:${batchableUpdates.map((item) => item.elementId).join(',')}`, () => cardkit.card.batchUpdate({
             path: { card_id: cardId },
             data: {
               actions: JSON.stringify(actions),
@@ -5179,18 +5423,23 @@ export class FeishuAdapter extends BaseChannelAdapter {
         }
 
         if (update.kind === 'content') {
-          let sequence = state.sequence;
+          const sequence = state.sequence;
+          const previousJson = Object.values(state.renderedHistoryElementJson).find(json => json.includes(`"${update.elementId}"`));
+          const replaceMathElement = findMarkdownFormulas(update.content || '').length > 0
+            || (previousJson && renderedElementHasFormula(JSON.parse(previousJson), update.elementId));
           const backgroundPromise = this.dispatchFeishuRequestInBackground(
             streamKey,
-            state,
-            `cardElement.content:${update.elementId}`,
-            () => {
-              sequence = state.sequence;
-              return cardkit.cardElement.content({
+            `cardElement.${replaceMathElement ? 'update' : 'content'}:${update.elementId}`,
+            async () => replaceMathElement
+              ? cardkit.cardElement.update({
+                path: { card_id: cardId, element_id: update.elementId },
+                data: { element: JSON.stringify(await this.cardMath.element({ tag: 'markdown',
+                  element_id: update.elementId, content: update.content || '', text_align: 'left', text_size: 'normal' })), sequence },
+              })
+              : cardkit.cardElement.content({
                 path: { card_id: cardId, element_id: update.elementId },
                 data: { content: update.content || '', sequence },
-              });
-            },
+              }),
             {
               onSuccess: () => {
                 const current = this.activeCards.get(streamKey);
@@ -5218,6 +5467,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
               onError: async (err) => {
                 const current = this.activeCards.get(streamKey);
                 if (!current || current.cardId !== cardId || current.closingStream) return;
+                if (isFeishuCardStreamingExpiredError(err)) {
+                  current.streamingModeExpired = true;
+                  this.markCardFlushQueued(current);
+                  return;
+                }
                 if (isFeishuCardPayloadLimitError(err)) {
                   // Keep this request in flight through the state handoff. Otherwise
                   // its cleanup runs on the source card before the continuation
@@ -5265,12 +5519,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.create || !update.element) {
             throw new Error('cardElement.create is unavailable');
           }
-          const result = await this.withStreamingCardRequest(streamKey, state, `cardElement.create:${update.elementId}`, () => cardkit.cardElement.create({
+          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.create:${update.elementId}`, async () => cardkit.cardElement.create({
             path: { card_id: cardId },
             data: {
               type: 'append',
               ...(update.targetElementId ? { target_element_id: update.targetElementId } : {}),
-              elements: JSON.stringify([update.element]),
+              elements: await this.cardMath.json(JSON.stringify([update.element])),
               sequence: state.sequence,
             },
           }));
@@ -5279,10 +5533,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.patch || !update.partialElement) {
             throw new Error('cardElement.patch is unavailable');
           }
-          const result = await this.withStreamingCardRequest(streamKey, state, `cardElement.patch:${update.elementId}`, () => cardkit.cardElement.patch({
+          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.patch:${update.elementId}`, async () => cardkit.cardElement.patch({
             path: { card_id: cardId, element_id: update.elementId },
             data: {
-              partial_element: JSON.stringify(update.partialElement),
+              partial_element: await this.cardMath.json(JSON.stringify(update.partialElement)),
               sequence: state.sequence,
             },
           }));
@@ -5313,7 +5567,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
           break;
         }
       } catch (err) {
-        if (isFeishuCardPayloadLimitError(err)) {
+        if (isFeishuCardStreamingExpiredError(err)) {
+          state.streamingModeExpired = true;
+          this.markCardFlushQueued(state);
+          break;
+        } else if (isFeishuCardPayloadLimitError(err)) {
           const rolled = await this.forceStreamingCardContinuationRollover(
             streamKey,
             state,
@@ -5377,10 +5635,26 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const cardKey = this.resolveStreamKey(chatId, streamKey);
     const state = this.activeCards.get(cardKey);
     if (!state) return;
+    this.rebaseStreamingHistoryPage(state, items);
     state.historyItems = items;
     state.historyDriven = true;
     this.markStreamingDesiredDirty(state);
     this.scheduleCardFlush(cardKey);
+  }
+
+  private rebaseStreamingHistoryPage(state: FeishuCardState, items: StreamingHistoryItem[]): void {
+    // A partial replay is not a replacement of the text underlying the saved cursor.
+    if (state.restoringHistory) return;
+    const startChanged = !historyTextCursorMatches(state.historyItems, items, state);
+    const endChanged = state.renderedPageNext
+      && !historyTextCursorMatches(state.historyItems, items, state.renderedPageNext);
+    if (!startChanged && !endChanged) return;
+    if (startChanged) state.historyTextOffset = 0;
+    // 旧页的确认位置属于旧文本；先原地重绘新版，再计算是否继续分页。
+    state.renderedPageNext = undefined;
+    state.renderedPageHasMore = false;
+    state.renderedHistoryItemCount = 0;
+    state.shadowTrust = 'unknown';
   }
 
   private async awaitCardFlushCompletion(
@@ -5445,8 +5719,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
       try { await pending; } catch { /* creation failed — no card to finalize */ }
     }
 
-    let state = this.activeCards.get(cardKey);
-    if (!state || !this.restClient) return false;
+    const initialState = this.activeCards.get(cardKey);
+    if (!initialState || !this.restClient) return false;
+    this.onStreamHistoryReplayComplete(chatId, cardKey);
+    let state: FeishuCardState = initialState;
     const cardkit = (this.restClient as any).cardkit?.v1;
     if (!cardkit?.card?.settings || !cardkit?.card?.update) return false;
 
@@ -5455,12 +5731,16 @@ export class FeishuAdapter extends BaseChannelAdapter {
       clearTimeout(state.throttleTimer);
       state.throttleTimer = null;
     }
+    const target = this.streamReplyTargets.get(cardKey);
+    if (target && (target.messageId !== state.replyToMessageId || target.inThread !== state.replyInThread)) this.enqueueCardFlush(cardKey);
     const finalizeWaitStartedAt = Date.now();
     const stateBeforeFlushWait = state;
     const flushed = await this.awaitCardFlushCompletion(cardKey);
     const activeState = this.activeCards.get(cardKey);
     if (!activeState) return false;
     state = activeState;
+    const finalTarget = this.streamReplyTargets.get(cardKey);
+    if (flushed && finalTarget && (finalTarget.messageId !== state.replyToMessageId || finalTarget.inThread !== state.replyInThread)) return false;
     if (state !== stateBeforeFlushWait) {
       console.log('[feishu-adapter] Card finalization adopted continuation card after flush handoff:', {
         stream_key: cardKey,
@@ -5479,26 +5759,84 @@ export class FeishuAdapter extends BaseChannelAdapter {
       state.flushQueued = false;
     }
 
-    // 批量恢复可能仍有多页。逐页确认发送，最后才写终态；失败保留当前卡以供重试。
-    while (state.historyDriven) {
-      const remaining = this.currentStreamingCardRender(state, state.pendingText || '',
-        state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
-      const pendingUserBoundary = state.metadata.concise
-        && (state.metadata.userMessageCount ?? 0) > (state.userMessageCount ?? 0);
-      if (!remaining.hasMore && !state.renderedPageHasMore && !pendingUserBoundary) break;
-      const previousCardId = state.cardId;
-      const previousRevision = state.shadowRevision;
-      await this.flushCardUpdate(cardKey);
-      state = this.activeCards.get(cardKey)!;
-      if (state.cardId === previousCardId && (state.consecutiveFlushFailures > 0
-        || (state.shadowRevision === previousRevision && !state.renderedPageHasMore))) return false;
-    }
-
     let terminalReactionEmoji: string | null = null;
     let streamingModeClosed = false;
-    state.closingStream = true;
+    let historyDrained = false;
     try {
-      // Step 1: Close streaming mode
+      let finalCardJson: string;
+      let finalRender: StreamingCardRenderResult;
+      let finalBody: Record<string, unknown>;
+      let finalComponentCount: number;
+      let elapsedMs: number;
+      // 公式出站转换会增加真实字节数。关闭流式模式前验证最终页，
+      // 超限时缩小同一分页器的预算，再排空剩余页，不能只写完成状态。
+      for (;;) {
+        historyDrained = false;
+        // 批量恢复可能仍有多页。逐页确认发送，最后才写终态；失败从未完成页恢复。
+        while (state.historyDriven) {
+          const remaining = this.currentStreamingCardRender(state, state.pendingText || '',
+            state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
+          const pendingUserBoundary = state.metadata.concise
+            && (state.metadata.userMessageCount ?? 0) > (state.userMessageCount ?? 0);
+          if (!remaining.hasMore && !state.renderedPageHasMore && !pendingUserBoundary) break;
+          const previousCardId = state.cardId;
+          const previousRevision = state.shadowRevision;
+          this.enqueueCardFlush(cardKey);
+          if (!await this.awaitCardFlushCompletion(cardKey)) return false;
+          state = this.activeCards.get(cardKey)!;
+          if (state.cardId === previousCardId && (state.consecutiveFlushFailures > 0
+            || (state.shadowRevision === previousRevision && !state.renderedPageHasMore))) return false;
+        }
+        historyDrained = true;
+
+        // 先构造并检查最终卡，避免关闭流式模式后才发现超限。
+        const statusLabels: Record<string, string> = {
+          completed: '已结束',
+          interrupted: '⚠️ 已停止',
+          error: extractTerminalErrorStatus(state.pendingStatusText) || '❌ 异常',
+        };
+        const finalizedAtMs = Date.now();
+        elapsedMs = finalizedAtMs - state.startTime;
+        const footer = {
+          status: statusLabels[status] ?? status,
+          currentTime: formatFooterClockTime(finalizedAtMs),
+          elapsed: `耗时 ${formatFooterDuration(elapsedMs)}`,
+          lastResponse: resolveTerminalLastResponse(state),
+          context: resolveTerminalContextUsage(state),
+          lastIo: resolveTerminalLastIo(state),
+        };
+
+        const existingText = state.pendingText || '';
+        const trimmedExisting = existingText.trim();
+        const trimmedResponse = responseText.trim();
+        let finalText = trimmedResponse || trimmedExisting;
+        // Structured history already owns the answer. A terminal reason belongs
+        // in its own row; merging the answer into it would render that text twice.
+        if (!state.historyDriven && trimmedExisting && trimmedResponse && trimmedResponse !== trimmedExisting && !trimmedExisting.includes(trimmedResponse)) {
+          finalText = `${trimmedExisting}\n\n${trimmedResponse}`;
+        }
+
+        finalRender = this.currentStreamingCardRender(state, finalText,
+          state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
+        finalCardJson = await this.cardMath.json(buildFinalCardJson(finalText, state.taskItems, finalRender.tools,
+          footer, status, state.actionRows, state.chatId, state.metadata, finalRender.historyItems));
+        finalBody = JSON.parse(finalCardJson);
+        finalComponentCount = countFeishuCardComponents(finalBody);
+        if (finalComponentCount > streamingCardLimits(state.metadata).components
+          || describeStreamingCardPayloadPressure(measureStreamingCardPayload(finalBody), state.metadata)) {
+          const budget = Math.floor((state.historyPayloadBytesLimit || STREAMING_CARD_PAYLOAD_BYTES_LIMIT) * 0.75);
+          if (!state.historyDriven || budget <= STREAMING_CARD_FOOTER_RESERVE_BYTES) {
+            throw new Error('Final card exceeds payload budget');
+          }
+          state.historyPayloadBytesLimit = budget;
+          this.markStreamingDesiredDirty(state);
+          continue;
+        }
+        break;
+      }
+
+      // 最终页已满足预算，此时关闭流式模式。
+      state.closingStream = true;
       state.sequence++;
       const settingsStartedAt = Date.now();
       const settingsResult = await this.withFeishuRequestTimeout(cardKey, 'card.settings', () => cardkit.card.settings({
@@ -5512,41 +5850,6 @@ export class FeishuAdapter extends BaseChannelAdapter {
       assertFeishuApiOk(settingsResult, 'card.settings');
       streamingModeClosed = true;
 
-      // Step 2: Build and apply final card
-      const statusLabels: Record<string, string> = {
-        completed: '已结束',
-        interrupted: '⚠️ 已停止',
-        error: extractTerminalErrorStatus(state.pendingStatusText) || '❌ 异常',
-      };
-      const finalizedAtMs = Date.now();
-      const elapsedMs = finalizedAtMs - state.startTime;
-      const footer = {
-        status: statusLabels[status] ?? status,
-        currentTime: formatFooterClockTime(finalizedAtMs),
-        elapsed: `耗时 ${formatFooterDuration(elapsedMs)}`,
-        lastResponse: resolveTerminalLastResponse(state),
-        context: resolveTerminalContextUsage(state),
-        lastIo: resolveTerminalLastIo(state),
-      };
-
-      const existingText = state.pendingText || '';
-      const trimmedExisting = existingText.trim();
-      const trimmedResponse = responseText.trim();
-      let finalText = trimmedResponse || trimmedExisting;
-      if (trimmedExisting && trimmedResponse && trimmedResponse !== trimmedExisting && !trimmedExisting.includes(trimmedResponse)) {
-        finalText = `${trimmedExisting}\n\n${trimmedResponse}`;
-      }
-
-      const finalRender = this.currentStreamingCardRender(state, finalText,
-        state.pendingTasksText || '', state.pendingStatusText || '', state.actionRows, state.metadata);
-      const finalCardJson = buildFinalCardJson(finalText, state.taskItems, finalRender.tools,
-        footer, status, state.actionRows, state.chatId, state.metadata, finalRender.historyItems);
-      const finalBody = JSON.parse(finalCardJson);
-      const finalComponentCount = countFeishuCardComponents(finalBody);
-      if (finalComponentCount > streamingCardLimits(state.metadata).components
-        || describeStreamingCardPayloadPressure(measureStreamingCardPayload(finalBody), state.metadata)) {
-        throw new Error('Final card exceeds payload budget');
-      }
       state.perf.finalPayloadBytes = Buffer.byteLength(finalCardJson, 'utf8');
       state.perf.finalComponentCount = finalComponentCount;
       recordFeishuCardPayloadPerf(state.perf, state.perf.finalPayloadBytes, finalComponentCount);
@@ -5593,10 +5896,16 @@ export class FeishuAdapter extends BaseChannelAdapter {
       console.log(`[feishu-adapter] Card finalized: streamKey=${cardKey}, cardId=${state.cardId}, status=${status}, elapsed=${formatElapsed(elapsedMs)}`);
       return true;
     } catch (err) {
+      if (!historyDrained) {
+        console.warn('[feishu-adapter] History pagination failed during finalization; recovering undelivered history:', err instanceof Error ? err.message : err);
+        return false;
+      }
       if (isFeishuCardInvalidError(err)) {
         console.warn('[feishu-adapter] Final card update failed because the card id is invalid; allowing message fallback:', err instanceof Error ? err.message : err);
         return false;
       }
+      // 状态修复只适用于正文已经确认送达的卡片；否则交给结构化恢复。
+      if (state.historyDriven && state.shadowRevision !== state.desiredRevision) return false;
       if (state.historyDriven) {
         const fallbackFinalizedAtMs = Date.now();
         const footerText = joinFooterParts([
@@ -5632,6 +5941,16 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
       return false;
     } finally {
+      // 排空过程中可能已成功续页；恢复只能从当前未完成页开始。
+      const recovery = this.pendingCardCreateStates.get(cardKey);
+      if (recovery) Object.assign(recovery, {
+        replyTarget: { messageId: state.replyToMessageId, inThread: state.replyInThread === true },
+        historyItems: state.historyItems,
+        historyItemOffset: state.historyItemOffset,
+        historyToolCallOffset: state.historyToolCallOffset,
+        historyTextOffset: state.historyTextOffset,
+        historyPayloadBytesLimit: state.historyPayloadBytesLimit,
+      });
       this.logStreamingCardPerfSummary(cardKey, state, status);
       this.activeCards.delete(cardKey);
       this.streamActionRows.delete(cardKey);
@@ -5780,6 +6099,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (!finalizePromise) {
       let trackedPromise: Promise<boolean>;
       trackedPromise = this.finalizeCard(chatId, status, responseText, cardKey)
+        .catch((error: unknown) => {
+          console.warn('[feishu-adapter] Card finalization failed; allowing structured recovery:', error instanceof Error ? error.message : error);
+          return false;
+        })
         .finally(() => {
           if (this.cardFinalizePromises.get(cardKey) === trackedPromise) {
             this.cardFinalizePromises.delete(cardKey);
@@ -5999,7 +6322,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
         'streaming_content',
         render.historyItems,
       );
-      const refreshCardJson = JSON.stringify(render.body);
+      if (state.streamingModeExpired) (render.body.config as Record<string, unknown>).streaming_mode = false;
+      const refreshCardJson = await this.cardMath.json(JSON.stringify(render.body));
       const payloadBytes = Buffer.byteLength(refreshCardJson, 'utf8');
       recordFeishuCardPayloadPerf(state.perf, payloadBytes, render.componentCount);
       console.log('[feishu-adapter] Streaming card full refresh payload:', {
@@ -6019,7 +6343,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         sequence: state.sequence,
         cardJson: refreshCardJson,
       });
-      const refreshResult = await this.withStreamingCardRequest(streamKey, state, 'card.update:streaming_refresh', () => cardkit.card.update({
+      const refreshResult = await this.withFeishuRequestTimeout(streamKey, 'card.update:streaming_refresh', () => cardkit.card.update({
         path: { card_id: state.cardId },
         data: {
           card: {
@@ -6069,6 +6393,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
       this.markCardFlushSuccess(state);
       return true;
     } catch (err) {
+      if (isFeishuCardStreamingExpiredError(err) && !state.streamingModeExpired) {
+        state.streamingModeExpired = true;
+        this.markCardFlushQueued(state);
+        return false;
+      }
       if (isFeishuCardPayloadLimitError(err) || isFeishuCardElementLimitError(err)) {
         const rolled = await this.forceStreamingCardContinuationRollover(
           streamKey,
@@ -6188,45 +6517,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
   }
 
-  private async withStreamingCardRequest<T>(
-    streamKey: string,
-    state: FeishuCardState,
-    target: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    try {
-      const result = await this.withFeishuRequestTimeout(streamKey, target, operation);
-      assertFeishuApiOk(result, target);
-      return result;
-    } catch (error) {
-      if (!isFeishuCardStreamClosedError(error)
-        || this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
-      const cardkit = (this.restClient as any)?.cardkit?.v1;
-      if (!cardkit?.card?.settings) throw error;
-
-      // Reopen the same card, keeping this flush in flight until its single retry completes.
-      const reopened = await this.withFeishuRequestTimeout(streamKey, 'card.settings:reopen_stream', () => {
-        if (this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
-        return cardkit.card.settings({
-          path: { card_id: state.cardId },
-          data: { settings: JSON.stringify({ config: { streaming_mode: true } }), sequence: ++state.sequence },
-        });
-      });
-      assertFeishuApiOk(reopened, 'card.settings:reopen_stream');
-      if (this.activeCards.get(streamKey) !== state || state.closingStream) throw error;
-      console.log('[feishu-adapter] Streaming mode reopened on the same card:', {
-        streamKey, cardId: state.cardId, messageId: state.messageId, operation: target,
-      });
-      state.sequence += 1;
-      const retried = await this.withFeishuRequestTimeout(streamKey, target, operation);
-      assertFeishuApiOk(retried, target);
-      return retried;
-    }
-  }
-
   private dispatchFeishuRequestInBackground<T>(
     scope: string,
-    state: FeishuCardState,
     target: string,
     operation: () => Promise<T>,
     handlers: {
@@ -6234,7 +6526,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       onError?: (error: unknown) => void | Promise<void>;
     } = {},
   ): Promise<void> {
-    const promise = this.withStreamingCardRequest(scope, state, target, operation)
+    const promise = this.withFeishuRequestTimeout(scope, target, operation)
       .then((result) => {
         assertFeishuApiOk(result, target);
         handlers.onSuccess?.(result);
@@ -6312,11 +6604,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
     this.updateCardContent(chatId, fullText, cardKey);
   }
 
-  onMirrorStreamStart(chatId: string, streamKey?: string): void {
+  onMirrorStreamStart(chatId: string, streamKey?: string, requestMessageId?: string): void {
     if (!this.supportsStructuredStreamingUi(chatId)) return;
     const cardKey = this.resolveStreamKey(chatId, streamKey);
     if (this.activeCards.has(cardKey)) return;
-    this.createStreamingCard(chatId, undefined, cardKey).catch(() => {});
+    this.createStreamingCard(chatId, requestMessageId, cardKey).catch(() => {});
   }
 
   onToolEvent(chatId: string, tools: ToolCallInfo[], streamKey?: string): void {
@@ -6505,6 +6797,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const details = this.toolDetailsStore.readSnapshot(detailsId);
     if (details) this.toolDetailsStore.saveSnapshot(detailsId, { ...details, status, updatedAt: Date.now() });
     this.toolDetailsSignatures.delete(detailsId);
+    await this.streamReplyChanges.get(cardKey)?.catch(() => false);
+    const targetAtEnd = this.streamReplyTargets.get(cardKey);
+    const releaseReplyTarget = () => {
+      if (this.streamReplyTargets.get(cardKey) !== targetAtEnd) return;
+      this.streamReplyTargets.delete(cardKey);
+      this.streamReplyChanges.delete(cardKey);
+    };
     const active = this.activeCards.get(cardKey);
     if (active) {
       // Keep a recovery snapshot before finalizeCard releases its live state.
@@ -6515,13 +6814,19 @@ export class FeishuAdapter extends BaseChannelAdapter {
         historyItemOffset: active.historyItemOffset,
         historyToolCallOffset: active.historyToolCallOffset,
         historyTextOffset: active.historyTextOffset,
+        historyPayloadBytesLimit: active.historyPayloadBytesLimit,
       });
     }
     if (await this.finalizeActiveCardWithoutBlocking(chatId, status, responseText, cardKey)) {
       this.pendingCardCreateStates.delete(cardKey);
+      const finalizing = this.cardFinalizePromises.get(cardKey);
+      if (finalizing) void finalizing.then(ok => { if (ok) releaseReplyTarget(); });
+      else releaseReplyTarget();
       return true;
     }
-    return this.recoverStructuredStream(chatId, cardKey, status, responseText);
+    const recovered = await this.recoverStructuredStream(chatId, cardKey, status, responseText);
+    if (recovered) releaseReplyTarget();
+    return recovered;
   }
 
   private readonly staticStreamRecoveries = new Map<string, {
@@ -6540,6 +6845,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     let recovery = this.staticStreamRecoveries.get(cardKey);
     if (!recovery) {
       const pending = this.pendingCardCreateStates.get(cardKey) || {};
+      pending.replyTarget = this.streamReplyTargets.get(cardKey) || pending.replyTarget;
       const text = responseText || pending.text || '';
       const history: StreamingHistoryItem[] = pending.historyDriven && pending.historyItems?.length
         ? pending.historyItems
@@ -6562,14 +6868,26 @@ export class FeishuAdapter extends BaseChannelAdapter {
           statusText: status === 'completed' ? '已完成' : status === 'error' ? '❌ 异常' : '⚠️ 已停止',
           tools: [], actionRows: [], chatId, metadata: recovery.pending.metadata,
           historyItems: recovery.history, ...recovery.cursor,
+          payloadBytesLimit: recovery.pending.historyPayloadBytesLimit,
+          splitOnUserInput: !recovery.pending.replyTarget?.inThread,
         });
         render.body.config = { wide_screen_mode: true };
-        const cardJson = recovery.pending.metadata?.concise
+        const rawRecoveryJson = recovery.pending.metadata?.concise
           ? buildFinalCardJson('', [], [], { status: '', elapsed: recovery.pending.statusText || '' },
             status, [], chatId, recovery.pending.metadata, render.historyItems)
           : JSON.stringify(render.body);
-        const result = await this.sendStructuredMessage(chatId, 'interactive', cardJson, undefined,
-          crypto.createHash('sha256').update(`stream-recovery:${cardKey}:${recovery.page}`).digest('hex').slice(0, 32));
+        const json = await this.cardMath.json(rawRecoveryJson);
+        const body = JSON.parse(json);
+        if (countFeishuCardComponents(body) > streamingCardLimits(recovery.pending.metadata).components
+          || describeStreamingCardPayloadPressure(measureStreamingCardPayload(body), recovery.pending.metadata)) {
+          const budget = Math.floor((recovery.pending.historyPayloadBytesLimit || STREAMING_CARD_PAYLOAD_BYTES_LIMIT) * 0.75);
+          if (budget <= STREAMING_CARD_FOOTER_RESERVE_BYTES) throw new Error('Recovery card exceeds payload budget');
+          recovery.pending.historyPayloadBytesLimit = budget;
+          continue;
+        }
+        const result = await this.sendStructuredMessage(chatId, 'interactive', json, recovery.pending.replyTarget?.messageId,
+          crypto.createHash('sha256').update(`stream-recovery:${cardKey}:${recovery.page}`).digest('hex').slice(0, 32),
+          recovery.pending.replyTarget?.inThread);
         if (!result.ok) throw new Error(result.error || 'Structured stream recovery failed');
         if (result.messageId && recovery.pending.metadata?.toolDetailsId) {
           this.toolDetailsStore.bindMessage(recovery.pending.metadata.toolDetailsId, result.messageId);
@@ -6590,6 +6908,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
   // ── Send ────────────────────────────────────────────────────
 
   async send(message: OutboundMessage): Promise<SendResult> {
+    if (!message.startNewThread && !message.replyToMessageId && this.isThreadReplyChat(message.address.chatId)) {
+      const cards = [...this.activeCards.values()].filter(card => card.chatId === message.address.chatId && card.replyInThread);
+      if (cards.length === 1) message = { ...message, replyToMessageId: cards[0]!.messageId };
+    }
     if (message.address.cloudDocument) {
       const attachmentCount = message.attachments?.length || 0;
       const text = [
@@ -7147,14 +7469,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
   }
 
   /** All IM output (including streaming and permission cards) shares topic routing. */
-  private async createImMessage(chatId: string, msgType: string, content: string, replyToMessageId?: string, uuid?: string) {
+  private async createImMessage(chatId: string, msgType: string, content: string, replyToMessageId?: string, uuid?: string, replyInThread?: boolean) {
+    if (msgType === 'interactive') content = await this.cardMath.json(content);
     const topic = parseTopicConversationId(chatId);
     const targetMessageId = topic?.rootMessageId || replyToMessageId;
     const data = { msg_type: msgType, content, ...(uuid ? { uuid } : {}) };
     if (targetMessageId) {
       return this.withFeishuRequestTimeout(chatId, `im.message.reply:${msgType}`, () => this.restClient!.im.message.reply({
         path: { message_id: targetMessageId },
-        data: { ...data, ...(topic ? { reply_in_thread: true } : {}) },
+        data: { ...data, ...(topic || (replyInThread ?? this.isThreadReplyChat(chatId)) ? { reply_in_thread: true } : {}) },
       }));
     }
     return this.withFeishuRequestTimeout(chatId, `im.message.create:${msgType}`, () => this.restClient!.im.message.create({
@@ -7169,9 +7492,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
     content: string,
     replyToMessageId?: string,
     uuid?: string,
+    replyInThread?: boolean,
   ): Promise<SendResult> {
     try {
-      const res = await this.createImMessage(chatId, msgType, content, replyToMessageId, uuid);
+      const res = await this.createImMessage(chatId, msgType, content, replyToMessageId, uuid, replyInThread);
 
       const target = replyToMessageId ? `im.message.reply:${msgType}` : `im.message.create:${msgType}`;
       const apiError = feishuApiErrorFromResponse(res, target);
@@ -7195,7 +7519,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     replyToMessageId?: string,
     updateMessageId?: string,
   ): Promise<SendResult> {
-    const cardContent = buildRichCardContent(card, chatId);
+    const cardContent = await this.cardMath.json(buildRichCardContent(card, chatId));
     console.log('[feishu-adapter] Rich card payload:', {
       chat: chatId,
       title: card.title,
@@ -7481,6 +7805,71 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return !isCustomerServiceChat(config, address.chatId) || canControlCustomerService(config, userId, this.botCreatorOpenId);
   }
 
+  async onInputDelivery(msg: InboundMessage, status: 'submitted' | 'accepted' | 'queued', _detail?: string,
+    stream?: { streamKey: string; requestMessageId?: string }): Promise<boolean> {
+    if (!stream || msg.messageId.startsWith('manual:') || status === 'queued' || !this.isThreadReplyChat(msg.address.chatId)) return false;
+    const key = stream.streamKey;
+    this.rememberStreamReplyTarget(msg.address.chatId, key, stream.requestMessageId || msg.messageId);
+    const change = (this.streamReplyChanges.get(key) || Promise.resolve(false)).catch(() => false).then(async () => {
+      const previous = this.streamReplyTargets.get(key);
+      if (!previous || previous.chatId !== msg.address.chatId) return false;
+      // A delayed receipt for the original input cannot undo an already accepted steer.
+      if (msg.messageId === stream.requestMessageId && previous.messageId !== msg.messageId) return false;
+      if (previous.messageId === msg.messageId) {
+        previous.rootId = msg.threadRootMessageId || msg.messageId;
+        previous.threadId = msg.threadId;
+        return false;
+      }
+      if (!previous.rootId && previous.messageId) {
+        const anchor = await this.getTopicMessage(previous.messageId);
+        if (anchor.chat_id !== msg.address.chatId) throw new Error('输出话题不属于当前群');
+        previous.rootId = anchor.root_id || anchor.message_id;
+        previous.threadId = anchor.thread_id;
+      }
+      if ((previous.rootId && (msg.messageId === previous.rootId || msg.threadRootMessageId === previous.rootId || msg.replyToMessageId === previous.rootId))
+        || (msg.threadId && msg.threadId === previous.threadId)) return false;
+      const target = { chatId: msg.address.chatId, messageId: msg.messageId,
+        rootId: msg.threadRootMessageId || msg.messageId, threadId: msg.threadId, inThread: true };
+      this.streamReplyTargets.set(key, target);
+      this.pendingCardCreateState(key).replyTarget = target;
+      const recovery = this.staticStreamRecoveries.get(key);
+      if (recovery) recovery.pending.replyTarget = target;
+      const card = this.activeCards.get(key);
+      if (card) {
+        this.markStreamingDesiredDirty(card);
+        this.scheduleCardFlush(key);
+      }
+      return true;
+    });
+    this.streamReplyChanges.set(key, change);
+    return change;
+  }
+
+  private isThreadReplyChat(chatId: string): boolean {
+    return this.customerServiceConfig().threadReplyChats?.includes(chatId) === true;
+  }
+
+  manageThreadReplyMode(msg: InboundMessage, args: string): string {
+    if (msg.address.chatKind !== 'group' || !/^oc_[a-zA-Z0-9]+$/.test(msg.address.chatId)) {
+      return '请在普通飞书群中使用 /thread-mode on|off|status。';
+    }
+    const action = args.trim().toLowerCase() || 'status';
+    if (!['on', 'off', 'status'].includes(action)) return '用法：/thread-mode on|off|status';
+    if (!this.isControlAuthorized(msg.address, '/thread-mode')) return '你没有此群的配置权限。';
+    const chats = new Set(this.customerServiceConfig().threadReplyChats || []);
+    if (action !== 'status') {
+      if (action === 'on') chats.add(msg.address.chatId); else chats.delete(msg.address.chatId);
+      const threadReplyChats = [...chats];
+      createConfigService({ migrate: false }).set({ kind: 'home' }, {
+        channels: [{ id: this.channelType, config: { threadReplyChats } }],
+      });
+      this.channelConfig.threadReplyChats = threadReplyChats;
+    }
+    return chats.has(msg.address.chatId)
+      ? '话题回复已开启：沿用当前群会话，卡片回复到发起消息的话题；话题内补充继续原卡，话题外补充会在新消息下续接卡片。'
+      : '话题回复已关闭：新一轮卡片显示在群主时间线。';
+  }
+
   manageCustomerServiceMode(msg: InboundMessage, args: string): string {
     const result = editCustomerServiceMode({ config: this.customerServiceConfig(),
       address: msg.address, args, creatorId: this.botCreatorOpenId });
@@ -7673,79 +8062,25 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const messageType = msg.message_type;
     let text = '';
     const attachments: FileAttachment[] = [];
-    let contextPromise: Promise<string | undefined> | null = null;
-    const getContextPromise = () => {
-      contextPromise ||= this.buildQuotedMessageContext(msg.parent_id, attachments, chatId, !isBridgeCommandText(commandText));
-      return contextPromise;
-    };
 
     if (messageType === 'text') {
       text = this.parseTextContent(msg.content);
-    } else if (messageType === 'image') {
-      // [P1] Download image with failure fallback
-      console.log('[feishu-adapter] Image message received, content:', msg.content);
-      const { fileKey, name } = extractFeishuResourceInfo(msg.content);
-      console.log('[feishu-adapter] Extracted fileKey:', fileKey);
+    } else if (['image', 'file', 'audio', 'video', 'media'].includes(messageType)) {
+      const { fileKey, name, size } = extractFeishuResourceInfo(msg.content);
       if (fileKey) {
-        getContextPromise();
-        const attachment = await this.downloadResource(msg.message_id, fileKey, 'image', name);
-        if (attachment) {
-          attachments.push(attachment);
-        } else {
-          text = '[image download failed]';
-          try {
-            getBridgeContext().store.insertAuditLog({
-              channelType: this.channelType,
-              channelProvider: this.provider,
-              channelAlias: this.alias,
-              chatId,
-              direction: 'inbound',
-              messageId: msg.message_id,
-              summary: `[ERROR] Image download failed for key: ${fileKey}`,
-            });
-          } catch { /* best effort */ }
-        }
-      }
-    } else if (messageType === 'file' || messageType === 'audio' || messageType === 'video' || messageType === 'media') {
-      // [P2] Support file/audio/video/media downloads
-      const { fileKey, name } = extractFeishuResourceInfo(msg.content);
-      if (fileKey) {
-        const resourceType = messageType === 'audio' || messageType === 'video' || messageType === 'media'
-          ? messageType
-          : 'file';
-        getContextPromise();
-        const attachment = await this.downloadResource(msg.message_id, fileKey, resourceType, name);
-        if (attachment) {
-          attachments.push(attachment);
-        } else {
-          text = `[${messageType} download failed]`;
-          try {
-            getBridgeContext().store.insertAuditLog({
-              channelType: this.channelType,
-              channelProvider: this.provider,
-              channelAlias: this.alias,
-              chatId,
-              direction: 'inbound',
-              messageId: msg.message_id,
-              summary: `[ERROR] ${messageType} download failed for key: ${fileKey}`,
-            });
-          } catch { /* best effort */ }
-        }
+        const result = await this.readInboundAttachment(msg.message_id, fileKey, messageType, name, size);
+        text = result.content;
+        if (result.file) attachments.push(result.file);
       }
     } else if (messageType === 'post') {
-      // [P2] Extract text and image keys from rich text (post) messages
-      const { extractedText, imageKeys, warnings } = this.parsePostContent(msg.content);
+      const { extractedText, imageKeys, warnings } = parseFeishuPostContent(msg.content, feishuResourceReference);
       text = extractedText;
-      getContextPromise();
-      const imageDownloads = Promise.all(imageKeys.map((key) =>
-        this.downloadResource(msg.message_id, key, 'image'),
-      ));
-      if (warnings.length > 0) {
-        this.notifyUnsupportedInboundContent(conversationId, msg.message_id, warnings);
-      }
-      for (const attachment of await imageDownloads) {
-        if (attachment) attachments.push(attachment);
-        // Don't add fallback text for individual post images — the text already carries context
+      if (warnings.length > 0) this.notifyUnsupportedInboundContent(conversationId, msg.message_id, warnings);
+      let bytes = 0;
+      for (const [index, key] of [...new Set(imageKeys)].entries()) {
+        const result = await this.readInboundAttachment(msg.message_id, key, 'image', undefined, undefined, index >= 20 ? 0 : MAX_FILE_SIZE - bytes);
+        text = text.split(feishuResourceReference(key)).join(result.content);
+        if (result.file) { attachments.push(result.file); bytes += result.file.size; }
       }
     } else if (messageType === 'merge_forward') {
       text = await this.buildQuotedMessageContext(msg.message_id, attachments, chatId) || '[合并消息读取失败]';
@@ -7766,7 +8101,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     // Strip @mention markers from text
     text = this.stripMentionMarkers(text);
-    const contextText = await getContextPromise();
+    // In shared-session thread mode, replying to the root is ordinary continuation.
+    // A different parent identifies a specific quoted reply; preserve that context.
+    const isThreadContinuation = isGroup && this.isThreadReplyChat(chatId)
+      && Boolean(msg.thread_id && msg.root_id && msg.parent_id === msg.root_id);
+    // Quote downloads share the remaining budget with the message itself.
+    const contextText = isThreadContinuation ? undefined
+      : await this.buildQuotedMessageContext(msg.parent_id, attachments, chatId, !isBridgeCommandText(commandText));
 
     if (!text.trim() && attachments.length === 0) return;
 
@@ -7789,6 +8130,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const inbound: InboundMessage = {
       messageId: msg.message_id,
       replyToMessageId: msg.parent_id,
+      threadRootMessageId: msg.root_id,
+      threadId: msg.thread_id,
       address,
       text: text.trim(),
       timestamp,
@@ -8590,6 +8933,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return text.replace(/@_user_\d+/g, '').trim();
   }
 
+  private async readInboundAttachment(messageId: string, fileKey: string, type: string, name?: string, size?: number, maxBytes = MAX_FILE_SIZE): Promise<{ file: FileAttachment | null; content: string }> {
+    let reason = `附件下载失败：${name || fileKey}；请按以下信息按需下载。`;
+    const file = maxBytes <= 0 ? null : await this.downloadResource(messageId, fileKey, type, name, { size, maxBytes, onFailure: (message) => { reason = message; } });
+    if (maxBytes <= 0) reason = '附件总量超限，未继续自动下载。';
+    return { file, content: file ? attachmentPromptReference(file.id)
+      : describeDeferredFeishuAttachment({ messageId, fileKey, type, name, size, appId: this.appId, reason }) };
+  }
+
   // ── Resource download ───────────────────────────────────────
 
   /**
@@ -8601,8 +8952,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
     fileKey: string,
     resourceType: string,
     originalName?: string,
+    options: { size?: number; maxBytes?: number; onFailure?: (reason: string) => void } = {},
   ): Promise<FileAttachment | null> {
     if (!this.restClient) return null;
+    const limit = options.maxBytes ?? MAX_FILE_SIZE;
+    const tooLarge = () => { options.onFailure?.('附件超过自动下载上限（单个或本条消息累计 20 MiB），未自动下载；可按需下载。'); return null; };
+    if (options.size !== undefined && options.size > limit) return tooLarge();
 
     try {
       console.log(`[feishu-adapter] Downloading resource: type=${resourceType}, key=${fileKey}, msgId=${messageId}`);
@@ -8622,44 +8977,22 @@ export class FeishuAdapter extends BaseChannelAdapter {
         return null;
       }
 
-      // SDK returns { writeFile, getReadableStream, headers }
-      // Try stream approach first, fall back to writeFile + read if stream fails
-      let buffer: Buffer;
-
-      try {
-        const readable = res.getReadableStream();
-        const chunks: Buffer[] = [];
-        let totalSize = 0;
-
-        for await (const chunk of readable) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          totalSize += buf.length;
-          if (totalSize > MAX_FILE_SIZE) {
-            console.warn(`[feishu-adapter] Resource too large (>${MAX_FILE_SIZE} bytes), key: ${fileKey}`);
-            return null;
-          }
-          chunks.push(buf);
-        }
-        buffer = Buffer.concat(chunks);
-      } catch (streamErr) {
-        // Stream approach failed — fall back to writeFile + read
-        console.warn('[feishu-adapter] Stream read failed, falling back to writeFile:', streamErr instanceof Error ? streamErr.message : streamErr);
-
-        const fs = await import('fs');
-        const os = await import('os');
-        const path = await import('path');
-        const tmpPath = path.join(os.tmpdir(), `feishu-dl-${crypto.randomUUID()}`);
-        try {
-          await res.writeFile(tmpPath);
-          buffer = await fs.promises.readFile(tmpPath);
-          if (buffer.length > MAX_FILE_SIZE) {
-            console.warn(`[feishu-adapter] Resource too large (>${MAX_FILE_SIZE} bytes), key: ${fileKey}`);
-            return null;
-          }
-        } finally {
-          try { await fs.promises.unlink(tmpPath); } catch { /* ignore cleanup errors */ }
-        }
+      // Inspect response metadata before consuming bytes. Never fall back to an unbounded writeFile.
+      const readable = res.getReadableStream();
+      const declaredSize = Number(res.headers?.['content-length'] ?? res.headers?.['Content-Length']);
+      if (Number.isFinite(declaredSize) && declaredSize > limit) {
+        readable.destroy();
+        return tooLarge();
       }
+      const chunks: Buffer[] = [];
+      let totalSize = 0;
+      for await (const chunk of readable) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalSize += bytes.length;
+        if (totalSize > limit) { readable.destroy(); return tooLarge(); }
+        chunks.push(bytes);
+      }
+      const buffer = Buffer.concat(chunks);
 
       if (!buffer || buffer.length === 0) {
         console.warn('[feishu-adapter] Downloaded resource is empty, key:', fileKey);

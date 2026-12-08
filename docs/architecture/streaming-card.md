@@ -55,6 +55,28 @@ concise 默认关闭。开启后由 bridge 传递完整的过程说明和工具�
 
 平台依据：[发送消息](https://open.feishu.cn/document/server-docs/im-v1/message/create)、[创建卡片](https://open.feishu.cn/document/cardkit-v1/card/create)、[流式更新](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview)。接口字段允许的最大字符串长度不等于整卡可用预算；实际采用比平台限制更保守的本地阈值。
 
+### 数学公式
+
+飞书卡片 Markdown 与普通富文本消息的公式能力不同，不能依靠 LaTeX 分隔符自动排版。`FeishuCardMath` 在发送边界识别 `$…$`、`$$…$$`、`\(…\)` 和 `\[…\]`，按表达式选择行内文字或本地 MathJax 与 resvg 生成的 PNG 图片。未闭合公式、代码、链接和常见金额保留原样，原生会话及本地正文始终保留原始 LaTeX。
+
+简单行内公式优先转成可复制的 Unicode 文字，保留在原 Markdown 段落、列表或加粗中，例如 `$E=mc^2$` → `E=mc²`、`$x_i$` → `xᵢ`、`$\alpha + \beta$` → `α + β`。转换只接受明确支持的字母、运算符和上下标，不能完整表达时保留整条公式的 TeX 渲染；不删除粗体、分式或分组来强行转文字。原始会话正文仍保留 LaTeX。
+
+复杂行内公式和显式块公式（`$$…$$`、`\[…\]`）使用独立 `img` 组件和明确的像素尺寸，按自然大小显示、宽度最多 320px；不使用会拉满卡片宽度的 Markdown 图片。图片采用两倍分辨率，点击可查看原图。这些公式独占一行，周围文字仍为可复制的 Markdown；图片不是可复制的数学文本。跨图片的加粗、斜体由 Markdown 解析器配对，文字片段在切口闭合、下一片段恢复，空样式不生成独立星号；代码和转义标记不参与配对。复杂列表布局仍不保证与原文完全一致。简单行内公式不占用图片上传额度，也不增加分页组件预算。
+
+含公式的 Markdown 表格先识别完整表格块，再用原始 Markdown 与 TeX 生成一张图片。单元格内的简单、复杂公式都直接由 MathJax 排版，不先经过 Unicode 转换；加粗、斜体和行内代码按完整单元格解析。表格分列前同时保护 TeX 和闭合行内代码中的管道符（如 `Acc|Box`、双反引号代码）；只有单元格外的竖线才作为列边界，文本降级时也保留这一保护，避免 GFM 静默截掉多出的列。禁止从已经拆分、转换的飞书卡片重建渲染输入或测试原文。无公式的普通表格保持 Markdown。表格图片宽度最多 560px，使用两倍分辨率并支持点击查看原图；图片里的文本不能直接复制。分页预算按整表一张图片计算，能独立放进一张卡的表格移到下一卡，避免在单元格中间截断。
+
+表格渲染或上传失败时，保留完整 Markdown 表格：可表达的公式转 Unicode，其余保留可读 TeX 文本并转义管道和 Markdown 标记，不把独立图片或 LaTeX 代码围栏塞进单元格。超过 8 列、40 行、16,000 字符或图片自然高度 1,800px 的表格也采用这个降级；更大的正文仍受卡片分页限制。单个机器人缓存整表上传结果与短期失败，流式追加行时原位替换图片，终态复用最后一张。
+
+正文、历史记录和折叠摘要共用此适配。同一公式在同一机器人内缓存上传结果；流式公式出现或消失时，按原 `element_id` 替换正文组件，不重建外层折叠面板。分页估算为公式拆分出的图片和文字预留组件数，不再另设“每段最多 32 个图片公式”的截断；有效公式不能因为超过该数量而降为代码块。只有真实解析或上传失败时才保留完整 LaTeX 代码块，不阻止其他回答内容送达。
+
+### 卡片容量
+
+CardKit 官方 create/update 文档将 `200860` 定义为卡片体积超限，并要求内容控制在 30 KB 内。CodeLark 按序列化后的 UTF-8 字节数使用 28,000 bytes 软阈值，分页时另预留 1,024 bytes 给最终状态和续接提示；组件与 Markdown 数量限制继续独立生效。字符数只用于日志观察，不再另设等值字符阈值，避免把中文或 emoji 的字符数量当作实际传输体积。
+
+普通工具结果先生成有界预览，再进入卡片容量计算；原始结果保留在会话记录中。几个约 3 KB 的工具结果可留在同一张卡，真正超过预算的历史或工具组仍分页。真实接口偶尔接受更大的卡片不构成提高产品上限的依据，不能用放宽整卡预算代替工具输出限长。
+
+Cursor ACP 的 Read `rawOutput.content` 展开为真实正文和换行。原生修改工具在完成时才给出 `diff(path, oldText, newText)`，完成事件按原工具 ID 补全正式 patch 和文件动作；新增、修改、删除与清空文件分别处理，不再只提取 newText 或新增重复的工具调用。diff 只包含变化部分及相邻上下文，避免大文件前部挤掉真正修改。若 Cursor 删除结果用路径占位而未传删除前正文，只显示删除的文件并明确说明原文未提供，不能伪造删除行。搜索结果只有 totalMatches/totalFiles 元数据时保留原生统计，不能把格式化 JSON 的行数当成匹配数。
+
 ### 首屏创建
 
 入口是 `FeishuAdapter.createStreamingCard()`，实际创建在 `_doCreateStreamingCard()`。
@@ -173,11 +195,17 @@ CardKit create/update/settings/element 与 interactive/rich-card message 请求�
 
 新增工具与状态栏刷新必须保持为两个 CardKit 动作：先原子创建或更新工具 history，再单独更新 `streaming_status`。这既保持工具调用的原子边界，也让 footer 保留流式效果；不能为了合并请求而把工具正文和状态栏一起重绘成整张卡。
 
+### 流式正文的空白保留
+
+SDK 和原生 mirror 的正文快照共用 `applyUnifiedTurnHistoryModelTextSnapshot`。前缀比较和增量追加使用原始字符串，不能对快照或增量调用 `trim()`，也不能丢弃纯空白分片。例如 `This sample` → `This sample keeps` 的增量是 ` keeps`，开头的空格属于正文；换行、Markdown 硬换行和代码缩进同样必须保留。相同快照不重复追加，非前缀修订替换旧 assistant 正文并保留工具历史。
+
+回归同时覆盖逐字符输入、仅含空白的分片、同一原生消息的多次替换、SDK/Codex 共用 reducer，以及工具事件穿插。真实飞书验收使用分段模型夹具，经用户入站、独立 daemon、原生 Codex 到流式卡片，最终以用户身份读回完整单词、段落和代码缩进；记录见 [空白保留验证](../testing/real-feishu/streaming-whitespace.md)。
+
 ### 流式出站附件
 
 `<clk-send>` 不等待 turn completed。SDK runtime 从只包含 assistant answer 的累积快照检测完整块；tmux/mirror runtime 只从 assistant/commentary 正文检测。thinking、reasoning、状态栏和工具预览即使包含合法的 `<clk-send>`，也不得触发附件发送。
 
-协议块只存在于附件解析所需的原始 answer 中，不属于用户可见历史。SDK 正文和 mirror `StreamingHistoryItem` 在送入卡片前都要经过同一 final-only block 清理；原始 turn 文本继续保留到附件控制器和终态解析完成。这样中间卡、终态卡和 continuation 都不会显示 `<clk-send>`/`<clk-ask>` 或本地路径，同时不会因过早改写原始事件而丢失附件。
+解析成功的协议块从展示正文提取为交付项。SDK 正文和 mirror `StreamingHistoryItem` 在送入卡片前共用该清理规则；原始 turn 文本继续保留到附件控制器和终态解析完成。无效块保留原文，文件链接（包括图片链接）和源码行号引用保留在正文，代码围栏、内联代码及转义示例不执行。流式控制器直接解析完整 Markdown 快照，不再截出标签后丢失代码上下文。源码位置误放进发送块或携带附件时转成正文链接，不查找带行号的文件，也不去掉行号后上传。
 
 每个 turn 使用一个流式附件交付控制器：新发现的附件进入同聊天 interactive delivery queue，模型事件消费不等待远端发送；控制器按附件类型、路径、caption 和 name 去重。若结构化流式卡片仍在异步创建，附件 worker 必须先等待 adapter 返回真实 message id，再把附件回复到该卡片；不能用同步查询得到的空值把附件发成脱离当前 turn 的根消息。卡片创建失败时才沿用通道原有的降级发送。终态处理先等待已排队的附件发送收口，再从 final response 中删除已经成功发送的项，因此 completed 不会重复发送。中间发送失败的项不标记为成功，仍保留给终态交付重试。
 
@@ -192,7 +220,7 @@ CardKit create/update/settings/element 与 interactive/rich-card message 请求�
 5. 调用 `card.update` 写最终卡。
 6. 成功后按 completed/error 添加终态 reaction。
 
-模型正文中的 CardKit Markdown 图片目标必须是飞书 `img_*` image key。本地路径、HTTP URL 等目标不能直接作为 image key 发送，否则飞书会以 `200570` 拒绝整张卡片。本地 Markdown 图片和文件链接会按出站 artifact 处理：从卡片正文剥离、通过飞书图片或文件接口上传并作为附件消息回复到当前流式卡；上传失败的项在终态重试，仍失败则回复包含文件名和原因的错误提示。远程 URL 保持普通 Markdown。`<clk-send>` 仍是模型主动发送附件的规范协议。renderer 还会将绕过 artifact pipeline 的非 image-key 图片语法降级为可读文本，作为最后的 payload 防线。
+模型正文中的 CardKit Markdown 图片目标必须是飞书 `img_*` image key。本地路径、HTTP URL 等目标不能直接作为 image key 发送，否则飞书会以 `200570` 拒绝整张卡片。本地 Markdown 链接按扩展名识别图片，PNG/JPEG/GIF/WebP/BMP/ICO/TIFF 大小写无关，`[说明](路径)` 和 `![说明](路径)` 都会被提取为出站 artifact：通过飞书图片接口上传并回复当前流式卡，同时保留正文原链接及上下文；本地 `![]` 转为同标签、同目标的普通链接以兼容 CardKit。成功、失败和终态去重都不能删除原链接。其他文件链接保留在正文，流式和终态都不上传，非图片误写 `![]` 时降为普通链接；文件附件须由用户的发送请求触发模型输出 `<clk-send>`。上传失败的项在终态重试，仍失败则回复包含文件名和原因的错误提示。远程 URL 保持普通 Markdown。renderer 还会将绕过 artifact pipeline 的非 image-key 图片语法降级为可读文本，作为最后的 payload 防线。
 
 如果 final `card.update` 失败，history-driven 卡片必须先用 `cardElement.content` 将已有 `streaming_status` 原位改成最终 footer，保持整张卡只有一个结尾状态栏。仅当该元素更新也失败或接口不可用时，才追加 `stream_done` 作为最后兜底；card id 已失效则直接进入消息级 fallback，不再发送必然失败的元素请求。
 
@@ -203,6 +231,12 @@ error 终态不能只靠红色边框或泛化的 `Error` footer。runtime adapte
 mirror source 可以提供独立于主 JSONL 的补充增量事件源，但补充事件仍必须归一化成 `BridgeMirrorRecord`，由同一个 reconcile、turn 和 delivery 生命周期消费。Kimi 的 `wire.jsonl` 在 provider 失败时可能没有 terminal；此时 source 增量读取同 session 的 `kimi-code.log`，只在完整 `ERROR turn failed` 及错误详情出现后合成 `task_complete(isError=true)`。active provider stream 与 mirror 必须复用这一个终态 parser；可重试的 `WARN llm request failed` 不代表终态，不能由任一路径提前终止 turn。补充游标与主 wire 游标分离，主 wire 未变化也会检查补充源，channel renderer 不解析 Kimi 日志。
 
 Mirror首次接管一个没有任何读取或投递记录的会话时，只建立cursor，不回放已有历史。换群或Bridge重启恢复已有会话时，优先从持久化的 `mirror_read_position` 接续，读取最后事件签名之后的记录；旧数据没有该字段时先用 `last_progress_at`，再回退到 `mirror_last_event_at`。最后完整轮次的投递时间可能远早于当前进展，不能在已有读取位置时用它恢复整轮历史。
+
+Cursor 的“选择历史同步范围”只暂停选择卡创建时已有的历史。即使用户尚未选择，之后开始的新轮次也继续同步；Bridge 重启后接管的当前回答同样不受旧选择阻挡。处理混合批次时，只清除历史范围内的缓冲、待重试投递和未完成卡片，新轮次的缓冲、重试与完成事件必须保留。历史预览也只收录该范围内的内容，不能不断吸收后续新回答。新旧划分沿用两分钟的新内容窗口，兼容 CLI 只有分钟精度的时间戳；没有时间戳的增量已经过读取位置去重，不能仅因缺时间就当作历史丢弃。
+
+未处理的旧选择卡不能豁免后来发生的积压。若旧卡时间范围以外的记录再次满足积压条件，必须在创建任何输出卡之前暂停这批历史，生成新的选择卡，显示本次检测到的记录数、回复数和 UTC 时间范围；旧按钮失效。检测涵盖新读取的记录、缓冲和投递重试。重复轮询同一批历史不重复提醒；仅恢复一条刚生成的新回复也不重新提醒。用户可在同一张卡中分页查看最多 20 条回复摘要，或跳过历史；这不会批量补发历史工具过程。
+
+Cursor CLI 2026.11 的 ACP 会把捕获的异常作为独立 `\n\nError: …` 消息块发送，然后仍返回 `end_turn`。ACP provider 在原生协议边界识别带异常类型的诊断块，转换成错误状态，不扫描普通回答或工具输出中的错误示例。对于 `RetriableError` 的 HTTP/2 CANCEL、unavailable 和 deadline_exceeded，在旧 prompt 已结束、连接仍可用且没有未确认完成的工具或交互时，最多自动续接 2 次，分别等待 1 秒、2 秒。`RetriableError: [resource_exhausted]` 同样最多续接 2 次，但等待 30 秒、60 秒，避免对容量或额度受限的上游快速重试；原生 ACP 诊断只提供字符串，没有 Retry-After，不能仅凭该错误判断具体限额。沿用原生会话，只提交核对既有进度后继续的指令，不重复原始输入。卡片显示续接次数；用户停止、后续输入中断或服务关闭会立即取消等待，不再提交旧任务。认证失败、执行进程断开、工具结果未确认及重试耗尽均明确标为失败。该机制只处理已知原生异常格式，不据此声称模型执行具有 exactly-once 保证。
 
 需要观察：
 
@@ -250,7 +284,7 @@ Mirror首次接管一个没有任何读取或投递记录的会话时，只建�
 
 若一次工具结果明确返回仍在运行的 background session/cell id，当前工具标题追加一次“后台终端 N”，方便后续等待工具与终端关联；详情不再重复该 id。这个标记属于产生 background id 的历史工具事件，不跨事件维护动态状态，也不因为后续 `wait` 完成而回写旧标题。普通已完成工具以及只消费既有 session 的 `wait` 不显示该标记。
 
-所有长内容在生成 Markdown 之前调用同一个预览 helper，并同时受字符数和行数两个 hard upper bound 约束；任何一个先达到就停止。普通输入/输出上限为 4000 Unicode code points 和 80 行，patch 上限为 8000 code points 和 160 行；多文件分块不能乘算这份预算。省略提示写在代码块外。禁止对已经生成的 Markdown 盲切，否则会切掉 closing fence。工具标题同样不能把已经包好的 inline-code Markdown 交给通用字符截断：文件名全部放得下就完整显示，放不下全部但能放下首个完整文件名时显示“`文件名` 等 N 个文件”，连一个完整文件名也放不下时只显示文件数量。Feishu 兼容层的缩进代码降级必须发生在预览完成之后，并覆盖完整 block。
+所有长内容在生成 Markdown 之前调用同一个预览 helper，并同时受字符数和行数两个 hard upper bound 约束；任何一个先达到就停止。普通输入/输出预览上限为 1200 Unicode code points、30 行和 1500 UTF-8 bytes；显式 `showOutput` 以及长 shell 命令、MCP/dynamic 详情同样受限，不再绕过预览直接嵌入全文。原始工具结果不因展示限长而改写。patch 上限为 2400 code points 和 60 行；多文件分块不能乘算这份预算。省略提示写在代码块外。禁止对已经生成的 Markdown 盲切，否则会切掉 closing fence。读取、写入和单文件修改的标题只显示文件名，完整路径只在展开详情或 diff 中保留一次。多文件工具标题同样不能把已经包好的 inline-code Markdown 交给通用字符截断：文件名全部放得下就完整显示，放不下全部但能放下首个完整文件名时显示“`文件名` 等 N 个文件”，连一个完整文件名也放不下时只显示文件数量。Feishu 兼容层的缩进代码降级必须发生在预览完成之后，并覆盖完整 block。
 
 ## 本地镜像
 
@@ -342,9 +376,11 @@ CardKit 的 `streaming_mode` 只影响文本流式上屏的表现，不应成为
 
 游标包含原始 `historyItemOffset`、组内 `historyToolCallOffset` 和必要时的 `historyTextOffset`，不能用卡片组件数代替。旧卡静态内容直接来自成功写入的元素shadow；因此大型详情拆页后，旧卡不会重新带回完整详情或后续页的内容。
 
-Mirror把最新读取位置保存在会话的 `mirror_read_position` 中，包含thread ID、最后一条事件的签名、时间、类型、角色、语义turn ID和事件数；不保存消息正文。解绑前保存该位置，新群绑定及bridge重启后都从它继续，已经在旧群读过的内容不会从本轮开头重放，解绑期间新增的事件仍会进入新群。事件签名用于区分时间戳相同的不同事件。Cursor Desktop transcript 是会整体重写和重排的snapshot，Cursor事件签名和turn ID因此只使用稳定内容身份，不能包含byte offset；重写时优先从上一语义turn之后恢复，同turn assistant revision只替换该turn的后续内容。升级前的offset签名无法可靠映射时先静默建立新基线，不能猜测并回放历史。`mirror_last_event_at` 继续表示完整轮次的投递进度，不能代替读取位置；旧数据尚无读取位置时优先使用 `last_progress_at` 接续。绑定变更不停止runtime。Mirror的stream key包含binding ID，旧群卡片的异步收尾不会影响新群卡片。批量新事件超过单卡容量时才使用上述分页流程。
+Mirror把最新读取位置保存在会话的 `mirror_read_position` 中，包含thread ID、最后一条事件的签名、时间、类型、角色、语义turn ID和事件数；不保存消息正文。解绑前保存该位置，新群绑定及bridge重启后都从它继续，已经在旧群读过的内容不会从本轮开头重放，解绑期间新增的事件仍会进入新群。事件签名用于区分时间戳相同的不同事件。Cursor Desktop transcript 是会整体重写和重排的snapshot，Cursor事件签名和turn ID因此只使用稳定内容身份，不能包含byte offset；重写时优先从上一语义turn之后恢复，同turn assistant revision只替换该turn的后续内容。升级前的offset签名无法可靠映射时先静默建立新基线，不能猜测并回放历史。Cursor 当前轮还保存已读取的稳定事件签名：SQLite 补齐的工具结果可能一直排在快照末尾，新正文插在它前面也必须识别为新增内容；暂时消失又恢复的旧修订不得重复发送。签名随读取位置持久化，进入下一轮后释放上一轮的集合，不保存消息正文。`mirror_last_event_at` 继续表示完整轮次的投递进度，不能代替读取位置；旧数据尚无读取位置时优先使用 `last_progress_at` 接续。绑定变更不停止runtime。Mirror的stream key包含binding ID，旧群卡片的异步收尾不会影响新群卡片。批量新事件超过单卡容量时才使用上述分页流程。
 
-`code=200850` 和 `code=200860` 都触发续接恢复；其中 `200850` 的消息也可能是 `card streaming timeout`，不能只凭该错误码判断为内容过大。首次建立卡片成功不代表mirror可用；应同时检查后续flush、续卡创建和最终状态写入结果。由于shadow不是客户端视觉确认，真实端手测仍是发布验收的一部分。
+Codex app-server 的 mirror 卡片和权限问卷从 lifecycle 的原生 turn 回复目标取得话题。monitor/Agent 自动输入创建文字标题后，提交 `turn/start` 或 `turn/steer` 必须把 `outputReplyToMessageId` 传入该目标；`manual:` 只标识内部执行，不能因它不是飞书消息而把已经生成的真实标题 ID 一并丢弃。每次自动触发的新标题都会更新本次输出位置，人工显式指定的续接目标同样保留；thread 模式关闭且没有显式目标时，内部执行 ID 不会作为回复目标。
+
+卡片内容超限与流式有效期结束必须分开处理。`card streaming timeout`（现场错误码 `200850`）或 `streaming mode is closed`（`300309`）表示该卡不能再使用流式增量接口，adapter 转为对同一 `card_id` 写普通卡片，继续保留正文、状态和停止按钮；没有新增正文的状态计时不得触发新消息。只有实际 payload 或组件容量不足才续页。上述 2026-10-16 注入超时后续卡的旧验收只证明当时的交接过程，不能证明长时间静默等待不会反复发卡。当前回归覆盖连续 48 次十分钟状态刻度、随后新正文和最终回答都更新原消息，以及真正超限时的续页与并发交接。首次建卡成功不代表 mirror 可用；自动化 payload 检查也不能代替飞书客户端视觉验收。
 
 ## 底层飞书 API
 
@@ -386,3 +422,9 @@ Mirror把最新读取位置保存在会话的 `mirror_read_position` 中，包�
 - API 汇总：`api_top` 按 `operation` 记录 `count`、`timeout_count`、`error_count`、`total_ms`、`max_ms`、`avg_ms`。
 - payload：`max_payload_bytes`、`max_component_count`、`final_payload_bytes`、`final_component_count`。
 - finalize：`finalize_wait_ms`、`settings_ms`、`final_update_ms`、`background_finalize`。
+
+### 最终回答与原生后台补充
+
+公式会在出站时转换为图片容器，转换后的 JSON 可能比 Markdown 分页时更大。收尾必须在关闭流式模式之前检查实际终态 payload；如果超限，收紧当前页预算并用同一历史游标继续分页，直到正文完整送达。只有当前正文已确认投递时，最终全量更新失败才可仅恢复状态栏；不能用状态栏更新成功代替正文投递成功。
+
+Cursor 原生后台任务完成通知会生成独立轮次，并注入固定的 `Briefly inform the user about the task result and perform any follow-up actions (if needed).` 输入。解析器在这一明确的原生格式上保存 `inputTurnId`，补充轮次仍保持自身 ID，用于防止历史重放；输出目标按对应的真实输入轮次恢复。连续后台补充沿用同一来源，普通本地用户新输入建立自己的来源，不能自动继承旧飞书话题。

@@ -70,8 +70,9 @@ it('Desktop follow-up bypasses an unfinished observer and Stop button reaches th
   assert.ok(controller, 'first turn must have an active observer');
   const followup = msg('change direction', 'followup');
   assert.equal(manager.shouldBypassSessionLock(followup), true);
-  store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: { provider: 'tmux', transport: 'cli', sessionId: threadId } } });
-  assert.equal(manager.shouldBypassSessionLock(followup), false, 'CLI follow-up must queue behind its SDK stream');
+  store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: { provider: 'acp', transport: 'cli', sessionId: threadId } } });
+  assert.equal(manager.shouldRouteTerminalAppendInline(followup), false, 'CLI follow-up must not use terminal inline steer');
+  assert.equal(manager.shouldBypassSessionLock(followup), true, 'ACP follow-up bypasses session lock to reach cancellation');
   store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: { provider: 'tmux', transport: 'desktop', sessionId: threadId } } });
   await manager.handleMessage(adapter, followup);
   assert.equal(streams, 1, 'follow-up must not open a second stream');

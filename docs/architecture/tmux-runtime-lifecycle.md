@@ -84,7 +84,7 @@ Codex 保留 `startCodexResumeTmuxSession` 和 `waitForCodexResumeTmuxReady` 作
 
 当用户把当前 Codex runtime 切到 `/provider tmux` 时，`src/bridge/command/provider-settings.ts` 先从 `BridgeSession.runtime.codex.threadId` 或 binding 推导已有 Codex thread。若没有 thread，会通过 `bootstrapCodexThreadLocally` 本地预创建 Codex thread，并把结果写回 `BridgeSession`。
 
-旧适配器的 bootstrap `exec` 临时指定内建 `model_provider="openai"` 和 loopback `openai_base_url`，避免占位提示落到用户配置的自定义模型服务。只设置 `openai_base_url` 无法覆盖自定义 provider。这个临时参数不写入用户配置，也不传给后续 TUI；恢复线程仍使用原配置的 provider。普通用户配置场景已由两个真实 CLI 版本验证；这不是覆盖管理员强制 provider 要求的机制。
+旧适配器先通过短命 stdio app-server 的 `config/read` 获取有效 `model_provider`（由 CLI 解析用户和项目配置），再用相同 provider 创建 bootstrap `exec`。占位请求只临时覆盖该 provider 的 base URL 为 loopback；内建 OpenAI 使用 `openai_base_url`。参数不写入用户配置，也不传给恢复后的 TUI。Codex 0.166 会拒绝 bootstrap 与恢复 provider 不一致的线程；无法读取有效配置时直接失败，不猜测 provider，也不发送占位请求到真实模型。两个短命子进程均在继续前完成关闭和输出管道清理。
 
 完成 thread 解析后，`codexTmuxSessionName(threadId)` 生成 `codex_<threadId>`，`startCodexResumeTmuxSession` 用 `codex resume <threadId>` 启动 TUI。启动参数来自 `resolveSessionRuntimeConfig`，包括 model、sandbox、network、reasoning effort、mode 和 skipGitRepoCheck。
 
@@ -122,11 +122,13 @@ Codex 0.160 的启动菜单有两种紧凑 footer：目录信任为 `enter conti
 
 用户要求以 app-server 重新划分完整生命周期，而非把协议探活接到旧的抓屏流程上。新线程默认启用 app-server；明确指定的地址、已保存的后端绑定和 `CODELARK_CODEX_APP_SERVER_URL` 优先。macOS 原有独立 Desktop 服务继续使用原管理方式，无 Desktop 或非 macOS 时由 Bridge 懒启动私有后端。既有 legacy Codex thread 在下一条输入前自动释放 CodeLark 自有的旧 writer，并恢复到 app-server；其他 runtime 不受影响。生产实现分别位于 `app-server-client.ts`（连接和错误）、`app-server-lifecycle.ts`（线程、轮次和请求）、`app-server-events.ts`（事件转换）、`app-server-registry.ts`（后端选择与持久记录）。Bridge 的普通输入、direct provider、停止和镜像复用这套服务；验收记录单独注明已验证范围。
 
+app-server 的工具输出可能远大于飞书卡片实际能展示的内容，而且 `item/commandExecution/outputDelta` 每次只表示新增片段。Bridge 不得把这些片段反复拼成无限增长的字符串后再对完整累计输出做序列化和哈希：这会让总计算量随输出长度平方增长，并阻塞同一进程内的飞书 WebSocket。生命周期层只保留与卡片展示合同一致的前 32,000 字符，明确标记后续内容已省略；达到上限后，相同投影不再产生新的 mirror revision。轮次结束后立即释放 item 快照，`turns` 只保留身份、状态和错误元数据，避免工具输出同时滞留在 turn、item 和 mirror record 中。Codex 自己的 rollout 仍保存完整原始输出；这里限制的是 Bridge 的实时展示投影，不改写或截断 Codex 归档。
+
 #### 默认私有后端的归属与兼容
 
 `app-server-local.ts` 使用当前安装的普通 `codex app-server --listen`，不调用要求 managed standalone 安装的 `app-server daemon start`，不替用户安装或复制二进制。各平台的 npm 入口解析到同一安装自带的原生 Codex（包括 Windows 的 `codex.exe`），避免只持有命令或 Node 包装层的句柄。私有启动保留 `CODELARK_CODEX_BASE_URL` 与 `CODELARK_CODEX_API_KEY > CODEX_API_KEY > OPENAI_API_KEY` 的既有优先级。原生 app-server 不自动读取环境中的登录 key；有显式 key 时，私有子进程使用官方 `cli_auth_credentials_store="ephemeral"`，核对有效配置后通过 `account/login/start` 注入内存认证。密钥不放进命令参数，不写入或替换用户的 `auth.json`；已有服务复用不修改其认证。没有显式 key 时沿用原有 Codex 登录配置。
 
-地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1` 高位端口。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。已有但不可连接、且没有本进程创建证据的 Unix socket 不会被删除或替换；确定的端口冲突也不会改选另一个地址。
+地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1:40000–48999` 端口，避开默认动态端口及其系统保留范围（49152–65535）；自定义系统保留或地址冲突仍明确报错。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。已有但不可连接、且没有本进程创建证据的 Unix socket 不会被删除或替换；确定的端口冲突也不会改选另一个地址。
 
 本机版本升级的已验证范围与 legacy TUI 未通过项见 [Codex CLI 兼容性验收](../testing/codex-cli-compatibility.md)。
 
@@ -186,6 +188,12 @@ WebSocket 握手和 `initialize` 默认各有 5 秒期限；建立连接后的�
 
 提交在发送前记录身份与“可能已发送”，收到明确回复或匹配 `userMessage.clientId` 的接受事件后记录真实 turnId；后者不必等待 RPC 回执，已经完成的正文仍正常投递。超时/断线发生在副作用请求之后时，保留结果未知；不能换 SDK/TUI 再发一次，也不能凭同一个 clientUserMessageId 假定重发幂等。无法从服务器状态证明是否接收时必须向用户如实说明；后续输入不得悄悄替代这条消息。
 
+恢复订阅使用 `excludeTurns=true` 和最近一轮的 `summary`，避免完整历史塞满共享 WebSocket。摘要仅供显示，可能省略同一轮后续的 steer；它也不包含更早轮次，不能作为“未接收”的依据。有未确认收据时，后台通过 `thread/items/list` 每页最多 25 个 item，按游标向前查找匹配的 `userMessage.clientId`；steer 只查原目标 turn，start 查该 thread。对账不阻塞其他 thread 的恢复，也不将查到的旧工具、正文或终态重放为新输出。即使终态已经到达，迟到的 user 接受事件仍能完成对账。
+
+恢复合并按 turn 生命周期单向收敛：监听期间收到的 item 或状态通知继续优先于 resume 返回的旧 `inProgress` 快照，但 resume 已确认的 completed、failed 或 interrupted 终态可以结束本地仍在进行的 turn。`thread/goal/cleared` 等不改变 turn 生命周期的可选元数据不会使同一轮恢复快照失效。活动 turn 的 `fileChange` item 会保留到终态，供随后到达的文件审批读取真实 diff；turn 结束后仍统一释放 item 快照。
+
+后续提交在检查旧收据前会先进行同样的只读对账，同一收据、同一连接的并发查询共用一个过程。找到原生接受证据后只解除对应收据，不重发原输入；旧连接或旧收据的回包不能清掉新收据。分页到末尾仍未找到、接口不可用或查询失败时保留未知状态及证据，后续 refresh/submit 可以重新查验；不按超时自动清锁，也不退回全历史读取。
+
 审批监听不自动批准。Desktop 与 Bridge 可以同时看到请求，任一端答复后，另一个端通过 resolved/终态作废旧操作。连接断开使本端旧请求失效；重新 resume 重放的新请求重新注册。问答保留原始问题和选项，不把问答当作允许/拒绝审批。运行时结果同时携带 completed/failed/aborted，SDK 消费、最终卡片与健康状态使用同一终态；原生 interrupted 表示已停止，不发送执行异常，也不依赖本地 AbortSignal 才识别停止。
 
 #### 兼容边界
@@ -244,6 +252,8 @@ ready 检测内部仍按一个短生命周期 readiness gate 运转；它只用�
 
 readiness gate 的 `ready` 会把共享输入状态推进到 `running`，随后普通消息才进入 `sending` 并写入 prompt/Enter。Codex auto-forward 的普通 prompt 强制使用 `load-buffer` + `paste-buffer -p`，包括低于大文本阈值的中等长度多行输入，避免逐键注入仍处于 paste burst 时吞掉紧随其后的 Enter；selection callback 的原消息恢复也走同一条路径。运行期不再为了寻找空闲光标而重复 readiness capture；Codex 在执行过程中真正出现 permission/goal 等交互选择时，mirror selection monitor 仍可把共享状态从 `running` 推到 `waiting_selection`，用户选择完成后回到 `running`。这是业务交互检测，不是每条输入前的光标门控。
 
+Windows psmux 的长粘贴即使已经显示，第一次 Enter 仍可能被 ConPTY 吞掉。共享输入层在该提交后等待 500ms，只在最后一个 Codex 输入行仍显示匹配本次字符数的 `[Pasted Content … chars]` 时补一次 Enter；不重新粘贴文本，不把历史区的折叠消息当成当前草稿，输入框已清空时不补键。真实 Windows 回归检查完整长文本最终只产生一次模型请求。
+
 输入状态机同时保存独立的 `turnState=unknown|idle|active`。普通提交对 Codex、Claude、Cursor 已具有自然 steer 语义，因此显式 steer operation 为 `none`；Kimi 根据提交前的 wire `step.begin/step.end` 状态决定，只有 `active` 才在 Enter 后执行额外 `Ctrl-S`。新建、恢复或已结束的 Kimi turn 均为 idle，不发送 `Ctrl-S`。提交确认必须看到 `llm.request`，或在提交前确有 active turn 时看到匹配的 `turn.steer`；单独 `step.begin` 不能证明请求已发出。
 
 ### 3. 输入生命周期状态机
@@ -264,6 +274,10 @@ readiness gate 的 `ready` 会把共享输入状态推进到 `running`，随后�
 | `stopped` | `has-session` 发现进程丢失，或 `/clear`、归档、turn cleanup 已结束 tmux。 |
 
 因此普通消息的统一决策是：先确认/创建 runtime session，再确认/启动 tmux并处理启动选择，进入 `running` 后发送；后续消息仅检查 tmux 是否还活着。Bridge 重启会丢失内存状态，所以首次接管已有 tmux 仍执行一次 readiness，这是必要的冷接管边界。
+
+Claude 冷接管支持欢迎标题和 `? for shortcuts`、`/effort` 全部离开末屏的情况：使用上下横线包围的空 `❯` 输入行识别就绪，允许页脚显示自定义 statusLine、更新提示或后台任务。单独箭头、编号菜单或缺少边框不满足这个补充判据；启动向导、信任和 bypass 确认仍先按交互处理。就绪后仍必须从 pane 启动命令核对 Claude session ID，不能凭输入框跳过身份校验。
+
+此缺口在 v0.3.0 已存在。持续运行时内存中的 `running` 状态会跳过再次抓屏，升级或重启 Bridge 后则会重新检查存活窗口，从而暴露对旧页脚的依赖。回归覆盖真实 Claude 2.1.175 的无 hints 抓屏、冷接管后连续 auto-forward、缺失或不匹配身份拒绝，以及真 Claude + tmux + 本地 mock API 的保留进程冷接管。
 
 ### 不可破坏的输入生命周期契约
 
@@ -334,12 +348,12 @@ Claude Code 现在提供与 Codex tmux 对齐的 provider：
 | 启动命令 | shared `startClaudeTmuxSession` 复用 Claude pty 的 CLI 参数构造，支持 `claude` / `ccr code`、model、permission mode 和 `--effort`。 |
 | tmux session | `claudeTmuxSessionName(session.id)` 生成稳定 session 名，`startRuntimeTmuxSession(runtime='claude')` 创建或重建 detached session。 |
 | prompt 注入 | `ClaudeTmuxProvider` 使用 `tmuxCore.injectPromptIntoPane` 注入普通消息。 |
-| 会话身份 | fresh provider 通过 Claude JSONL discovery 获取 `session_id`、cwd 和 transcript path；已有 identity 的 provider 启动时传入 `--resume <session_id>`，并只读取该 identity 的 JSONL。 |
+| 会话身份 | fresh provider 启动前生成 UUID 并传入 `--session-id`；恢复使用 `--resume`。输出仅关联该明确 ID 的 JSONL，不能用目录和修改时间推断归属。 |
 | 输出同步 | Claude pty/tmux 都依赖 `src/runtime/claude/session-jsonl.ts` 读取 Claude Code JSONL；SDK provider 继续走原生事件。 |
 
-Claude tmux 与 Codex tmux 的差异是：fresh Claude session id 由 Claude Code 自己创建，CodeLark 不预造 identity；首轮从 JSONL 发现并保存到 `BridgeSession.runtime.claude.sessionId`。一旦 identity 已保存，显式 `/p tmux`、缺失 tmux 自动恢复和 provider 直接启动都必须把同一 ID 传给 `claude --resume`（CCR 为 `ccr code --resume`），并将 JSONL discovery 固定到该 ID，不能按 cwd 中“最近更新的文件”重新猜测。
+Claude tmux 和 PTY 在新建进程前分配 UUID，经 `claude --session-id`（CCR 为 `ccr code --session-id`）交给 CLI。恢复时仍使用 `--resume`。tmux 复用和普通消息 auto-forward 从目标 pane 的实际 `pane_start_command` 读取唯一的明确 UUID，不能相信这次“拟启动”的命令，也不能按 cwd 中最近更新的文件猜测。已有绑定与窗口声明不一致时拒绝发送；旧窗口没有明确启动 ID 时，普通消息会在确认 provider 所有权、原绑定的 JSONL、无其他窗口重复绑定及输入框空闲后，自动以 `--resume` 重建并继续发送原消息；有明确但不一致的 ID、歧义启动参数、手工窗口或缺少可恢复记录时不自动重建。PTY 沿用内存中该进程的 ID。
 
-Claude tmux 也必须支持和 Codex 相同的普通消息隐式初始化/恢复语义：如果当前聊天的有效 Claude provider 是 `tmux`，但还没有 `runtime.general.tmuxSessionName`，fresh 会话的第一条普通消息会生成 `claude_<BridgeSessionId>` 并启动 Claude Code TUI；已有 Claude identity 时则用该 identity 命名并执行 `--resume`。如果已记录 tmux session 但进程不存在，普通消息会用保存的 identity 重建同名 tmux session。两种情况都只在启动成功后写回 `runtime.claude.provider=tmux`、`runtime.general.tmuxSessionName` 和 tmux auto-enter 配置，然后再把消息注入 TUI。之后 `reconcileClaudeTmuxMirrorAfterAutoForward` 仅在 fresh 会话尚无 identity 时等待 Claude JSONL 出现，发现 `session_id` 后写回 `runtime.claude.sessionId/cwd`，prime 首个 turn 的 mirror delivery，并触发 Claude mirror reconcile。
+Claude tmux 也必须支持和 Codex 相同的普通消息隐式初始化/恢复语义：如果当前聊天的有效 Claude provider 是 `tmux`，但还没有 `runtime.general.tmuxSessionName`，fresh 会话的第一条普通消息会生成 `claude_<BridgeSessionId>` 并启动 Claude Code TUI；已有 Claude identity 时则用该 identity 命名并执行 `--resume`。如果已记录 tmux session 但进程不存在，普通消息会用保存的 identity 重建同名 tmux session。两种情况都只在启动成功后写回 `runtime.claude.provider=tmux`、`runtime.general.tmuxSessionName` 和 tmux auto-enter 配置，然后再把消息注入 TUI。之后 `reconcileClaudeTmuxMirrorAfterAutoForward` 仅在 fresh 会话尚无 identity 时读取目标 pane 的启动 ID，并等待该 ID 的 JSONL 出现，校验文件内部 `sessionId` 后写回 `runtime.claude.sessionId/cwd`，prime 首个 turn 的 mirror delivery，并触发 Claude mirror reconcile。等待过程中若发生换 runtime、换 tmux 窗口或显式绑定，不得用迟到的发现结果覆盖新配置。
 
 Claude tmux 使用同一个 `waitForRuntimeTmuxReady` 启动门控。启动前先解析并验证配置的 `claude` / `ccr` executable；缺失时直接进入 `failed`，不创建 tmux，也不把 provider/session 配置写成成功。新建、恢复或 Bridge 进程冷接管已有 Claude provider-owned tmux 时等待一次 Claude 输入提示，并依次处理 welcome/theme/terminal-setup onboarding、workspace trust 和 bypass-permissions warning。Claude 2.1.278 的 `Use Claude Code's terminal setup?` 属于 onboarding，不得仅凭通用 `Enter to confirm` 页脚把它误判成 workspace trust。workspace trust 会根据真实游标位置定位 `Yes, I trust this folder` 后确认；bypass-permissions warning 则暂停启动并向聊天发送 `No, exit` / `Yes, I accept` 选择，默认保持 `No, exit`，只有用户明确接受后才定位肯定项。进入共享 `running` 后，普通消息不再重复抓屏找输入提示。为兼容旧会话和测试 fake pane，Claude readiness 还接受“看起来是 TUI 且已出现输入提示、且没有任何 selection prompt”的通用 ready 兜底；这个兜底只用于冷启动/接管，不影响普通 `/tmux-screen` 查看。显式 `/p tmux` 的 TUI 若在 ready 前退出或 session 消失，启动函数会保留 stderr、清理半初始化 session、进入 `failed` 并返回结构化错误；调用方不得持久化 provider/tmux binding。
 
@@ -348,7 +362,7 @@ Claude tmux 使用同一个 `waitForRuntimeTmuxReady` 启动门控。启动前�
 | 链路点 | Codex tmux | Claude tmux | 当前对齐状态 |
 | --- | --- | --- | --- |
 | provider 选择 | `/provider tmux` 写 session TOML `runtime.codex.provider=tmux`。 | `/provider tmux` 写 session TOML `runtime.claude.provider=tmux`，并更新 runtime state。 | Kimi 只允许 `runtime.kimi.provider=tmux`；三者都只修改当前 active runtime 的 provider 配置，显式选择 tmux 后还会立即执行下一行的启动流程。 |
-| 本地身份 | 先有 Codex `thread_id`；没有时本地 bootstrap。 | fresh 时用 BridgeSessionId 命名并从 JSONL 发现 `session_id`；已绑定时 tmux 名、`--resume` 和 mirror 均使用保存的 Claude ID。 | Kimi fresh session 不预造 id；启动 `kimi -y` 后从 TUI 的 `Session:` 读取 CLI 生成的 id。已绑定 session 才使用持久化 id。状态落点都是 `BridgeSession.runtime.*`。 |
+| 本地身份 | 先有 Codex `thread_id`；没有时本地 bootstrap。 | fresh 时用 BridgeSessionId 命名，启动前分配 `--session-id`；复用读取目标 pane 的明确 ID，已绑定时以 `--resume` 和该 ID 的 JSONL 续接。 | Kimi fresh session 不预造 id；启动 `kimi -y` 后从 TUI 的 `Session:` 读取 CLI 生成的 id。已绑定 session 才使用持久化 id。状态落点都是 `BridgeSession.runtime.*`。 |
 | tmux session 命名 | `codex_<thread_id>`。 | `claude_<session_id>`；没有 Claude `session_id` 时用 `claude_<BridgeSessionId>`。 | Kimi 使用 `clk-kimi-<BridgeSessionId>` 作为 provider-owned tmux session，并把 Kimi 本地 session id 存到 `runtime.kimi.sessionId`。 |
 | `/provider tmux` 启动 | 启动或重建 detached tmux，执行 `codex resume <thread_id>`。 | 启动或重建 detached tmux；已有 identity 时执行 `claude --resume <session_id>`。 | 每次显式执行都会重建同名 tmux；Kimi fresh 启动 `kimi -y`，已有 identity 执行 `kimi -r <session> -y`，输入框 ready 后才返回。 |
 | 普通消息隐式初始化 | auto-forward 触发 `/tmux <message>`；缺 thread/session 时自动 bootstrap + 启动 + ready/selection 后注入。 | auto-forward 触发 `/tmux <message>`；缺 tmux session 时自动启动 Claude TUI，session 缺失时用 BridgeSessionId 命名。 | auto-forward 进入同一 input lifecycle；首次读取 CLI 生成的随机 session id，后续复用同一 tmux/session。 |
@@ -435,6 +449,8 @@ Claude tmux 使用同一个 `waitForRuntimeTmuxReady` 启动门控。启动前�
 
 Kimi 入口补充：
 
+Kimi 2.6 的接收记录使用 `prompt.steered` 替代旧 `turn.steer`，且不再保证有 `llm.request`。接收检查同时支持新旧 steer 事件；普通输入后出现的 `step.begin` 也证明执行已开始，不再因缺少诊断用请求日志而重复按键。`turn.ended` 清除活动状态，避免结束后误用 Ctrl-S。兼容性 CI 必须运行真实 CLI，并同时验证原生 steer 记录、同一会话的后续回复、恢复和真实错误交付。
+
 | 入口 | 作用 |
 | --- | --- |
 | `/runtime kimi` | 切换当前聊天到 Kimi Code runtime。 |
@@ -483,3 +499,20 @@ Kimi 入口补充：
 旧 JSONL 模式在读取恢复时单独恢复最后一个轮次的执行状态，即使该轮次的历史消息不再投递。runtime 的运行状态同时观察当前 runtime/thread 的 mirror 活跃轮次；健康记录核对 thread/turn，旧轮次的终态不能结束新轮次，旧工具也不能重新打开已完成的轮次。没有终态记录的 CLI 异常退出仍可能需要显式结束或重启；这种观察不完整不会阻止配置保存。
 
 显式 `/stop` 根据当前任务或本会话创建的终端发送中断，不以历史 idle 拒绝执行；任意手工附着的终端不算作本会话的执行进程。发送按键或取消信号只说明已请求停止，不伪造后端终态。SDK 取消同时释放 Bridge 内存中的请求锁；旧流后续的状态回调、消息保存和清理失效，不能将新任务写成 idle 或删除新任务。Codex 自己的会话文件锁仍由 Codex 管理。
+
+
+### Claude 启动环境与旧窗口迁移
+
+Bridge 启动器以及 Claude tmux、PTY、SDK 的环境边界清除 `CLAUDECODE` 和 `CLAUDE_CODE_CHILD_SESSION`，保留用户的认证及模型路由配置。tmux 还在读取 shell snapshot 后显式 unset，避免已经运行的 tmux server 重新注入标记。Windows PowerShell/cmd 采用对应的环境删除命令。此标记只描述启动者的子会话；CodeLark 管理的独立会话必须正常保存 transcript。
+
+旧窗口的自动迁移复用现有恢复流程，在就绪和会话 ID 再次验证后才转发原输入，后续输入不重复重建。自定义 statusLine/无快捷键页脚的输入框仍可识别。明确显示继承子会话标记导致 transcript 关闭的窗口，在原绑定记录可恢复且空闲时也会重建；没有保存的内容无法由已有 JSONL 重建，不以同目录其它日志代替。
+
+验证覆盖脏父进程及脏 tmux server 的真实 CLI 保存失败负对照、新版启动的 JSONL 落盘、无启动 ID 的旧 CLI 自动恢复原历史及连续两条原消息各发送一次。真实飞书回归可用 `scripts/real-feishu-claude-binding.ts --upgrade-legacy`：两个隔离群先完成首轮，重建为通过 CLI `/resume` 恢复历史的无启动 ID 窗口，重启 Bridge 后通过真实群消息触发自动迁移并以用户身份读回。
+
+### Claude 选项导航确认
+
+Claude trust 和 bypass 菜单每次只发送一个导航键，随后重新捕获屏幕并计算目标选项；仅当新屏幕确认目标已被选中时发送 Enter。这样启动吞键不会把后续 Enter 应用到旧的退出选项。bypass 仍要求明确的用户选择，不能自动同意。
+
+### Codex 目标切换弹窗
+
+Codex 0.169 的目标切换弹窗会保留左侧未被弹窗覆盖的终端文字，标题和选中项前面可能出现上一轮输出。选择解析按选中箭头所在列裁出弹窗，核对标题、选项和操作页脚；不能把背景输入框当成当前输入入口。回归同时覆盖干净界面、残留文字和取消选项移动。

@@ -42,6 +42,7 @@ import {
 const DATA_DIR = path.join(CODELARK_HOME, 'data');
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const CHANNEL_CHATS_PATH = path.join(DATA_DIR, 'channel-chats.json');
+const SESSIONS_PATH = path.join(DATA_DIR, 'sessions.json');
 const AUDIT_JSON_PATH = path.join(DATA_DIR, 'audit.json');
 const AUDIT_JSONL_PATH = path.join(DATA_DIR, 'audit.jsonl');
 
@@ -63,6 +64,15 @@ function readJson<T>(filePath: string, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+function fileRevision(filePath: string): string | null {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return null;
   }
 }
 
@@ -117,13 +127,14 @@ function compareBindingUpdatedAtDesc(a: ChannelChat, b: ChannelChat): number {
 
 function normalizeRuntimeBridgeSessionIds(value: unknown): ChannelChat['runtimeBridgeSessionIds'] | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const raw = value as { codex?: unknown; claude?: unknown; kimi?: unknown; cursor?: unknown; zcode?: unknown };
+  const raw = value as { codex?: unknown; claude?: unknown; kimi?: unknown; cursor?: unknown; zcode?: unknown; doubao?: unknown };
   const normalized: NonNullable<ChannelChat['runtimeBridgeSessionIds']> = {};
   if (typeof raw.codex === 'string' && raw.codex.trim()) normalized.codex = raw.codex.trim();
   if (typeof raw.claude === 'string' && raw.claude.trim()) normalized.claude = raw.claude.trim();
   if (typeof raw.kimi === 'string' && raw.kimi.trim()) normalized.kimi = raw.kimi.trim();
   if (typeof raw.cursor === 'string' && raw.cursor.trim()) normalized.cursor = raw.cursor.trim();
   if (typeof raw.zcode === 'string' && raw.zcode.trim()) normalized.zcode = raw.zcode.trim();
+  if (typeof raw.doubao === 'string' && raw.doubao.trim()) normalized.doubao = raw.doubao.trim();
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
@@ -135,19 +146,20 @@ function sameRuntimeBridgeSessionIds(
     && (left?.claude || '') === (right?.claude || '')
     && (left?.kimi || '') === (right?.kimi || '')
     && (left?.cursor || '') === (right?.cursor || '')
-    && (left?.zcode || '') === (right?.zcode || '');
+    && (left?.zcode || '') === (right?.zcode || '')
+    && (left?.doubao || '') === (right?.doubao || '');
 }
 
 function runtimeBridgeSessionIdsForActiveSession(
   value: ChannelChat['runtimeBridgeSessionIds'],
-  activeRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode',
+  activeRuntime: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao',
   bridgeSessionId: string,
 ): ChannelChat['runtimeBridgeSessionIds'] {
   const normalized = {
     ...normalizeRuntimeBridgeSessionIds(value),
     [activeRuntime]: bridgeSessionId,
   };
-  for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode'] as const) {
+  for (const runtime of ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const) {
     if (runtime !== activeRuntime && normalized[runtime] === bridgeSessionId) {
       delete normalized[runtime];
     }
@@ -159,7 +171,7 @@ function normalizeRuntimeBridgeSessionIdsForBinding(
   binding: ChannelChat,
   sessions: Map<string, BridgeSession>,
 ): ChannelChat['runtimeBridgeSessionIds'] {
-  const runtimeSlots = ['codex', 'claude', 'kimi', 'cursor', 'zcode'] as const;
+  const runtimeSlots = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const;
   let normalized = normalizeRuntimeBridgeSessionIds(binding.runtimeBridgeSessionIds);
   if (!normalized) return undefined;
 
@@ -193,6 +205,8 @@ function mergeSessionRuntime(
       ? 'kimi'
       : updatesRuntime.activeRuntime === 'zcode'
         ? 'zcode'
+      : updatesRuntime.activeRuntime === 'doubao'
+        ? 'doubao'
       : updatesRuntime.activeRuntime === 'codex'
         ? 'codex'
         : sessionRuntime?.activeRuntime === 'claude'
@@ -203,6 +217,8 @@ function mergeSessionRuntime(
             ? 'kimi'
             : sessionRuntime?.activeRuntime === 'zcode'
               ? 'zcode'
+            : sessionRuntime?.activeRuntime === 'doubao'
+              ? 'doubao'
             : 'codex';
   const general = updatesRuntime.general
     ? { ...sessionRuntime?.general, ...updatesRuntime.general }
@@ -251,6 +267,17 @@ function mergeSessionRuntime(
       ...(general ? { general } : {}),
     };
   }
+  if (targetRuntime === 'doubao') {
+    return {
+      activeRuntime: 'doubao',
+      doubao: updatesRuntime.doubao
+        ? { ...(sessionRuntime?.activeRuntime === 'doubao' ? sessionRuntime.doubao : undefined), ...updatesRuntime.doubao }
+        : sessionRuntime?.activeRuntime === 'doubao'
+          ? sessionRuntime.doubao
+          : undefined,
+      ...(general ? { general } : {}),
+    };
+  }
   return {
     ...(updatesRuntime.activeRuntime === 'codex' || sessionRuntime?.activeRuntime === 'codex' ? { activeRuntime: 'codex' as const } : {}),
     codex: updatesRuntime.codex
@@ -284,6 +311,7 @@ export class JsonFileStore implements BridgeStore {
   private settings: Map<string, string>;
   private dynamicSettings: boolean;
   private sessions = new Map<string, BridgeSession>();
+  private sessionsRevision: string | null = null;
   private bindings = new Map<string, ChannelChat>();
   private messages = new Map<string, BridgeMessage[]>();
   private permissionLinks = new Map<string, PermissionLinkRecord>();
@@ -345,14 +373,24 @@ export class JsonFileStore implements BridgeStore {
   }
 
   private reloadSessions(): void {
-    const sessions = readJson<Record<string, BridgeSession>>(
-      path.join(DATA_DIR, 'sessions.json'),
-      {},
-    );
+    const revision = fileRevision(SESSIONS_PATH);
+    if (revision !== null && revision === this.sessionsRevision) return;
+    let sessions: Record<string, BridgeSession>;
+    try {
+      sessions = JSON.parse(fs.readFileSync(SESSIONS_PATH, 'utf8')) as Record<string, BridgeSession>;
+    } catch {
+      // A transient read failure is not a valid cached revision.
+      this.sessions = new Map();
+      this.sessionsRevision = null;
+      return;
+    }
     this.sessions = new Map(Object.entries(sessions).map(([id, session]) => [
       id,
       materializeBridgeSessionRuntime(session),
     ]));
+    // Capture the revision before reading: an external writer racing this read
+    // must cause another refresh, never make an older snapshot look current.
+    this.sessionsRevision = revision;
   }
 
   private reloadBindings(): void {
@@ -380,8 +418,9 @@ export class JsonFileStore implements BridgeStore {
   }
 
   private persistSessions(): void {
+    this.sessionsRevision = null;
     writeJson(
-      path.join(DATA_DIR, 'sessions.json'),
+      SESSIONS_PATH,
       Object.fromEntries(this.sessions),
     );
   }
@@ -642,7 +681,7 @@ export class JsonFileStore implements BridgeStore {
     _mode?: string,
     options?: {
       reasoningEffort?: CodexReasoningEffort;
-      activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode';
+      activeRuntime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
       sessionType?: BridgeSession['session_type'];
       hidden?: boolean;
       parentSessionId?: string;
@@ -659,6 +698,8 @@ export class JsonFileStore implements BridgeStore {
         ? 'kimi'
         : options?.activeRuntime === 'zcode'
           ? 'zcode'
+        : options?.activeRuntime === 'doubao'
+          ? 'doubao'
         : options?.activeRuntime === 'codex'
           ? 'codex'
           : undefined;
@@ -682,6 +723,11 @@ export class JsonFileStore implements BridgeStore {
         : activeRuntime === 'zcode'
           ? {
               activeRuntime: 'zcode',
+              ...(systemPrompt ? { general: { systemPrompt } } : {}),
+            }
+        : activeRuntime === 'doubao'
+          ? {
+              activeRuntime: 'doubao',
               ...(systemPrompt ? { general: { systemPrompt } } : {}),
             }
         : {
@@ -748,6 +794,7 @@ export class JsonFileStore implements BridgeStore {
         kimi: binding.runtimeBridgeSessionIds?.kimi === sessionId ? undefined : binding.runtimeBridgeSessionIds?.kimi,
         cursor: binding.runtimeBridgeSessionIds?.cursor === sessionId ? undefined : binding.runtimeBridgeSessionIds?.cursor,
         zcode: binding.runtimeBridgeSessionIds?.zcode === sessionId ? undefined : binding.runtimeBridgeSessionIds?.zcode,
+        doubao: binding.runtimeBridgeSessionIds?.doubao === sessionId ? undefined : binding.runtimeBridgeSessionIds?.doubao,
       });
       if (!sameRuntimeBridgeSessionIds(runtimeBridgeSessionIds, binding.runtimeBridgeSessionIds)) {
         this.bindings.set(key, { ...binding, runtimeBridgeSessionIds, updatedAt: now() });

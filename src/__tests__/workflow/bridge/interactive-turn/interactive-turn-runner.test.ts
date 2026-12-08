@@ -85,7 +85,7 @@ class FakeFeishuStreamingAdapter extends BaseChannelAdapter {
   readonly streamedActions: StructuredStreamingUiActionButton[][][] = [];
   readonly streamEnds: Array<{ status: 'completed' | 'interrupted' | 'error'; text: string }> = [];
   readonly streamMetadata: StructuredStreamingUiMetadata[] = [];
-  readonly messageStarts: Array<{ chatId: string; streamKey?: string }> = [];
+  readonly messageStarts: Array<{ chatId: string; streamKey?: string; requestMessageId?: string }> = [];
   readonly messageEnds: Array<{ chatId: string; streamKey?: string }> = [];
   readonly sentMessages: OutboundMessage[] = [];
   streamEndResult = false;
@@ -110,8 +110,9 @@ class FakeFeishuStreamingAdapter extends BaseChannelAdapter {
     return this.streamUiActive;
   }
 
-  onMessageStart(chatId: string, streamKey?: string): void {
-    this.messageStarts.push({ chatId, streamKey });
+  onMessageStart(chatId: string, streamKey?: string, requestMessageId?: string): void {
+    assert.ok(requestMessageId, 'direct turns must carry their exact source message');
+    this.messageStarts.push({ chatId, streamKey, requestMessageId });
   }
 
   onMessageEnd(chatId: string, streamKey?: string): void {
@@ -758,7 +759,7 @@ stream_status_check_interval_seconds = 3
     assert.deepEqual(simulator.deliveredAttachments, []);
   });
 
-  it('keeps Cursor direct transcript ownership while leaving a grace suppression for its background mirror', async () => {
+  it('uses native ownership instead of expiring prompt suppression for Cursor direct output', async () => {
     const simulator = new ScriptedSessionSimulator('chat-cursor-direct-suppression');
     simulator.setRuntimeProvider('cursor', 'tmux');
 
@@ -773,25 +774,20 @@ stream_status_check_interval_seconds = 3
           sessionId: 'cursor-direct-session',
           cwd: 'D:\\workspace\\cursor-direct',
         });
+        assert.deepEqual(simulator.abortedMirrorSuppressions, []);
         onPartialText?.('CURSOR_DIRECT_DONE');
       }],
     });
 
     assert.equal(simulator.adapter.streamEnds.at(-1)?.status, 'completed');
     assert.match(simulator.adapter.streamEnds.at(-1)?.text || '', /CURSOR_DIRECT_DONE/);
-    assert.deepEqual(simulator.mirrorSuppressions, [{
-      sessionId: simulator.sessionId(),
-      prompt: 'prepared Cursor direct prompt',
-    }]);
+    assert.deepEqual(simulator.mirrorSuppressions, []);
     assert.equal(simulator.settledMirrorSuppressions.length, 0);
-    assert.deepEqual(simulator.abortedMirrorSuppressions, [{
-      sessionId: simulator.sessionId(),
-      suppressionId: 'suppression-1',
-    }]);
+    assert.deepEqual(simulator.abortedMirrorSuppressions, []);
     const metadata = simulator.adapter.streamMetadata.at(-1);
     assert.ok(metadata?.title);
     assert.match((metadata?.tags || []).join(' '), /\bcursor\b/);
-    assert.match((metadata?.tags || []).join(' '), /\btmux\b/);
+    assert.match((metadata?.tags || []).join(' '), /\bacp\b/);
     assert.doesNotMatch((metadata?.tags || []).join(' '), /\bsdk\b/);
   });
 
@@ -1112,10 +1108,11 @@ stream_status_check_interval_seconds = 3
     assert.equal(formatInteractiveRuntimeStatus(65_000), '已运行 1m5s');
     assert.equal(formatInteractiveRuntimeStatus(3_661_000, 10_000), '已运行 1h1m1s · 上次响应 10s');
     assert.equal(formatInteractiveRuntimeStatus(1_000, 70_000), '已运行 1s · 上次响应 1m10s');
-    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_600_000), '已运行 1s · 上次响应 1h');
-    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_610_000), '已运行 1s · 上次响应 1h10s');
-    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_720_000), '已运行 1s · 上次响应 1h2m');
-    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_730_000), '已运行 1s · 上次响应 1h2m10s');
+    const stale = '当前步骤：长时间未收到新的执行记录，尚未确认当前执行状态。\n';
+    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_600_000), stale + '已运行 1s · 上次响应 1h');
+    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_610_000), stale + '已运行 1s · 上次响应 1h10s');
+    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_720_000), stale + '已运行 1s · 上次响应 1h2m');
+    assert.equal(formatInteractiveRuntimeStatus(1_000, 3_730_000), stale + '已运行 1s · 上次响应 1h2m10s');
   });
 
   it('shows status-only stream updates for Claude background preparation without suppressing fallback text', async () => {
@@ -2759,6 +2756,84 @@ stream_status_check_interval_seconds = 3
     const tags = (adapter.streamMetadata.at(-1)?.tags || []).join(' ');
     assert.match(tags, /\bsdk\b/);
     assert.doesNotMatch(tags, /thread_id:/);
+    assert.ok(errors.length >= 1);
+  });
+
+  it('surfaces thrown pre-stream engine errors on the streaming card instead of finalizing an empty error card', async () => {
+    const adapter = new FakeFeishuStreamingAdapter();
+    adapter.streamEndResult = true;
+    const address = {
+      channelType: 'feishu-default',
+      chatId: 'chat-thrown-error-card',
+      userId: 'user-thrown-error-card',
+    } as const;
+    router.createBinding(address, 'D:\\workspace\\thrown-error');
+
+    const taskStateMap = new Map<string, InteractiveTaskState>();
+    const deliveredTexts: string[] = [];
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+
+    try {
+      await assert.rejects(
+        () => runInteractiveMessage(
+          adapter,
+          {
+            messageId: 'incoming-thrown-error-1',
+            address,
+            text: 'hello',
+            timestamp: Date.now(),
+          },
+          'hello',
+          undefined,
+          {
+            registerInteractiveTask(task) {
+              taskStateMap.set(task.sessionId, task);
+            },
+            resetMirrorSessionForInteractiveRun() {},
+            isCurrentInteractiveTask(sessionId, taskId) {
+              return taskStateMap.get(sessionId)?.id === taskId;
+            },
+            touchInteractiveTask() {},
+            recordInteractiveHealthStart() {},
+            recordInteractiveHealthProgress() {},
+            recordInteractiveHealthTool() {},
+            recordInteractiveHealthEnd() {},
+            beginMirrorSuppression() { return 'suppression-thrown-error'; },
+            abortMirrorSuppression() {},
+            settleMirrorSuppression() {},
+            releaseInteractiveTask(sessionId, taskId) {
+              if (taskStateMap.get(sessionId)?.id === taskId) {
+                taskStateMap.delete(sessionId);
+              }
+            },
+            async deliverResponse(_adapter, _address, responseText) {
+              deliveredTexts.push(responseText);
+            },
+            persistCodexThreadUpdate() {},
+            resolveInteractiveTurnEnvironment: resolveTestInteractiveTurnEnvironment,
+            resolveInteractiveTurnRuntimeSettings: resolveTestInteractiveTurnRuntimeSettings,
+            processMessageImpl: async () => {
+              throw new Error('当前 Cursor 历史属于旧版 CLI/tmux 会话，未能找到本地 CLI 历史库自动迁移到 ACP');
+            },
+          },
+        ),
+        /未能找到本地 CLI 历史库自动迁移到 ACP/,
+      );
+      await _testOnlyWaitForDeliveryQueuesForTests(adapter);
+    } finally {
+      console.error = originalError;
+    }
+
+    assert.equal(adapter.streamEnds.length, 1);
+    assert.equal(adapter.streamEnds[0]?.status, 'error');
+    assert.match(adapter.streamEnds[0]?.text || '', /Error\b/);
+    assert.match(adapter.streamEnds[0]?.text || '', /未能找到本地 CLI 历史库自动迁移到 ACP/);
+    assert.match(adapter.streamEnds[0]?.text || '', /bridge_session_id:/);
+    assert.deepEqual(deliveredTexts, []);
     assert.ok(errors.length >= 1);
   });
 });

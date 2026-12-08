@@ -17,7 +17,26 @@ import {
   startBridgeControlService,
   type BridgeControlService,
 } from '../../../bridge/control/service-discovery.js';
-import { formatAgentSourceXml } from '../../../bridge/control/session-catalog.js';
+import { formatAgentSourceXml, listDiscoveredBridgeSessions } from '../../../bridge/control/session-catalog.js';
+import type { BridgeStore, BridgeSession } from '../../../domain/index.js';
+
+it('reads one fresh session snapshot per control query instead of reloading it for every chat', () => {
+  let reads = 0;
+  let sessions = [{ id: 'a', name: 'Alpha', runtime: { activeRuntime: 'cursor' }, runtime_status: 'running' },
+    { id: 'b', name: 'Beta', runtime: { activeRuntime: 'codex' }, runtime_status: 'idle' }] as BridgeSession[];
+  const store = {
+    listSessions: () => { reads++; return sessions; },
+    getSession: () => { throw new Error('a catalog query must not reload the table per chat'); },
+    listChannelChats: () => ['a', 'b'].map(id => ({ id, bridgeSessionId: id, chatId: `chat-${id}`, channelType: 'feishu' })),
+  } as unknown as BridgeStore;
+  const getAdapter = () => ({ isRunning: () => true, getBotDisplayName: () => 'Bot' }) as any;
+  const query = () => listDiscoveredBridgeSessions({ store, getAdapter, codelarkHome: os.tmpdir(), query: 'Alpha' });
+  assert.equal(query()[0]?.runtimeStatus, 'running');
+  assert.equal(reads, 1);
+  sessions = sessions.map(session => session.id === 'a' ? { ...session, runtime_status: 'idle' } : session);
+  assert.equal(query()[0]?.runtimeStatus, 'idle', 'the next request observes external session updates');
+  assert.equal(reads, 2);
+});
 
 describe('bridge control service', () => {
   const roots: string[] = [];
@@ -268,6 +287,19 @@ describe('bridge control service', () => {
       },
       discoveryDirectory: directory,
     });
+    for (const msgType of ['text', 'post']) {
+      await assert.rejects(deliverPlatformMessageToSession({
+        target: 'bridge-1', platformMessage: { msgType, content: { text: 'duplicate reply' } },
+        callerTmuxSession: 'clk-cursor-bridge-1', discoveryDirectory: directory,
+      }), /自动同步到对话卡片/);
+    }
+    assert.equal(platformRequests.length, 1, 'same-chat replies must not reach the platform send endpoint');
+    await deliverPlatformMessageToSession({
+      target: 'bridge-1', platformMessage: { msgType: 'post', content: { text: 'explicit separate notification' } },
+      callerTmuxSession: 'clk-cursor-bridge-1', separateMessage: true, discoveryDirectory: directory,
+    });
+    assert.equal(platformRequests.length, 2, 'explicit separate notification must still be delivered');
+    platformRequests.pop();
     const created = await createRemoteConditionMonitor({
       owner: 'bridge-1',
       scriptPath: path.join(root, 'monitor.py'),
@@ -366,7 +398,7 @@ describe('bridge control service', () => {
     assert.deepEqual(received, [path.join(root, 'home-1'), path.join(root, 'home-0')]);
   });
 
-  it('keeps a live descriptor after a transient endpoint failure and prunes a dead one', async (t) => {
+  it('keeps descriptors after endpoint failure because callers may be namespace-isolated', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-stale-test-'));
     roots.push(root);
     const directory = path.join(root, 'discovery');
@@ -390,15 +422,6 @@ describe('bridge control service', () => {
     const livePath = descriptorFile(liveHome);
     const deadPath = descriptorFile(deadHome);
     const deadPid = process.pid === 424_242 ? 424_243 : 424_242;
-    t.mock.method(process, 'kill', (pid: number, signal?: NodeJS.Signals | number) => {
-      assert.equal(signal, 0);
-      if (pid === deadPid) {
-        const error = new Error('process not found') as NodeJS.ErrnoException;
-        error.code = 'ESRCH';
-        throw error;
-      }
-      return true;
-    });
     fs.writeFileSync(livePath, JSON.stringify({
       ...base,
       codelarkHome: liveHome,
@@ -414,7 +437,7 @@ describe('bridge control service', () => {
 
     assert.deepEqual(await discoverBridgeSessions({ discoveryDirectory: directory }), []);
     assert.equal(fs.existsSync(livePath), true);
-    assert.equal(fs.existsSync(deadPath), false);
+    assert.equal(fs.existsSync(deadPath), true);
     await assert.rejects(
       deliverManualInput({
         target: 'unknown-target',

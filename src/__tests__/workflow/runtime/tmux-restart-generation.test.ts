@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { tmuxCore, type TmuxCore } from '../../../bridge/tmux/core.js';
-import { getRuntimeTmuxInputState, resetRuntimeTmuxInputStatesForTests, setRuntimeTmuxTurnState, transitionRuntimeTmuxInputState } from '../../../bridge/tmux/input-state-machine.js';
+import { tmuxCore, type TmuxCore } from '../../../runtime/tmux/core.js';
+import { getRuntimeTmuxInputState, resetRuntimeTmuxInputStatesForTests, setRuntimeTmuxTurnState, transitionRuntimeTmuxInputState } from '../../../runtime/tmux/input-state-machine.js';
 import { restartCursorTmuxInputSession, streamCursorTmuxTui } from '../../../runtime/cursor/tmux-provider.js';
 import { restartKimiTmuxInputSession, streamKimiTmuxTui } from '../../../runtime/kimi/tmux-provider.js';
 import { restartZcodeTmuxInputSession, streamZcodeTmuxTui } from '../../../runtime/zcode/tmux-provider.js';
@@ -47,6 +47,7 @@ describe('legacy tmux restart ownership', { concurrency: false, timeout: 10_000 
     originalCore = { ...tmuxCore };
     // A missed mock must never contact a real tmux server.
     for (const key of Object.keys(tmuxCore)) (tmuxCore as any)[key] = async () => { throw new Error(`unexpected tmux call: ${key}`); };
+    tmuxCore.readPaneDead = async () => false;
     resetRuntimeTmuxInputStatesForTests();
     params = { sessionId: 'bridge-test', prompt: 'old input', workingDirectory: root,
       cursorSessionId: '11111111-1111-4111-8111-111111111111', kimiSessionId: 'session_test', zcodeSessionId: 'sess_test' };
