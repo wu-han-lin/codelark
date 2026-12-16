@@ -457,22 +457,108 @@ function trimBlankSummaryEdges(lines: string[]): string[] {
   return lines.slice(start, end);
 }
 
+// 按终端显示列宽对齐浮层裁剪边界，兼容底层含中文/全角字符或左侧残留 composer 提示符。
+function terminalCharWidth(codePoint: number): number {
+  if (
+    codePoint === 0
+    || codePoint < 0x20
+    || (codePoint >= 0x7f && codePoint < 0xa0)
+    || (codePoint >= 0x0300 && codePoint <= 0x036f)
+    || (codePoint >= 0x200b && codePoint <= 0x200f)
+    || (codePoint >= 0xfe00 && codePoint <= 0xfe0f)
+  ) {
+    return 0;
+  }
+  if (
+    (codePoint >= 0x1100 && codePoint <= 0x115f)
+    || (codePoint >= 0x2e80 && codePoint <= 0x303e)
+    || (codePoint >= 0x3041 && codePoint <= 0x33ff)
+    || (codePoint >= 0x3400 && codePoint <= 0x4dbf)
+    || (codePoint >= 0x4e00 && codePoint <= 0x9fff)
+    || (codePoint >= 0xa000 && codePoint <= 0xa4cf)
+    || (codePoint >= 0xac00 && codePoint <= 0xd7a3)
+    || (codePoint >= 0xf900 && codePoint <= 0xfaff)
+    || (codePoint >= 0xfe10 && codePoint <= 0xfe19)
+    || (codePoint >= 0xfe30 && codePoint <= 0xfe6f)
+    || (codePoint >= 0xff00 && codePoint <= 0xff60)
+    || (codePoint >= 0xffe0 && codePoint <= 0xffe6)
+    || (codePoint >= 0x1f300 && codePoint <= 0x1faff)
+    || (codePoint >= 0x20000 && codePoint <= 0x2fffd)
+    || (codePoint >= 0x30000 && codePoint <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function displayColumnOfIndex(line: string, targetIndex: number): number {
+  let column = 0;
+  let index = 0;
+  for (const char of line) {
+    if (index >= targetIndex) break;
+    column += terminalCharWidth(char.codePointAt(0) || 0);
+    index += char.length;
+  }
+  return column;
+}
+
+function sliceFromDisplayColumn(line: string, targetColumn: number): string {
+  if (targetColumn <= 0) return line;
+  let column = 0;
+  let index = 0;
+  for (const char of line) {
+    if (column >= targetColumn) return line.slice(index);
+    const width = terminalCharWidth(char.codePointAt(0) || 0);
+    index += char.length;
+    column += width;
+    if (column > targetColumn) return ' ' + line.slice(index);
+  }
+  return '';
+}
+
+const CODEX_GOAL_OVERLAY_SPECS = [
+  {
+    title: 'Replace goal?',
+    headerPattern: /(?:^|\s)Replace goal\?\s*$/,
+    selectedPattern: /[›»]\s*\d+[.)]\s+(?:Replace current goal|Cancel)\b/u,
+    maxHeight: 15,
+  },
+  {
+    title: 'Resume paused goal?',
+    headerPattern: /(?:^|\s)Resume paused goal\?\s*$/,
+    selectedPattern: /[›»]\s*\d+[.)]\s+(?:Resume goal|Leave paused)\b/u,
+    maxHeight: 45,
+  },
+] as const;
+
 function codexSelectionSurface(tail: string): string {
   const lines = tail.split('\n');
-  // Codex 0.163 renders goal selection as an overlay. Its underlying composer
-  // still has a chevron; crop the observed modal instead of choosing that row.
+  // Codex renders goal selection modals as overlays. The underlying screen or
+  // composer may still leave characters (including a leading chevron) to the
+  // left of the modal; crop by the modal selection marker's display column.
   const footer = lines.findLastIndex((line) => /\benter select\s*·\s*esc back\s*$/i.test(line));
   if (footer < 0) return tail;
-  const header = lines.findLastIndex((line, index) => index < footer && /(?:^|\s)Replace goal\?\s*$/.test(line));
-  if (header < 0 || footer - header > 15) return tail;
-  const selected = lines.slice(header, footer).find((line) => /[›»]\s*\d+[.)]\s+(?:Replace current goal|Cancel)\b/u.test(line));
-  if (!selected) return tail;
-  const column = selected.search(/[›»]/u);
-  // The overlay only clears its own columns; background text may remain to
-  // the left of the title and selected row. Validate the cropped modal edges.
-  const modal = lines.slice(header, footer + 1).map((line) => line.slice(column));
-  if (modal[0]?.trim() !== 'Replace goal?' || !/^\s*enter select\s*·\s*esc back\s*$/i.test(modal.at(-1) || '')) return tail;
-  return modal.join('\n');
+  for (const spec of CODEX_GOAL_OVERLAY_SPECS) {
+    const header = lines.findLastIndex((line, index) => index < footer && spec.headerPattern.test(line));
+    if (header < 0 || footer - header > spec.maxHeight) continue;
+    let selectedMatch: { line: string; index: number } | null = null;
+    for (const line of lines.slice(header, footer)) {
+      const match = line.match(spec.selectedPattern);
+      if (match && match.index !== undefined) {
+        selectedMatch = { line, index: match.index };
+        break;
+      }
+    }
+    if (!selectedMatch) continue;
+    const column = displayColumnOfIndex(selectedMatch.line, selectedMatch.index);
+    // The overlay only clears its own columns; background text may remain to
+    // the left of the title and selected row. Validate the cropped modal edges.
+    const modal = lines.slice(header, footer + 1).map((line) => sliceFromDisplayColumn(line, column));
+    if (modal[0]?.trim() === spec.title && /^\s*enter select\s*·\s*esc back\s*$/i.test(modal.at(-1) || '')) {
+      return modal.join('\n');
+    }
+  }
+  return tail;
 }
 
 function codexRetiredModelNotice(tail: string): CodexTuiSelectionPrompt | null {
@@ -514,6 +600,8 @@ export function parseCodexTuiSelectionPrompt(screenText: string): CodexTuiSelect
   const hasGenericSelectionAnchor = selectionLines.some((line) => (line.marker === '›' || line.marker === '»' || line.marker === '❯') && line.number === 1);
   const forceGenericSelection = selectionLines.some((line) => line.marker === '❯' && line.number === 1);
   const hasGoalSelectionAnchor = selectionLines.some((line) => normalizeSelectionChoice(line.label) === 'replace_current_goal');
+  const hasPausedGoalSelectionAnchor = /^\s*Resume paused goal\?\s*$/im.test(tail)
+    && selectionLines.some((line) => /^(?:Resume goal|Leave paused)\b/i.test(line.label));
   for (const selectionLine of selectionLines) {
     const label = selectionLine.label;
     const index = selectionLine.number !== null ? selectionLine.number - 1 : options.length;
@@ -525,7 +613,7 @@ export function parseCodexTuiSelectionPrompt(screenText: string): CodexTuiSelect
       : rawNormalizedChoice;
     const selected = isSelectedSelectionLine(selectionLine);
     const choice = normalizedChoice || (
-      selectionLine.number !== null && hasGenericSelectionAnchor
+      selectionLine.number !== null && (hasGenericSelectionAnchor || hasPausedGoalSelectionAnchor)
         ? genericSelectionChoice(index)
         : null
     );
@@ -549,7 +637,7 @@ export function parseCodexTuiSelectionPrompt(screenText: string): CodexTuiSelect
     .map((line) => line.rawLine.trimEnd())
     .filter((line) => (
       /Update available|Release notes|^\s*(?:Allow|Do you want|Would you like|Codex wants)/i.test(line)
-      || Boolean(line.match(/^\s*[›»❯>▸➜→*•]?\s*(?:\d+[.)]\s*)?(?:Update now|Skip|Replace current goal|Cancel|Yes|No)\b/i))
+      || Boolean(line.match(/^\s*[›»❯>▸➜→*•]?\s*(?:\d+[.)]\s*)?(?:Update now|Skip|Replace current goal|Cancel|Resume goal|Leave paused|Yes|No)\b/i))
       || ((kind === 'generic' || kind === 'model_migration')
         && Boolean(line.match(/^\s*[›»❯>▸➜→*•]?\s*\d+[.)]\s+/u)))
     ))
