@@ -7,11 +7,22 @@ export interface CachedCodexModel {
   displayName: string;
   visibility: string;
   supportedInApi: boolean;
+  group?: string;
+  featured?: boolean;
 }
 
 const DEFAULT_CODEX_HOME = path.join(os.homedir(), '.codex');
 export const CODEX_HOME = process.env.CODEX_HOME || DEFAULT_CODEX_HOME;
 export const DEFAULT_CODEX_CONFIG_PATH = path.join(CODEX_HOME, 'config.toml');
+
+function activeCodexHome(): string {
+  return process.env.CODEX_HOME?.trim() || DEFAULT_CODEX_HOME;
+}
+
+function activeCodexModelsCachePath(): string {
+  return process.env.CODELARK_CODEX_MODELS_CACHE_PATH?.trim()
+    || path.join(activeCodexHome(), 'models_cache.json');
+}
 
 interface RawModelsCache {
   models?: Array<{
@@ -19,12 +30,16 @@ interface RawModelsCache {
     display_name?: unknown;
     visibility?: unknown;
     supported_in_api?: unknown;
+    group?: unknown;
+    category?: unknown;
+    tab?: unknown;
+    featured?: unknown;
   }>;
 }
 
 export const DEFAULT_CODEX_MODELS_CACHE_PATH = path.join(CODEX_HOME, 'models_cache.json');
 
-export function readConfiguredCodexModel(configPath = DEFAULT_CODEX_CONFIG_PATH): string | null {
+export function readConfiguredCodexModel(configPath = path.join(activeCodexHome(), 'config.toml')): string | null {
   try {
     const raw = fs.readFileSync(configPath, 'utf-8');
     let inSection = false;
@@ -47,7 +62,7 @@ export function readConfiguredCodexModel(configPath = DEFAULT_CODEX_CONFIG_PATH)
   }
 }
 
-export function listCachedCodexModels(cachePath = DEFAULT_CODEX_MODELS_CACHE_PATH): CachedCodexModel[] {
+export function listCachedCodexModels(cachePath = activeCodexModelsCachePath()): CachedCodexModel[] {
   try {
     const raw = fs.readFileSync(cachePath, 'utf-8');
     const parsed = JSON.parse(raw) as RawModelsCache;
@@ -60,6 +75,13 @@ export function listCachedCodexModels(cachePath = DEFAULT_CODEX_MODELS_CACHE_PAT
       const slug = model.slug.trim();
       if (seen.has(slug)) continue;
       seen.add(slug);
+      const rawGroup = typeof model.group === 'string'
+        ? model.group.trim()
+        : typeof model.category === 'string'
+          ? model.category.trim()
+          : typeof model.tab === 'string'
+            ? model.tab.trim()
+            : '';
       models.push({
         slug,
         displayName: typeof model.display_name === 'string' && model.display_name.trim()
@@ -69,6 +91,8 @@ export function listCachedCodexModels(cachePath = DEFAULT_CODEX_MODELS_CACHE_PAT
           ? model.visibility.trim()
           : 'list',
         supportedInApi: model.supported_in_api === true,
+        ...(rawGroup ? { group: rawGroup } : {}),
+        ...(typeof model.featured === 'boolean' ? { featured: model.featured } : {}),
       });
     }
     return models;
@@ -77,13 +101,13 @@ export function listCachedCodexModels(cachePath = DEFAULT_CODEX_MODELS_CACHE_PAT
   }
 }
 
-export function listSelectableCodexModels(cachePath = DEFAULT_CODEX_MODELS_CACHE_PATH): CachedCodexModel[] {
+export function listSelectableCodexModels(cachePath = activeCodexModelsCachePath()): CachedCodexModel[] {
   return listCachedCodexModels(cachePath).filter((model) => model.visibility !== 'hide');
 }
 
 export function findSelectableCodexModel(
   slug: string,
-  cachePath = DEFAULT_CODEX_MODELS_CACHE_PATH,
+  cachePath = activeCodexModelsCachePath(),
 ): CachedCodexModel | null {
   const normalized = slug.trim();
   if (!normalized) return null;

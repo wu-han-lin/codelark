@@ -389,6 +389,8 @@ const RICH_CARD_TEXT_LIMIT = 600;
 const RICH_CARD_FIELD_LIMIT = 140;
 const RICH_CARD_INLINE_FIELD_LIMIT = 3;
 const RICH_CARD_SELECT_OPTION_LIMIT = 60;
+const RICH_CARD_FORM_SELECT_OPTION_LIMIT = 50;
+const RICH_CARD_TAB_ROW_LIMIT = 5;
 const MIRROR_GOAL_COLLAPSE_THRESHOLD = 120;
 const FEISHU_COLOR_ENUM_VALUES = new Set([
   'bg-white',
@@ -681,17 +683,70 @@ function buildRichCardSelectElements(
 }
 
 function normalizeRichCardFormOptions(rawOptions: OutboundCardActionSelectOption[] = []): Array<Record<string, unknown>> {
+  const seenValues = new Set<string>();
   return rawOptions
     .map((option) => ({
       text: compactCardText(option.text, RICH_CARD_SELECT_OPTION_LIMIT),
       value: String(option.callbackData || option.text || '').trim(),
     }))
-    .filter((option) => option.text && option.value)
-    .slice(0, 8)
+    .filter((option) => {
+      if (!option.text || !option.value || seenValues.has(option.value)) return false;
+      seenValues.add(option.value);
+      return true;
+    })
+    .slice(0, RICH_CARD_FORM_SELECT_OPTION_LIMIT)
     .map((option) => ({
       text: { tag: 'plain_text', content: option.text },
       value: option.value,
     }));
+}
+
+function buildRichCardTabElements(
+  tabs: FeishuCardActionButton[] = [],
+  chatId?: string,
+  label?: string,
+): Array<Record<string, unknown>> {
+  const columns = tabs
+    .filter((button) => button.text && button.callbackData)
+    .map((button) => {
+      const behaviorValue = { callback_data: button.callbackData, ...(chatId ? { chatId } : {}) };
+      return {
+        tag: 'column',
+        width: 'auto',
+        elements: [{
+          tag: 'button',
+          text: { tag: 'plain_text', content: compactCardText(button.text, 32) },
+          type: button.type || 'default',
+          size: 'small',
+          disabled: Boolean(button.disabled),
+          value: behaviorValue,
+          behaviors: [{
+            type: 'callback',
+            value: behaviorValue,
+          }],
+        }],
+      };
+    });
+  if (columns.length === 0) return [];
+  const elements: Array<Record<string, unknown>> = [];
+  const normalizedLabel = compactCardText(label || '', 80);
+  if (normalizedLabel) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${normalizedLabel}**`,
+      text_size: 'notation',
+    });
+  }
+  for (let offset = 0; offset < columns.length; offset += RICH_CARD_TAB_ROW_LIMIT) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'flow',
+      horizontal_align: 'left',
+      horizontal_spacing: 'small',
+      columns: columns.slice(offset, offset + RICH_CARD_TAB_ROW_LIMIT),
+    });
+  }
+  return elements;
 }
 
 function buildRichCardFormLabeledField(label: string | undefined, element: Record<string, unknown>): Record<string, unknown>[] {
@@ -1194,14 +1249,27 @@ export function buildRichCardContent(card: OutboundRichCard, chatId?: string): s
   }
 
   const selectElements = buildRichCardSelectElements(card.selects || [], chatId);
-  if (selectElements.length > 0) {
+  const tabElements = buildRichCardTabElements(card.tabs || [], chatId, card.tabLabel);
+  const tabsBeforeSelects = tabElements.length > 0 && !card.form;
+
+  if (tabsBeforeSelects) {
     if (elements.length > 0) elements.push({ tag: 'hr' });
+    elements.push(...tabElements);
+  }
+
+  if (selectElements.length > 0) {
+    if (elements.length > 0 && !tabsBeforeSelects) elements.push({ tag: 'hr' });
     elements.push(...selectElements);
+  }
+
+  if (tabElements.length > 0 && !tabsBeforeSelects) {
+    if (elements.length > 0) elements.push({ tag: 'hr' });
+    elements.push(...tabElements);
   }
 
   const formElements = buildRichCardFormElements(card.form, chatId);
   if (formElements.length > 0) {
-    if (elements.length > 0) elements.push({ tag: 'hr' });
+    if (elements.length > 0 && (tabElements.length === 0 || tabsBeforeSelects)) elements.push({ tag: 'hr' });
     elements.push(...formElements);
   }
 

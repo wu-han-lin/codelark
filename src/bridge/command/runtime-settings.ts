@@ -64,6 +64,12 @@ import {
   CURSOR_DESKTOP_MODEL_CONTROL_NOTICE,
   parseCursorModelPickerArgs,
 } from './cursor-model-picker.js';
+import {
+  buildRuntimeModelTabPickerCard,
+  isTabbedModelPickerRuntime,
+  parseModelTabPickerArgs,
+  RUNTIME_MODEL_PICKER_SPECS,
+} from './model-tab-picker.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
   buildRuntimeSwitchWhileRunningResponse,
@@ -1491,6 +1497,50 @@ export async function handleModelCommandRequest(options: {
       }
     }
     return { response: handleModelCommand(options) };
+  }
+  if (isTabbedModelPickerRuntime(targetRuntime)) {
+    const modelPicker = parseModelTabPickerArgs(effectiveArgs);
+    if (modelPicker.invalid) {
+      const runtimeLabel = RUNTIME_MODEL_PICKER_SPECS[targetRuntime].runtimeLabel;
+      return {
+        response: buildCommandFields(
+          `${runtimeLabel} 模型选择器参数无效`,
+          [['命令', '`/model`']],
+          ['请重新发送 `/model` 打开模型选择器。'],
+          options.markdown,
+        ),
+      };
+    }
+    const buildPickerCard = (requestedTab?: string) => {
+      const latestSession = options.store.getSession(targetSession.id) || targetSession;
+      const effectiveModel = targetRuntime === 'codex'
+        ? formatDisplayedModel(resolveCommandCodexModel(binding, latestSession))
+        : (getSessionClaudeModel(latestSession) || resolveClaudeRuntimeConfig(latestSession, binding).model || undefined);
+      return buildRuntimeModelTabPickerCard({
+        runtime: targetRuntime,
+        session: latestSession,
+        address: options.msg.address,
+        effectiveModel,
+        requestedTab,
+        scopeSessionId: session.id,
+        crossRuntime,
+        ...(crossRuntimeNote ? { extraFooter: [crossRuntimeNote] } : {}),
+      });
+    };
+    if (modelPicker.requested) {
+      const picker = buildPickerCard(modelPicker.tab);
+      const response = handleModelCommand({
+        ...options,
+        args: parsedRuntime.runtime ? `--runtime ${parsedRuntime.runtime}` : '',
+      });
+      return picker ? { response, richCard: picker.card } : { response };
+    }
+    const response = handleModelCommand(options);
+    if (options.msg.callbackData) {
+      const picker = buildPickerCard();
+      return picker ? { response, richCard: picker.card } : { response };
+    }
+    return { response };
   }
   const pickerRequest = parseCursorModelPickerArgs(effectiveArgs);
   if (targetRuntime !== 'cursor') {

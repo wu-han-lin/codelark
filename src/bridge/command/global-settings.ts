@@ -15,6 +15,11 @@ import { configFields, type ConfigPath } from '../../configuration/fields.js';
 export type SettingGroupKey = 'runtime' | 'runtime.codex' | 'runtime.claude' | 'runtime.kimi' | 'runtime.cursor' | 'runtime.zcode' | 'runtime.doubao' | 'bridge' | 'channels.feishu';
 export type CurrentSessionConfigSection = 'common' | 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
 export const SESSION_CONFIG_INHERIT_VALUE = 'clk:config:inherit';
+export const MODEL_PICKER_CUSTOM_VALUE = 'custom';
+export const MODEL_PICKER_CUSTOM_FORM_NAMES: Record<string, string> = {
+  defaultModel: 'cdx_model_custom',
+  claudeDefaultModel: 'cld_model_custom',
+};
 type SettingControl = 'select' | 'input';
 
 interface SettingGroupDefinition {
@@ -1326,8 +1331,30 @@ export function handleSetFormCommand(options: {
   const updated: SettingDefinition[] = [];
 
   for (const definition of definitions) {
-    const rawValue = formValueString(options.formValue, definition);
+    let rawValue = formValueString(options.formValue, definition);
     if (rawValue === undefined) continue;
+    const customModelFormName = MODEL_PICKER_CUSTOM_FORM_NAMES[definition.key];
+    if (customModelFormName && rawValue === MODEL_PICKER_CUSTOM_VALUE) {
+      const customRaw = options.formValue[customModelFormName];
+      const customSlug = typeof customRaw === 'string' ? customRaw.trim() : '';
+      if (!customSlug) {
+        return {
+          response: buildCommandFields(
+            '配置未更新',
+            [['TOML path', definition.tomlPath]],
+            ['请在自定义模型（slug）中填写模型名称。', `用法：\`${definition.usage}\``],
+            options.markdown,
+          ),
+          richCard: buildSetCommandRichCard(selectedGroup, options.address),
+        };
+      }
+      rawValue = customSlug;
+    }
+    if (customModelFormName
+      && (rawValue === '' || rawValue.toLowerCase() === 'default')
+      && definition.read(currentConfig) === '-') {
+      continue;
+    }
     const currentValue = definition.read(currentConfig);
     const normalizedCurrent = definition.toFormValue?.(currentValue) ?? currentValue;
     if (rawValue === normalizedCurrent) continue;
