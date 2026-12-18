@@ -3,19 +3,46 @@ import { TeX } from 'mathjax-full/js/input/tex.js';
 import { SVG } from 'mathjax-full/js/output/svg.js';
 import { liteAdaptor } from 'mathjax-full/js/adaptors/liteAdaptor.js';
 import { RegisterHTMLHandler } from 'mathjax-full/js/handlers/html.js';
+import { Configuration } from 'mathjax-full/js/input/tex/Configuration.js';
+import { MacroMap } from 'mathjax-full/js/input/tex/SymbolMap.js';
 import 'mathjax-full/js/input/tex/ams/AmsConfiguration.js';
 import 'mathjax-full/js/input/tex/newcommand/NewcommandConfiguration.js';
 import 'mathjax-full/js/input/tex/boldsymbol/BoldsymbolConfiguration.js';
+import 'mathjax-full/js/input/tex/textmacros/TextMacrosConfiguration.js';
 import { Resvg } from '@resvg/resvg-js';
 
 const adaptor = liteAdaptor();
 RegisterHTMLHandler(adaptor);
 
+// 启用 textmacros 解析 \text{...} 内的 \_ / \% / \& / \# 等标准转义，
+// 同时以更高优先级兼容模型偶发输出的未转义 _ / ^ / & / #，避免整条公式报错回退。
+new MacroMap('codelark-lenient-text-special', {
+  _: 'Literal',
+  '^': 'Literal',
+  '&': 'Literal',
+  '#': 'Literal',
+}, {
+  Literal(parser, char) {
+    (parser as unknown as { text: string }).text += char;
+  },
+});
+
+Configuration.create('codelark-lenient-text-base', {
+  parser: 'text',
+  handler: {
+    character: ['codelark-lenient-text-special'],
+  },
+  priority: 1,
+});
+
 /** Local TeX → self-contained SVG → PNG; no browser or remote renderer. */
 export function renderMathSvg(tex: string, display: boolean): { svg: string; width: number; height: number; baseline: number } {
   if (tex.length > 4096) throw new Error('Formula exceeds rendering limit');
   const document = mathjax.document('', {
-    InputJax: new TeX({ packages: ['base', 'ams', 'newcommand', 'boldsymbol'], maxBuffer: 8192,
+    InputJax: new TeX({
+      packages: ['base', 'ams', 'newcommand', 'boldsymbol', 'textmacros'],
+      textmacros: { packages: ['text-base', 'codelark-lenient-text-base'] },
+      maxBuffer: 8192,
       formatError: (_jax: unknown, error: Error) => { throw error; } }),
     OutputJax: new SVG({ fontCache: 'none' }),
   });
