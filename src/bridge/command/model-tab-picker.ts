@@ -1,8 +1,9 @@
 import { createConfigService } from '../../configuration/service.js';
 import type { ConfigPath } from '../../configuration/fields.js';
 import type { BridgeSession, ChannelAddress, OutboundCardActionButton, OutboundRichCard } from '../../domain/index.js';
-import { listSelectableCodexModels, readConfiguredCodexModel } from '../../runtime/codex/models.js';
-import { listSelectableClaudeModels, readConfiguredClaudeModel } from '../../runtime/claude/models.js';
+import { listSelectableCodexModels, readConfiguredCodexModel, syncCodexModels } from '../../runtime/codex/models.js';
+import { listSelectableClaudeModels, readConfiguredClaudeModel, syncClaudeModels } from '../../runtime/claude/models.js';
+import type { ModelCatalogSyncResult } from '../../runtime/model-sync.js';
 import { buildCommandCallbackData } from './callbacks.js';
 import {
   MODEL_PICKER_CUSTOM_VALUE,
@@ -11,7 +12,10 @@ import {
 
 export const MODEL_TAB_ARG = '--model-tab';
 export const LEGACY_CODEX_MODEL_TAB_ARG = '--codex-model-tab';
+export const MODEL_REFRESH_ARG = '--refresh';
+export const MODEL_SYNC_ARG = '--sync';
 export { MODEL_PICKER_CUSTOM_VALUE };
+export type { ModelCatalogSyncResult };
 export const MODEL_TAB_MAX_OPTIONS = 36;
 
 export type TabbedModelPickerRuntime = 'codex' | 'claude';
@@ -32,12 +36,14 @@ export interface ModelTabGroup {
 export interface ModelTabArgResult {
   args: string;
   tab?: string;
+  refresh: boolean;
   invalid: boolean;
 }
 
 export interface ModelTabPickerRequest {
   requested: boolean;
   tab?: string;
+  refresh: boolean;
   invalid: boolean;
 }
 
@@ -52,6 +58,7 @@ export interface RuntimeModelPickerSpec {
   sessionLabel: string;
   globalLabel: string;
   listModels: () => PickerModelEntry[];
+  syncModels: () => Promise<ModelCatalogSyncResult<PickerModelEntry>>;
   readFallbackDefaultModel: () => string | null;
 }
 
@@ -67,6 +74,7 @@ export const RUNTIME_MODEL_PICKER_SPECS: Record<TabbedModelPickerRuntime, Runtim
     sessionLabel: '模型 (runtime.codex.model)',
     globalLabel: '模型',
     listModels: () => listSelectableCodexModels(),
+    syncModels: () => syncCodexModels(),
     readFallbackDefaultModel: () => readConfiguredCodexModel(),
   },
   claude: {
@@ -80,9 +88,16 @@ export const RUNTIME_MODEL_PICKER_SPECS: Record<TabbedModelPickerRuntime, Runtim
     sessionLabel: '模型 (runtime.claude.model)',
     globalLabel: '模型',
     listModels: () => listSelectableClaudeModels(),
+    syncModels: () => syncClaudeModels(),
     readFallbackDefaultModel: () => readConfiguredClaudeModel(),
   },
 };
+
+export function syncRuntimeModels(
+  runtime: TabbedModelPickerRuntime,
+): Promise<ModelCatalogSyncResult<PickerModelEntry>> {
+  return RUNTIME_MODEL_PICKER_SPECS[runtime].syncModels();
+}
 
 export function isTabbedModelPickerRuntime(value: string): value is TabbedModelPickerRuntime {
   return value === 'codex' || value === 'claude';
@@ -93,10 +108,16 @@ const VALID_TAB_KEY_PATTERN = /^[a-z0-9_-]{1,32}$/iu;
 export function extractModelTabArg(args: string): ModelTabArgResult {
   const tokens = args.trim().split(/\s+/u).filter(Boolean);
   let tab: string | undefined;
+  let refresh = false;
   let invalid = false;
   const remaining: string[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
+    const lower = token.toLowerCase();
+    if (lower === MODEL_REFRESH_ARG || lower === MODEL_SYNC_ARG) {
+      refresh = true;
+      continue;
+    }
     const inline = token.match(/^--(?:codex-)?model-tab=(.*)$/u);
     if (inline) {
       const candidate = (inline[1] || '').trim().toLowerCase();
@@ -113,15 +134,22 @@ export function extractModelTabArg(args: string): ModelTabArgResult {
     }
     remaining.push(token);
   }
-  return { args: remaining.join(' '), ...(tab ? { tab } : {}), invalid };
+  return { args: remaining.join(' '), ...(tab ? { tab } : {}), refresh, invalid };
 }
 
 export function parseModelTabPickerArgs(args: string): ModelTabPickerRequest {
   const parsed = extractModelTabArg(args);
-  if (parsed.args) return { requested: false, invalid: parsed.invalid || parsed.tab !== undefined };
+  if (parsed.args) {
+    return {
+      requested: false,
+      refresh: false,
+      invalid: parsed.invalid || parsed.tab !== undefined || parsed.refresh,
+    };
+  }
   return {
     requested: true,
     ...(parsed.tab ? { tab: parsed.tab } : {}),
+    refresh: parsed.refresh,
     invalid: parsed.invalid,
   };
 }
@@ -300,20 +328,49 @@ export function attachModelTabPickerToFormCard(options: {
   overridden: boolean;
   requestedTab?: string;
   tabCommand: (tabKey: string) => string;
+  refreshCommand?: (activeTabKey?: string) => string;
+  syncNotice?: string;
   scopeSessionId?: string;
   models?: readonly PickerModelEntry[];
 }): { card: OutboundRichCard; activeTabKey?: string; groups: ModelTabGroup[] } {
   const spec = RUNTIME_MODEL_PICKER_SPECS[options.runtime];
   const models = options.models ?? spec.listModels();
+  const appendFormSyncControls = (
+    card: OutboundRichCard,
+    activeTabKey?: string,
+  ): OutboundRichCard => {
+    const nextFooter = options.syncNotice
+      ? [...(card.footer || []), options.syncNotice]
+      : card.footer;
+    if (!card.form || !options.refreshCommand) {
+      return nextFooter ? { ...card, footer: nextFooter } : card;
+    }
+    const syncAction: OutboundCardActionButton = {
+      text: '同步上游模型',
+      callbackData: buildCommandCallbackData(options.refreshCommand(activeTabKey), options.scopeSessionId),
+    };
+    const existingActions = card.form.controlBar?.actions || [];
+    return {
+      ...card,
+      ...(nextFooter ? { footer: nextFooter } : {}),
+      form: {
+        ...card.form,
+        controlBar: {
+          ...card.form.controlBar,
+          actions: [...existingActions, syncAction],
+        },
+      },
+    };
+  };
   if (models.length === 0 || !options.card.form) {
-    return { card: options.card, groups: [] };
+    return { card: appendFormSyncControls(options.card), groups: [] };
   }
 
   const groups = groupModelsByTab(models);
   const effectiveDefault = options.effectiveDefaultSlug?.trim() || spec.readFallbackDefaultModel() || '';
   const configured = options.overridden ? (options.configuredSlug?.trim() || '') : '';
   const activeGroup = resolveModelTabGroup(groups, configured || effectiveDefault, options.requestedTab);
-  if (!activeGroup) return { card: options.card, groups: [] };
+  if (!activeGroup) return { card: appendFormSyncControls(options.card), groups: [] };
 
   const matchedConfigured = configured
     ? models.find((model) => model.slug === configured)
@@ -386,7 +443,7 @@ export function attachModelTabPickerToFormCard(options: {
   return {
     activeTabKey: activeGroup.key,
     groups,
-    card: {
+    card: appendFormSyncControls({
       ...options.card,
       ...(tabs.length > 0 ? { tabLabel: '模型分类', tabs } : {}),
       form: {
@@ -394,7 +451,7 @@ export function attachModelTabPickerToFormCard(options: {
         selects: [modelSelect, ...remainingSelects],
         extraInputs: [customInput, ...remainingInputs],
       },
-    },
+    }, activeGroup.key),
   };
 }
 
@@ -411,6 +468,7 @@ export function buildRuntimeModelTabPickerCard(options: {
   scopeSessionId?: string;
   crossRuntime?: boolean;
   models?: readonly PickerModelEntry[];
+  syncNotice?: string;
   extraFooter?: string[];
 }): { card: OutboundRichCard; activeTabKey?: string; groups: ModelTabGroup[] } | null {
   const spec = RUNTIME_MODEL_PICKER_SPECS[options.runtime];
@@ -473,8 +531,13 @@ export function buildRuntimeModelTabPickerCard(options: {
         ['当前生效模型', options.effectiveModel || spec.readFallbackDefaultModel() || spec.defaultLabel],
       ],
     }],
+    actions: [[{
+      text: '同步上游模型',
+      callbackData: callback(commandPrefix + ' ' + MODEL_TAB_ARG + '=' + activeGroup.key + ' ' + MODEL_REFRESH_ARG),
+    }]],
     footer: [
       '点上方分类 Tab 切换模型分组，下拉选中后立即保存；也可直接发送 `/model <slug>` 指定任意模型。',
+      ...(options.syncNotice ? [options.syncNotice] : []),
       ...(options.extraFooter || []),
     ],
     updateKey: options.runtime + '-model-picker:' + options.address.channelType + ':' + options.address.chatId,

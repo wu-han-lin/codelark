@@ -102,8 +102,10 @@ import {
   attachModelTabPickerToFormCard,
   extractModelTabArg,
   isTabbedModelPickerRuntime,
+  MODEL_REFRESH_ARG,
   MODEL_TAB_ARG,
   RUNTIME_MODEL_PICKER_SPECS,
+  syncRuntimeModels,
 } from './model-tab-picker.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
@@ -273,6 +275,7 @@ async function buildCurrentCommandRichCardWithCursorModels(
   options: Parameters<typeof buildCurrentCommandRichCard>[0],
   requestedPage?: number,
   requestedModelTab?: string,
+  syncNotice?: string,
 ): Promise<OutboundRichCard | undefined> {
   const card = buildCurrentCommandRichCard(options);
   if (!card || !options.binding) return card;
@@ -300,6 +303,8 @@ async function buildCurrentCommandRichCardWithCursorModels(
       overridden,
       requestedTab: requestedModelTab,
       tabCommand: (tabKey) => `/current-runtime ${section} ${MODEL_TAB_ARG}=${tabKey}`,
+      refreshCommand: (tabKey) => `/current-runtime ${section}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
+      syncNotice,
       scopeSessionId: session.id,
     }).card;
   }
@@ -356,6 +361,7 @@ async function buildSetCommandRichCardWithCursorModels(
   address: ChannelAddress,
   requestedPage?: number,
   requestedModelTab?: string,
+  syncNotice?: string,
 ): Promise<OutboundRichCard> {
   const card = buildSetCommandRichCard(selectedGroup, address);
   if (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude') {
@@ -370,6 +376,8 @@ async function buildSetCommandRichCardWithCursorModels(
       overridden: Boolean(configured),
       requestedTab: requestedModelTab,
       tabCommand: (tabKey) => `/set --group ${selectedGroup} ${MODEL_TAB_ARG}=${tabKey}`,
+      refreshCommand: (tabKey) => `/set --group ${selectedGroup}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
+      syncNotice,
     }).card;
   }
   if (selectedGroup === 'runtime.doubao') {
@@ -686,12 +694,18 @@ async function handleCurrentRuntimeCommand(options: {
   const session = options.store.getSession(binding.bridgeSessionId);
   if (!session) return { response: '当前会话不存在，无法切换 runtime。' };
 
+  let syncNotice: string | undefined;
+  if (modelTab.refresh && isTabbedModelPickerRuntime(section)) {
+    const syncResult = await syncRuntimeModels(section);
+    syncNotice = syncResult.summary;
+  }
+
   return {
-    response: `已打开 ${section === 'common' ? '通用' : section} 配置。`,
+    response: syncNotice || `已打开 ${section === 'common' ? '通用' : section} 配置。`,
     richCard: await buildCurrentCommandRichCardWithCursorModels({
       msg: options.msg, binding, store: options.store,
       threadDisplay: options.threadDisplay, configSection: section,
-    }, cursorPage.page, modelTab.tab),
+    }, cursorPage.page, modelTab.tab, syncNotice),
   };
 }
 
@@ -1145,7 +1159,7 @@ export async function handleBridgeCommand(
       }
       const setArgs = modelTab.args;
       const formValue = extractCardActionFormValue(msg.raw);
-      if (formValue) {
+      if (formValue && !modelTab.refresh) {
         const result = handleSetFormCommand({
           args: setArgs,
           formValue,
@@ -1158,16 +1172,26 @@ export async function handleBridgeCommand(
           : undefined;
         setConfigCard = true;
       } else {
+        const selectedGroup = setCommandSelectedGroup(setArgs);
+        let syncNotice: string | undefined;
+        if (modelTab.refresh && (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude')) {
+          const syncResult = await syncRuntimeModels(selectedGroup === 'runtime.claude' ? 'claude' : 'codex');
+          syncNotice = syncResult.summary;
+        }
         response = handleSetCommand({
           args: setArgs,
           markdown: responseParseMode === 'Markdown',
         });
+        if (syncNotice) {
+          response = `${syncNotice}\n\n${response}`;
+        }
         if (!setArgs.trim() || setArgs.trim().startsWith('--group')) {
           responseRichCard = await buildSetCommandRichCardWithCursorModels(
-            setCommandSelectedGroup(setArgs),
+            selectedGroup,
             msg.address,
             cursorPage.page,
             modelTab.tab,
+            syncNotice,
           );
           setConfigCard = true;
         }
@@ -1264,6 +1288,15 @@ export async function handleBridgeCommand(
       }
       const configSection = parseCurrentConfigSectionArg(modelTab.args);
       const previewRuntime = configSection === 'common' ? undefined : configSection;
+      let syncNotice: string | undefined;
+      if (modelTab.refresh) {
+        const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
+        const effectiveSection = configSection || previewRuntime || getSessionActiveRuntime(session) || 'codex';
+        if (isTabbedModelPickerRuntime(effectiveSection)) {
+          const syncResult = await syncRuntimeModels(effectiveSection);
+          syncNotice = syncResult.summary;
+        }
+      }
       response = handleCurrentCommand({
         msg,
         binding: commandBinding,
@@ -1272,6 +1305,9 @@ export async function handleBridgeCommand(
         markdown: responseParseMode === 'Markdown',
         previewRuntime,
       });
+      if (syncNotice) {
+        response = `${syncNotice}\n\n${response}`;
+      }
       responseRichCard = await buildCurrentCommandRichCardWithCursorModels({
         msg,
         binding: commandBinding,
@@ -1279,7 +1315,7 @@ export async function handleBridgeCommand(
         threadDisplay,
         previewRuntime,
         configSection,
-      }, cursorPage.page, modelTab.tab);
+      }, cursorPage.page, modelTab.tab, syncNotice);
       threadTableCardScope = responseRichCard ? 'current' : undefined;
       break;
     }

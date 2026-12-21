@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  computeModelSlugDiff,
+  fetchUpstreamModelList,
+  formatModelSyncSummary,
+  runModelSyncCommand,
+  writeJsonFileAtomic,
+  type FetchLike,
+  type ModelCatalogSyncResult,
+  type SyncCommandRunner,
+} from '../model-sync.js';
 
 export interface CachedClaudeModel {
   slug: string;
@@ -36,9 +46,11 @@ export function resolveClaudeSettingsPath(): string {
 interface RawClaudeModelEntry {
   slug?: unknown;
   id?: unknown;
+  model?: unknown;
   display_name?: unknown;
   displayName?: unknown;
   name?: unknown;
+  label?: unknown;
   visibility?: unknown;
   group?: unknown;
   category?: unknown;
@@ -60,7 +72,9 @@ function parseRawClaudeModelEntry(entry: unknown): CachedClaudeModel | null {
     ? raw.slug.trim()
     : typeof raw.id === 'string' && raw.id.trim()
       ? raw.id.trim()
-      : '';
+      : typeof raw.model === 'string' && raw.model.trim()
+        ? raw.model.trim()
+        : '';
   if (!slug) return null;
   const displayName = typeof raw.display_name === 'string' && raw.display_name.trim()
     ? raw.display_name.trim()
@@ -68,7 +82,9 @@ function parseRawClaudeModelEntry(entry: unknown): CachedClaudeModel | null {
       ? raw.displayName.trim()
       : typeof raw.name === 'string' && raw.name.trim()
         ? raw.name.trim()
-        : slug;
+        : typeof raw.label === 'string' && raw.label.trim()
+          ? raw.label.trim()
+          : slug;
   const group = typeof raw.group === 'string' && raw.group.trim()
     ? raw.group.trim()
     : typeof raw.category === 'string' && raw.category.trim()
@@ -94,7 +110,9 @@ export function listCachedClaudeModels(cachePath = resolveClaudeModelsCachePath(
         ? (parsed as { models: unknown[] }).models
         : parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data)
           ? (parsed as { data: unknown[] }).data
-          : [];
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as { modelPicker?: { options?: unknown } }).modelPicker?.options)
+            ? (parsed as { modelPicker: { options: unknown[] } }).modelPicker.options
+            : [];
     const seen = new Set<string>();
     const models: CachedClaudeModel[] = [];
     for (const item of items) {
@@ -202,4 +220,161 @@ export function listSelectableClaudeModels(options?: {
     append(BUILTIN_CLAUDE_MODEL_ALIASES);
   }
   return result;
+}
+
+interface ClaudeUpstreamConnection {
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export function resolveClaudeUpstreamConnection(options: {
+  settingsPath?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): ClaudeUpstreamConnection | null {
+  const env = options.env || process.env;
+  const settings = readClaudeSettings(options.settingsPath);
+  const settingsEnv = settings?.env && typeof settings.env === 'object' ? settings.env : {};
+  const pick = (key: string): string => {
+    const fromSettings = settingsEnv[key];
+    if (typeof fromSettings === 'string' && fromSettings.trim()) return fromSettings.trim();
+    const fromEnv = env[key];
+    return typeof fromEnv === 'string' && fromEnv.trim() ? fromEnv.trim() : '';
+  };
+  const apiKey = pick('ANTHROPIC_AUTH_TOKEN') || pick('ANTHROPIC_API_KEY') || undefined;
+  const baseUrl = pick('ANTHROPIC_BASE_URL') || (apiKey ? 'https://api.anthropic.com' : '');
+  if (!baseUrl) return null;
+  return { baseUrl, ...(apiKey ? { apiKey } : {}) };
+}
+
+function mergeClaudeModelsCache(
+  cachePath: string,
+  upstreamModels: ReadonlyArray<{ slug: string; displayName: string }>,
+): void {
+  const existing = listCachedClaudeModels(cachePath);
+  const existingMap = new Map(existing.map((model) => [model.slug, model]));
+  const merged: Array<Record<string, unknown>> = existing.map((model) => ({
+    slug: model.slug,
+    display_name: model.displayName,
+    ...(model.group ? { group: model.group } : {}),
+    ...(typeof model.featured === 'boolean' ? { featured: model.featured } : {}),
+  }));
+  for (const item of upstreamModels) {
+    if (existingMap.has(item.slug)) continue;
+    existingMap.set(item.slug, item);
+    merged.push({
+      slug: item.slug,
+      display_name: item.displayName || item.slug,
+    });
+  }
+  writeJsonFileAtomic(cachePath, {
+    fetched_at: new Date().toISOString(),
+    models: merged,
+  }, 0o644);
+}
+
+/** 主动同步 Claude Code 上游最新模型：优先运行 CODELARK_CLAUDE_MODELS_SYNC_COMMAND，否则直连 ANTHROPIC_BASE_URL/v1/models。 */
+export async function syncClaudeModels(options: {
+  cachePath?: string;
+  settingsPath?: string;
+  env?: NodeJS.ProcessEnv;
+  syncCommand?: string;
+  runCommand?: SyncCommandRunner;
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+} = {}): Promise<ModelCatalogSyncResult<CachedClaudeModel>> {
+  const env = options.env || process.env;
+  const cachePath = options.cachePath || resolveClaudeModelsCachePath();
+  const settingsPath = options.settingsPath || resolveClaudeSettingsPath();
+  const beforeModels = listSelectableClaudeModels({ cachePath, settingsPath });
+  const beforeSlugs = beforeModels.map((model) => model.slug);
+  const syncCommand = (options.syncCommand ?? env.CODELARK_CLAUDE_MODELS_SYNC_COMMAND ?? '').trim();
+
+  if (syncCommand) {
+    try {
+      const runner = options.runCommand || runModelSyncCommand;
+      await runner(syncCommand, {
+        ...env,
+        CODELARK_CLAUDE_MODELS_CACHE_PATH: cachePath,
+      }, options.timeoutMs ?? 15_000);
+      const afterModels = listSelectableClaudeModels({ cachePath, settingsPath });
+      const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
+      return {
+        ok: true,
+        source: 'command',
+        models: afterModels,
+        totalCount: afterModels.length,
+        addedSlugs,
+        removedSlugs,
+        summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
+      };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        source: 'command',
+        models: beforeModels,
+        totalCount: beforeModels.length,
+        addedSlugs: [],
+        removedSlugs: [],
+        summary: `Claude Code 上游模型同步失败：${detail}`,
+        error: detail,
+      };
+    }
+  }
+
+  const connection = resolveClaudeUpstreamConnection({ settingsPath, env });
+  if (!connection) {
+    const detail = '未找到 Claude Code 上游地址或凭据（请配置 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY 或设置 CODELARK_CLAUDE_MODELS_SYNC_COMMAND）。';
+    return {
+      ok: false,
+      source: 'upstream',
+      models: beforeModels,
+      totalCount: beforeModels.length,
+      addedSlugs: [],
+      removedSlugs: [],
+      summary: `Claude Code 上游模型同步失败：${detail}`,
+      error: detail,
+    };
+  }
+
+  try {
+    const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' };
+    if (connection.apiKey) {
+      headers.Authorization = `Bearer ${connection.apiKey}`;
+      headers['x-api-key'] = connection.apiKey;
+    }
+    const upstream = await fetchUpstreamModelList({
+      baseUrl: connection.baseUrl,
+      headers,
+      timeoutMs: options.timeoutMs,
+      fetchImpl: options.fetchImpl,
+    });
+    if (upstream.length === 0) {
+      throw new Error(`上游 ${connection.baseUrl} 返回了空的可用模型列表。`);
+    }
+    mergeClaudeModelsCache(cachePath, upstream);
+    const afterModels = listSelectableClaudeModels({ cachePath, settingsPath });
+    const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
+    return {
+      ok: true,
+      source: 'upstream',
+      models: afterModels,
+      totalCount: afterModels.length,
+      addedSlugs,
+      removedSlugs,
+      summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      source: 'upstream',
+      models: beforeModels,
+      totalCount: beforeModels.length,
+      addedSlugs: [],
+      removedSlugs: [],
+      summary: `Claude Code 上游模型同步失败：${detail}`,
+      error: detail,
+    };
+  }
 }

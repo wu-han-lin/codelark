@@ -69,6 +69,10 @@ import {
   isTabbedModelPickerRuntime,
   parseModelTabPickerArgs,
   RUNTIME_MODEL_PICKER_SPECS,
+  syncRuntimeModels,
+  type ModelCatalogSyncResult,
+  type PickerModelEntry,
+  type TabbedModelPickerRuntime,
 } from './model-tab-picker.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
@@ -1417,6 +1421,7 @@ export async function handleModelCommandRequest(options: {
   markdown: boolean;
   listCursorModels?: () => Promise<CursorAvailableModel[]>;
   listDoubaoModels?: (opts?: { forceRefresh?: boolean }) => Promise<DoubaoModelInfo[]>;
+  syncTabbedRuntimeModels?: (runtime: TabbedModelPickerRuntime) => Promise<ModelCatalogSyncResult<PickerModelEntry>>;
   desktopModels?: { get: typeof getCursorDesktopModels; set: typeof setCursorDesktopModel };
 }): Promise<{ response: string; richCard?: OutboundRichCard }> {
   const binding = options.currentBinding || router.resolve(options.msg.address);
@@ -1511,7 +1516,7 @@ export async function handleModelCommandRequest(options: {
         ),
       };
     }
-    const buildPickerCard = (requestedTab?: string) => {
+    const buildPickerCard = (requestedTab?: string, syncNotice?: string) => {
       const latestSession = options.store.getSession(targetSession.id) || targetSession;
       const effectiveModel = targetRuntime === 'codex'
         ? formatDisplayedModel(resolveCommandCodexModel(binding, latestSession))
@@ -1524,15 +1529,22 @@ export async function handleModelCommandRequest(options: {
         requestedTab,
         scopeSessionId: session.id,
         crossRuntime,
+        ...(syncNotice ? { syncNotice } : {}),
         ...(crossRuntimeNote ? { extraFooter: [crossRuntimeNote] } : {}),
       });
     };
     if (modelPicker.requested) {
-      const picker = buildPickerCard(modelPicker.tab);
-      const response = handleModelCommand({
+      let syncNotice: string | undefined;
+      if (modelPicker.refresh) {
+        const syncResult = await (options.syncTabbedRuntimeModels || syncRuntimeModels)(targetRuntime);
+        syncNotice = syncResult.summary;
+      }
+      const picker = buildPickerCard(modelPicker.tab, syncNotice);
+      const baseResponse = handleModelCommand({
         ...options,
         args: parsedRuntime.runtime ? `--runtime ${parsedRuntime.runtime}` : '',
       });
+      const response = syncNotice ? `${syncNotice}\n\n${baseResponse}` : baseResponse;
       return picker ? { response, richCard: picker.card } : { response };
     }
     const response = handleModelCommand(options);

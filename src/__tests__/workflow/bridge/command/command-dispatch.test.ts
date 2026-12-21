@@ -2166,7 +2166,7 @@ describe('command-dispatch', () => {
     assert.equal(card?.form?.layout, 'two_column');
     assert.equal(card?.form?.inputElementId, undefined);
     assert.equal(card?.form?.controlBar?.selects, undefined);
-    assert.deepEqual(card?.form?.controlBar?.actions?.map((action) => action.text), ['刷新']);
+    assert.deepEqual(card?.form?.controlBar?.actions?.map((action) => action.text), ['刷新', '同步上游模型']);
     assert.equal(card?.form?.submitText, '保存');
     assert.deepEqual(card?.sections?.[0]?.fields?.map(([label]) => label), ['当前后端', '运行状态']);
     assert.deepEqual(card?.sections?.[1]?.fields?.map(([label]) => label), ['终端用途', '类型', '共享镜像']);
@@ -2733,7 +2733,7 @@ describe('command-dispatch', () => {
       assert.equal(sent.at(-1)?.richCard?.form?.layout, 'two_column');
       assert.equal(sent.at(-1)?.richCard?.form?.inputElementId, undefined);
       assert.equal(sent.at(-1)?.richCard?.form?.controlBar?.selects, undefined);
-      assert.deepEqual(sent.at(-1)?.richCard?.form?.controlBar?.actions?.map((action) => action.text), ['刷新']);
+      assert.deepEqual(sent.at(-1)?.richCard?.form?.controlBar?.actions?.map((action) => action.text), ['刷新', '同步上游模型']);
       assert.deepEqual(sent.at(-1)?.richCard?.form?.selects?.map((select) => select.elementId), [
         'claudeMode',
         'claudeProvider',
