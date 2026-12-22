@@ -21,6 +21,22 @@ export type CursorModelListCommandRunner = (
 
 const MODEL_LINE = /^(\S+)\s+-\s+(.+)$/u;
 const STATUS_SUFFIX = /\s+\((current|default)\)\s*$/iu;
+const CURSOR_MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let cachedCursorModels: {
+  executable: string;
+  expiresAt: number;
+  models: CursorAvailableModel[];
+} | null = null;
+let inFlightCursorModels: {
+  executable: string;
+  promise: Promise<CursorAvailableModel[]>;
+} | null = null;
+
+export function clearCursorModelCacheForTests(): void {
+  cachedCursorModels = null;
+  inFlightCursorModels = null;
+}
 
 export function parseCursorAvailableModels(output: string): CursorAvailableModel[] {
   const seen = new Set<string>();
@@ -68,13 +84,43 @@ function runModelListCommand(executable: string, args: string[]): Promise<Cursor
 export async function listCursorAvailableModels(options: {
   executable?: string;
   run?: CursorModelListCommandRunner;
+  forceRefresh?: boolean;
+  cacheTtlMs?: number;
 } = {}): Promise<CursorAvailableModel[]> {
   const executable = options.executable || resolveCursorCliExecutable();
-  const result = await (options.run || runModelListCommand)(executable, ['models']);
-  const models = parseCursorAvailableModels(result.stdout);
-  if (models.length === 0) {
-    const detail = result.stderr.trim();
-    throw new Error(detail || 'Cursor Agent 没有返回可用模型。');
+  const useCache = !options.run;
+  const ttlMs = options.cacheTtlMs ?? CURSOR_MODELS_CACHE_TTL_MS;
+  if (useCache && !options.forceRefresh && cachedCursorModels && cachedCursorModels.executable === executable && cachedCursorModels.expiresAt > Date.now()) {
+    return cachedCursorModels.models.slice();
   }
-  return models;
+  if (useCache && !options.forceRefresh && inFlightCursorModels && inFlightCursorModels.executable === executable) {
+    return (await inFlightCursorModels.promise).slice();
+  }
+  const load = (async () => {
+    const result = await (options.run || runModelListCommand)(executable, ['models']);
+    const models = parseCursorAvailableModels(result.stdout);
+    if (models.length === 0) {
+      const detail = result.stderr.trim();
+      throw new Error(detail || 'Cursor Agent 没有返回可用模型。');
+    }
+    if (useCache) {
+      cachedCursorModels = {
+        executable,
+        expiresAt: Date.now() + ttlMs,
+        models,
+      };
+    }
+    return models;
+  })();
+  if (useCache) {
+    inFlightCursorModels = { executable, promise: load };
+    try {
+      return (await load).slice();
+    } finally {
+      if (inFlightCursorModels?.promise === load) {
+        inFlightCursorModels = null;
+      }
+    }
+  }
+  return load;
 }

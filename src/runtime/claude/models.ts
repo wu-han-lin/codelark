@@ -4,11 +4,15 @@ import path from 'node:path';
 import {
   computeModelSlugDiff,
   fetchUpstreamModelList,
+  FileBackedCache,
   formatModelSyncSummary,
+  recordRuntimeModelSyncResult,
   runModelSyncCommand,
-  writeJsonFileAtomic,
+  runSingleFlightModelSync,
+  writeJsonFileAtomicAsync,
   type FetchLike,
   type ModelCatalogSyncResult,
+  type ModelCatalogSyncTrigger,
   type SyncCommandRunner,
 } from '../model-sync.js';
 
@@ -100,31 +104,56 @@ function parseRawClaudeModelEntry(entry: unknown): CachedClaudeModel | null {
   };
 }
 
-export function listCachedClaudeModels(cachePath = resolveClaudeModelsCachePath()): CachedClaudeModel[] {
-  try {
-    const raw = fs.readFileSync(cachePath, 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    const items = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { models?: unknown }).models)
-        ? (parsed as { models: unknown[] }).models
-        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data)
-          ? (parsed as { data: unknown[] }).data
-          : parsed && typeof parsed === 'object' && Array.isArray((parsed as { modelPicker?: { options?: unknown } }).modelPicker?.options)
-            ? (parsed as { modelPicker: { options: unknown[] } }).modelPicker.options
-            : [];
-    const seen = new Set<string>();
-    const models: CachedClaudeModel[] = [];
-    for (const item of items) {
-      const normalized = parseRawClaudeModelEntry(item);
-      if (!normalized || seen.has(normalized.slug)) continue;
-      seen.add(normalized.slug);
-      models.push(normalized);
-    }
-    return models;
-  } catch {
-    return [];
+const claudeModelsFileCache = new FileBackedCache<readonly CachedClaudeModel[]>();
+const claudeSettingsFileCache = new FileBackedCache<RawClaudeSettings | null>();
+
+function parseCachedClaudeModelsJson(raw: string): readonly CachedClaudeModel[] {
+  const parsed = JSON.parse(raw) as unknown;
+  const items = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { models?: unknown }).models)
+      ? (parsed as { models: unknown[] }).models
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data)
+        ? (parsed as { data: unknown[] }).data
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { modelPicker?: { options?: unknown } }).modelPicker?.options)
+          ? (parsed as { modelPicker: { options: unknown[] } }).modelPicker.options
+          : [];
+  const seen = new Set<string>();
+  const models: CachedClaudeModel[] = [];
+  for (const item of items) {
+    const normalized = parseRawClaudeModelEntry(item);
+    if (!normalized || seen.has(normalized.slug)) continue;
+    seen.add(normalized.slug);
+    models.push(normalized);
   }
+  return models;
+}
+
+function parseClaudeSettingsJson(raw: string): RawClaudeSettings | null {
+  const parsed = JSON.parse(raw);
+  return parsed && typeof parsed === 'object' ? parsed as RawClaudeSettings : null;
+}
+
+export function clearClaudeModelCacheForTests(): void {
+  claudeModelsFileCache.invalidate();
+  claudeSettingsFileCache.invalidate();
+}
+
+export function listCachedClaudeModels(cachePath = resolveClaudeModelsCachePath()): CachedClaudeModel[] {
+  return claudeModelsFileCache.get(cachePath, parseCachedClaudeModelsJson, []).slice();
+}
+
+export async function warmClaudeModelsCache(options?: {
+  cachePath?: string;
+  settingsPath?: string;
+}): Promise<CachedClaudeModel[]> {
+  const cachePath = options?.cachePath || resolveClaudeModelsCachePath();
+  const settingsPath = options?.settingsPath || resolveClaudeSettingsPath();
+  await Promise.all([
+    claudeModelsFileCache.refreshAsync(cachePath, parseCachedClaudeModelsJson, []),
+    claudeSettingsFileCache.refreshAsync(settingsPath, parseClaudeSettingsJson, null),
+  ]);
+  return listSelectableClaudeModels({ cachePath, settingsPath });
 }
 
 interface RawClaudeSettings {
@@ -136,13 +165,7 @@ interface RawClaudeSettings {
 }
 
 function readClaudeSettings(settingsPath = resolveClaudeSettingsPath()): RawClaudeSettings | null {
-  try {
-    const raw = fs.readFileSync(settingsPath, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed as RawClaudeSettings : null;
-  } catch {
-    return null;
-  }
+  return claudeSettingsFileCache.get(settingsPath, parseClaudeSettingsJson, null);
 }
 
 export function readConfiguredClaudeModel(settingsPath = resolveClaudeSettingsPath()): string | null {
@@ -246,11 +269,11 @@ export function resolveClaudeUpstreamConnection(options: {
   return { baseUrl, ...(apiKey ? { apiKey } : {}) };
 }
 
-function mergeClaudeModelsCache(
+async function mergeClaudeModelsCacheAsync(
   cachePath: string,
   upstreamModels: ReadonlyArray<{ slug: string; displayName: string }>,
-): void {
-  const existing = listCachedClaudeModels(cachePath);
+): Promise<void> {
+  const existing = await claudeModelsFileCache.refreshAsync(cachePath, parseCachedClaudeModelsJson, []);
   const existingMap = new Map(existing.map((model) => [model.slug, model]));
   const merged: Array<Record<string, unknown>> = existing.map((model) => ({
     slug: model.slug,
@@ -266,7 +289,7 @@ function mergeClaudeModelsCache(
       display_name: item.displayName || item.slug,
     });
   }
-  writeJsonFileAtomic(cachePath, {
+  await writeJsonFileAtomicAsync(cachePath, {
     fetched_at: new Date().toISOString(),
     models: merged,
   }, 0o644);
@@ -281,100 +304,123 @@ export async function syncClaudeModels(options: {
   runCommand?: SyncCommandRunner;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
+  trigger?: ModelCatalogSyncTrigger;
+  recordState?: boolean;
+  stateFilePath?: string;
 } = {}): Promise<ModelCatalogSyncResult<CachedClaudeModel>> {
   const env = options.env || process.env;
   const cachePath = options.cachePath || resolveClaudeModelsCachePath();
   const settingsPath = options.settingsPath || resolveClaudeSettingsPath();
-  const beforeModels = listSelectableClaudeModels({ cachePath, settingsPath });
-  const beforeSlugs = beforeModels.map((model) => model.slug);
-  const syncCommand = (options.syncCommand ?? env.CODELARK_CLAUDE_MODELS_SYNC_COMMAND ?? '').trim();
+  const trigger: ModelCatalogSyncTrigger = options.trigger || 'manual';
+  const finalize = async (result: ModelCatalogSyncResult<CachedClaudeModel>): Promise<ModelCatalogSyncResult<CachedClaudeModel>> => {
+    const syncedAt = new Date().toISOString();
+    const enriched: ModelCatalogSyncResult<CachedClaudeModel> = { ...result, trigger, syncedAt };
+    if (options.recordState !== false) {
+      await recordRuntimeModelSyncResult({
+        runtime: 'claude',
+        cachePath,
+        trigger,
+        result: enriched,
+        syncedAt,
+        stateFilePath: options.stateFilePath,
+        env,
+      });
+    }
+    return enriched;
+  };
 
-  if (syncCommand) {
-    try {
-      const runner = options.runCommand || runModelSyncCommand;
-      await runner(syncCommand, {
-        ...env,
-        CODELARK_CLAUDE_MODELS_CACHE_PATH: cachePath,
-      }, options.timeoutMs ?? 15_000);
-      const afterModels = listSelectableClaudeModels({ cachePath, settingsPath });
-      const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
-      return {
-        ok: true,
-        source: 'command',
-        models: afterModels,
-        totalCount: afterModels.length,
-        addedSlugs,
-        removedSlugs,
-        summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
-      };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      return {
+  return runSingleFlightModelSync(`claude:${path.resolve(cachePath)}`, async () => {
+    const beforeModels = await warmClaudeModelsCache({ cachePath, settingsPath });
+    const beforeSlugs = beforeModels.map((model) => model.slug);
+    const syncCommand = (options.syncCommand ?? env.CODELARK_CLAUDE_MODELS_SYNC_COMMAND ?? '').trim();
+
+    if (syncCommand) {
+      try {
+        const runner = options.runCommand || runModelSyncCommand;
+        await runner(syncCommand, {
+          ...env,
+          CODELARK_CLAUDE_MODELS_CACHE_PATH: cachePath,
+        }, options.timeoutMs ?? 15_000);
+        const afterModels = await warmClaudeModelsCache({ cachePath, settingsPath });
+        const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
+        return finalize({
+          ok: true,
+          source: 'command',
+          models: afterModels,
+          totalCount: afterModels.length,
+          addedSlugs,
+          removedSlugs,
+          summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return finalize({
+          ok: false,
+          source: 'command',
+          models: beforeModels,
+          totalCount: beforeModels.length,
+          addedSlugs: [],
+          removedSlugs: [],
+          summary: `Claude Code 上游模型同步失败：${detail}`,
+          error: detail,
+        });
+      }
+    }
+
+    const connection = resolveClaudeUpstreamConnection({ settingsPath, env });
+    if (!connection) {
+      const detail = '未找到 Claude Code 上游地址或凭据（请配置 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY 或设置 CODELARK_CLAUDE_MODELS_SYNC_COMMAND）。';
+      return finalize({
         ok: false,
-        source: 'command',
+        source: 'upstream',
         models: beforeModels,
         totalCount: beforeModels.length,
         addedSlugs: [],
         removedSlugs: [],
         summary: `Claude Code 上游模型同步失败：${detail}`,
         error: detail,
-      };
+      });
     }
-  }
 
-  const connection = resolveClaudeUpstreamConnection({ settingsPath, env });
-  if (!connection) {
-    const detail = '未找到 Claude Code 上游地址或凭据（请配置 ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY 或设置 CODELARK_CLAUDE_MODELS_SYNC_COMMAND）。';
-    return {
-      ok: false,
-      source: 'upstream',
-      models: beforeModels,
-      totalCount: beforeModels.length,
-      addedSlugs: [],
-      removedSlugs: [],
-      summary: `Claude Code 上游模型同步失败：${detail}`,
-      error: detail,
-    };
-  }
-
-  try {
-    const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' };
-    if (connection.apiKey) {
-      headers.Authorization = `Bearer ${connection.apiKey}`;
-      headers['x-api-key'] = connection.apiKey;
+    try {
+      const headers: Record<string, string> = { 'anthropic-version': '2023-06-01' };
+      if (connection.apiKey) {
+        headers.Authorization = `Bearer ${connection.apiKey}`;
+        headers['x-api-key'] = connection.apiKey;
+      }
+      const upstream = await fetchUpstreamModelList({
+        baseUrl: connection.baseUrl,
+        headers,
+        timeoutMs: options.timeoutMs,
+        fetchImpl: options.fetchImpl,
+      });
+      if (upstream.length === 0) {
+        throw new Error(`上游 ${connection.baseUrl} 返回了空的可用模型列表。`);
+      }
+      await mergeClaudeModelsCacheAsync(cachePath, upstream);
+      const afterModels = await warmClaudeModelsCache({ cachePath, settingsPath });
+      const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
+      return finalize({
+        ok: true,
+        source: 'upstream',
+        models: afterModels,
+        totalCount: afterModels.length,
+        addedSlugs,
+        removedSlugs,
+        summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return finalize({
+        ok: false,
+        source: 'upstream',
+        models: beforeModels,
+        totalCount: beforeModels.length,
+        addedSlugs: [],
+        removedSlugs: [],
+        summary: `Claude Code 上游模型同步失败：${detail}`,
+        error: detail,
+      });
     }
-    const upstream = await fetchUpstreamModelList({
-      baseUrl: connection.baseUrl,
-      headers,
-      timeoutMs: options.timeoutMs,
-      fetchImpl: options.fetchImpl,
-    });
-    if (upstream.length === 0) {
-      throw new Error(`上游 ${connection.baseUrl} 返回了空的可用模型列表。`);
-    }
-    mergeClaudeModelsCache(cachePath, upstream);
-    const afterModels = listSelectableClaudeModels({ cachePath, settingsPath });
-    const { addedSlugs, removedSlugs } = computeModelSlugDiff(beforeSlugs, afterModels.map((model) => model.slug));
-    return {
-      ok: true,
-      source: 'upstream',
-      models: afterModels,
-      totalCount: afterModels.length,
-      addedSlugs,
-      removedSlugs,
-      summary: formatModelSyncSummary({ runtimeLabel: 'Claude Code', totalCount: afterModels.length, addedSlugs, removedSlugs }),
-    };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      source: 'upstream',
-      models: beforeModels,
-      totalCount: beforeModels.length,
-      addedSlugs: [],
-      removedSlugs: [],
-      summary: `Claude Code 上游模型同步失败：${detail}`,
-      error: detail,
-    };
-  }
+  });
 }

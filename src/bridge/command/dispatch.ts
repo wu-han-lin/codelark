@@ -104,8 +104,11 @@ import {
   isTabbedModelPickerRuntime,
   MODEL_REFRESH_ARG,
   MODEL_TAB_ARG,
+  resolvePostSyncRequestedTab,
   RUNTIME_MODEL_PICKER_SPECS,
   syncRuntimeModels,
+  type ModelCatalogSyncResult,
+  type PickerModelEntry,
 } from './model-tab-picker.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
@@ -276,6 +279,7 @@ async function buildCurrentCommandRichCardWithCursorModels(
   requestedPage?: number,
   requestedModelTab?: string,
   syncNotice?: string,
+  syncResult?: ModelCatalogSyncResult<PickerModelEntry>,
 ): Promise<OutboundRichCard | undefined> {
   const card = buildCurrentCommandRichCard(options);
   if (!card || !options.binding) return card;
@@ -305,6 +309,7 @@ async function buildCurrentCommandRichCardWithCursorModels(
       tabCommand: (tabKey) => `/current-runtime ${section} ${MODEL_TAB_ARG}=${tabKey}`,
       refreshCommand: (tabKey) => `/current-runtime ${section}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
       syncNotice,
+      syncResult,
       scopeSessionId: session.id,
     }).card;
   }
@@ -362,6 +367,7 @@ async function buildSetCommandRichCardWithCursorModels(
   requestedPage?: number,
   requestedModelTab?: string,
   syncNotice?: string,
+  syncResult?: ModelCatalogSyncResult<PickerModelEntry>,
 ): Promise<OutboundRichCard> {
   const card = buildSetCommandRichCard(selectedGroup, address);
   if (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude') {
@@ -378,6 +384,7 @@ async function buildSetCommandRichCardWithCursorModels(
       tabCommand: (tabKey) => `/set --group ${selectedGroup} ${MODEL_TAB_ARG}=${tabKey}`,
       refreshCommand: (tabKey) => `/set --group ${selectedGroup}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
       syncNotice,
+      syncResult,
     }).card;
   }
   if (selectedGroup === 'runtime.doubao') {
@@ -695,8 +702,9 @@ async function handleCurrentRuntimeCommand(options: {
   if (!session) return { response: '当前会话不存在，无法切换 runtime。' };
 
   let syncNotice: string | undefined;
+  let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
   if (modelTab.refresh && isTabbedModelPickerRuntime(section)) {
-    const syncResult = await syncRuntimeModels(section);
+    syncResult = await syncRuntimeModels(section);
     syncNotice = syncResult.summary;
   }
 
@@ -705,7 +713,7 @@ async function handleCurrentRuntimeCommand(options: {
     richCard: await buildCurrentCommandRichCardWithCursorModels({
       msg: options.msg, binding, store: options.store,
       threadDisplay: options.threadDisplay, configSection: section,
-    }, cursorPage.page, modelTab.tab, syncNotice),
+    }, cursorPage.page, resolvePostSyncRequestedTab(syncResult, modelTab.tab), syncNotice, syncResult),
   };
 }
 
@@ -1174,8 +1182,9 @@ export async function handleBridgeCommand(
       } else {
         const selectedGroup = setCommandSelectedGroup(setArgs);
         let syncNotice: string | undefined;
+        let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
         if (modelTab.refresh && (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude')) {
-          const syncResult = await syncRuntimeModels(selectedGroup === 'runtime.claude' ? 'claude' : 'codex');
+          syncResult = await syncRuntimeModels(selectedGroup === 'runtime.claude' ? 'claude' : 'codex');
           syncNotice = syncResult.summary;
         }
         response = handleSetCommand({
@@ -1190,8 +1199,9 @@ export async function handleBridgeCommand(
             selectedGroup,
             msg.address,
             cursorPage.page,
-            modelTab.tab,
+            resolvePostSyncRequestedTab(syncResult, modelTab.tab),
             syncNotice,
+            syncResult,
           );
           setConfigCard = true;
         }
@@ -1289,11 +1299,12 @@ export async function handleBridgeCommand(
       const configSection = parseCurrentConfigSectionArg(modelTab.args);
       const previewRuntime = configSection === 'common' ? undefined : configSection;
       let syncNotice: string | undefined;
+      let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
       if (modelTab.refresh) {
         const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
         const effectiveSection = configSection || previewRuntime || getSessionActiveRuntime(session) || 'codex';
         if (isTabbedModelPickerRuntime(effectiveSection)) {
-          const syncResult = await syncRuntimeModels(effectiveSection);
+          syncResult = await syncRuntimeModels(effectiveSection);
           syncNotice = syncResult.summary;
         }
       }
@@ -1315,7 +1326,7 @@ export async function handleBridgeCommand(
         threadDisplay,
         previewRuntime,
         configSection,
-      }, cursorPage.page, modelTab.tab, syncNotice);
+      }, cursorPage.page, resolvePostSyncRequestedTab(syncResult, modelTab.tab), syncNotice, syncResult);
       threadTableCardScope = responseRichCard ? 'current' : undefined;
       break;
     }

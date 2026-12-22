@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   attachModelTabPickerToFormCard,
+  buildRuntimeModelSyncChangesCard,
   buildRuntimeModelTabPickerCard,
   extractModelTabArg,
   groupModelsByTab,
@@ -14,16 +15,23 @@ import {
   type PickerModelEntry,
 } from '../../../../bridge/command/model-tab-picker.js';
 import {
+  clearClaudeModelCacheForTests,
   listCachedClaudeModels,
   listSelectableClaudeModels,
   readConfiguredClaudeModel,
   syncClaudeModels,
 } from '../../../../runtime/claude/models.js';
 import {
+  clearCodexModelCacheForTests,
   listSelectableCodexModels,
   resolveCodexUpstreamConnection,
   syncCodexModels,
 } from '../../../../runtime/codex/models.js';
+import {
+  clearModelSyncStateCacheForTests,
+  readRuntimeModelSyncState,
+} from '../../../../runtime/model-sync.js';
+import { createModelCatalogRefreshScheduler } from '../../../../runtime/model-catalog-scheduler.js';
 import { buildRichCardContent } from '../../../../channels/feishu/markdown.js';
 import { parseCommandCallbackData } from '../../../../bridge/command/callbacks.js';
 import { handleBridgeCommand } from '../../../../bridge/command/dispatch.js';
@@ -43,10 +51,18 @@ describe('model-tab-picker', () => {
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
   };
 
-  beforeEach(() => resetBridgeTestState());
+  beforeEach(() => {
+    resetBridgeTestState();
+    clearCodexModelCacheForTests();
+    clearClaudeModelCacheForTests();
+    clearModelSyncStateCacheForTests();
+  });
 
   afterEach(() => {
     resetBridgeTestState();
+    clearCodexModelCacheForTests();
+    clearClaudeModelCacheForTests();
+    clearModelSyncStateCacheForTests();
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -65,6 +81,9 @@ describe('model-tab-picker', () => {
     assert.deepEqual(parseModelTabPickerArgs('gpt-6.2-astra'), { requested: false, refresh: false, invalid: false });
     assert.equal(parseModelTabPickerArgs('gpt-6.2-astra --model-tab=gpt').invalid, true);
     assert.equal(parseModelTabPickerArgs('gpt-6.2-astra --refresh').invalid, true);
+    assert.deepEqual(extractModelTabArg('codex --changes'), { args: 'codex', refresh: false, changes: true, invalid: false });
+    assert.deepEqual(parseModelTabPickerArgs('--changelog'), { requested: true, refresh: false, changes: true, invalid: false });
+    assert.equal(parseModelTabPickerArgs('gpt-6.2-astra --changes').invalid, true);
   });
 
   it('groups models by featured, explicit group, and model family, splitting oversized groups', () => {
@@ -84,6 +103,14 @@ describe('model-tab-picker', () => {
     assert.equal(groups.find((g) => g.key === 'claude')?.models.length, 2);
     assert.equal(groups.find((g) => g.key === 'gpt_1')?.models.length, 36);
     assert.equal(groups.find((g) => g.key === 'gpt_2')?.models.length, 5);
+
+    const withRecent = groupModelsByTab(catalog, {
+      recentAddedSlugs: ['cursor/kimi-k3', 'grok-4.7', 'non-existent-model'],
+    });
+    assert.equal(withRecent[0]?.key, 'featured');
+    assert.equal(withRecent[1]?.key, 'recent');
+    assert.equal(withRecent[1]?.label, '最近新增');
+    assert.deepEqual(withRecent[1]?.models.map((m) => m.slug), ['cursor/kimi-k3', 'grok-4.7']);
   });
 
   it('reads Claude models from explicit cache and settings.json while degrading cleanly when absent', () => {
@@ -449,6 +476,126 @@ describe('model-tab-picker', () => {
       assert.equal(refreshedModel.richCard?.title, 'Codex 模型选择');
       assert.match(refreshedModel.text, /已是最新/);
       assert.equal(refreshedModel.richCard?.actions?.[0]?.[0]?.text, '同步上游模型');
+      assert.equal(refreshedModel.richCard?.actions?.[0]?.[1]?.text, '同步变更记录');
+
+      // Even after switching tabs or a subsequent no-op sync, recent tab and added slugs remain visible.
+      assert.ok(refreshedModel.richCard?.tabs?.some((tab) => tab.text.startsWith('最近新增 (1)')));
+      const switchedBack = await send('/model --model-tab=grok');
+      const switchedMarkdown = switchedBack.richCard?.sections.map((s) => s.markdown || '').join('\n') || '';
+      assert.match(switchedMarkdown, /最近新增 \(1\).*cursor\/gpt-6\.3-astra@1m/);
+      assert.ok(switchedBack.richCard?.tabs?.some((tab) => tab.text.startsWith('最近新增 (1)')));
+
+      // /model --changes shows full change history on the same updateKey.
+      const changesCard = await send('/model --changes');
+      assert.equal(changesCard.richCard?.title, 'Codex 模型同步变更记录');
+      assert.equal(changesCard.richCard?.updateKey, refreshedModel.richCard?.updateKey);
+      assert.match(changesCard.text, /cursor\/gpt-6\.3-astra@1m/);
+      assert.equal(changesCard.richCard?.actions?.[0]?.[0]?.text, '立即同步上游');
+      assert.equal(changesCard.richCard?.actions?.[0]?.[1]?.text, '返回模型选择');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates concurrent sync requests and persists changelog across no-op syncs and scheduler runs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-sync-sched-'));
+    try {
+      const cachePath = path.join(tmpDir, 'models_cache.json');
+      const stateFilePath = path.join(tmpDir, 'model-sync-state.json');
+      fs.writeFileSync(cachePath, JSON.stringify({
+        models: [
+          { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', supported_in_api: true },
+        ],
+      }), 'utf-8');
+
+      let runnerCalls = 0;
+      const runCommand = async () => {
+        runnerCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        fs.writeFileSync(cachePath, JSON.stringify({
+          models: [
+            { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', supported_in_api: true },
+            { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_in_api: true },
+            { slug: 'gemini-helium', display_name: 'Gemini Helium', visibility: 'list', supported_in_api: true },
+          ],
+        }), 'utf-8');
+        return { stdout: '', stderr: '' };
+      };
+
+      // Concurrent calls share one in-flight sync.
+      const [first, second] = await Promise.all([
+        syncCodexModels({ cachePath, stateFilePath, env: {}, syncCommand: 'mock-sync', runCommand }),
+        syncCodexModels({ cachePath, stateFilePath, env: {}, syncCommand: 'mock-sync', runCommand }),
+      ]);
+      assert.equal(runnerCalls, 1);
+      assert.deepEqual(first.addedSlugs, ['gpt-6.3-astra', 'gemini-helium']);
+      assert.deepEqual(second.addedSlugs, ['gpt-6.3-astra', 'gemini-helium']);
+
+      // A subsequent no-op sync preserves lastChange and history.
+      const noop = await syncCodexModels({
+        cachePath,
+        stateFilePath,
+        env: {},
+        trigger: 'scheduled',
+        syncCommand: 'mock-sync',
+        runCommand: async () => ({ stdout: '', stderr: '' }),
+      });
+      assert.equal(noop.ok, true);
+      assert.deepEqual(noop.addedSlugs, []);
+
+      const persisted = readRuntimeModelSyncState('codex', { cachePath, stateFilePath });
+      assert.ok(persisted);
+      assert.equal(persisted!.lastTrigger, 'scheduled');
+      assert.deepEqual(persisted!.lastAddedSlugs, []);
+      assert.deepEqual(persisted!.lastChange?.addedSlugs, ['gpt-6.3-astra', 'gemini-helium']);
+      assert.equal(persisted!.history.length, 1);
+
+      const store = initBridgeTestContext();
+      const session = store.createSession('Changes View', '', '', os.tmpdir());
+      const changesView = buildRuntimeModelSyncChangesCard({
+        runtime: 'codex',
+        session,
+        address: { channelType: 'feishu', chatId: 'oc_changes' },
+        syncState: persisted,
+        models: listSelectableCodexModels(cachePath),
+      });
+      assert.match(changesView.response, /gpt-6\.3-astra/);
+      assert.match(changesView.response, /gemini-helium/);
+
+      // Scheduler warms both runtimes and skips recently synced runtime on startup check.
+      const warmed: string[] = [];
+      const synced: string[] = [];
+      const nowMs = Date.parse(persisted!.lastSuccessAt!) + 60_000;
+      const scheduler = createModelCatalogRefreshScheduler({
+        intervalMs: 30 * 60 * 1000,
+        initialDelayMs: 60_000,
+        now: () => nowMs,
+        warmRuntime: async (rt) => { warmed.push(rt); },
+        canSyncRuntime: () => true,
+        readSyncState: (rt) => (rt === 'codex' ? persisted : null),
+        syncRuntime: async (rt) => {
+          synced.push(rt);
+          return {
+            ok: true,
+            source: 'upstream',
+            models: [],
+            totalCount: 1,
+            addedSlugs: [],
+            removedSlugs: [],
+            summary: 'ok',
+          };
+        },
+        logInfo: () => {},
+        logWarn: () => {},
+      });
+      scheduler.start();
+      await scheduler.runOnce({ skipRecent: true });
+      assert.deepEqual(warmed, ['codex', 'claude']);
+      assert.deepEqual(synced, ['claude']);
+
+      await scheduler.runOnce({ skipRecent: false });
+      assert.deepEqual(synced, ['claude', 'codex', 'claude']);
+      scheduler.stop();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

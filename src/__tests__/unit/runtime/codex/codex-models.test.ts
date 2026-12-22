@@ -6,11 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  clearCodexModelCacheForTests,
   findSelectableCodexModel,
   isCliOnlyCodexModel,
   listCachedCodexModels,
   listSelectableCodexModels,
   readConfiguredCodexModel,
+  warmCodexModelsCache,
 } from '../../../../runtime/codex/models.js';
 
 describe('listCachedCodexModels', () => {
@@ -99,6 +101,56 @@ describe('listCachedCodexModels', () => {
       assert.equal(isCliOnlyCodexModel(findSelectableCodexModel('gpt-5.3-codex-spark', cachePath)), true);
       assert.equal(isCliOnlyCodexModel(findSelectableCodexModel('gpt-5.4', cachePath)), false);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('caches parsed models in memory by file stat and invalidates when the file changes', async () => {
+    clearCodexModelCacheForTests();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-models-cache-'));
+    const cachePath = path.join(tmpDir, 'models_cache.json');
+    const origReadFileSync = fs.readFileSync;
+    let readCount = 0;
+    try {
+      fs.writeFileSync(cachePath, JSON.stringify({
+        models: [
+          { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', supported_in_api: true },
+        ],
+      }), 'utf-8');
+
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = ((target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+        if (typeof target === 'string' && path.resolve(target) === path.resolve(cachePath)) {
+          readCount += 1;
+        }
+        return (origReadFileSync as (...args: unknown[]) => unknown).call(fs, target, ...rest);
+      }) as typeof fs.readFileSync;
+
+      assert.equal(listSelectableCodexModels(cachePath).length, 1);
+      assert.equal(findSelectableCodexModel('gpt-6.2-astra', cachePath)?.slug, 'gpt-6.2-astra');
+      assert.equal(listCachedCodexModels(cachePath).length, 1);
+      assert.equal(readCount, 1);
+
+      // Overwrite with additional model; stat change must invalidate cache automatically.
+      fs.writeFileSync(cachePath, JSON.stringify({
+        models: [
+          { slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', visibility: 'list', supported_in_api: true },
+          { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', supported_in_api: true },
+        ],
+      }), 'utf-8');
+
+      assert.equal(listSelectableCodexModels(cachePath).length, 2);
+      assert.equal(findSelectableCodexModel('gpt-6.3-astra', cachePath)?.slug, 'gpt-6.3-astra');
+      assert.equal(readCount, 2);
+
+      // Async warm on an already-warmed file should not re-read synchronously.
+      clearCodexModelCacheForTests();
+      const warmed = await warmCodexModelsCache(cachePath);
+      assert.equal(warmed.length, 2);
+      assert.equal(listSelectableCodexModels(cachePath).length, 2);
+      assert.equal(readCount, 2);
+    } finally {
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = origReadFileSync;
+      clearCodexModelCacheForTests();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

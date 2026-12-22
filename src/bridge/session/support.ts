@@ -654,7 +654,7 @@ export function getAvailableModelChoicesText(): string {
   if (models.length === 0) {
     return '当前没有可用模型缓存，无法展示候选；仍可发送 `/model <slug>` 直接指定模型。';
   }
-  return `可选模型：${models.map((model) => formatDisplayedModel(model.slug)).join('、')}`;
+  return `可选模型：${models.map((model) => (isCliOnlyCodexModel(model) ? `${model.slug}（仅 IM / CLI）` : model.slug)).join('、')}`;
 }
 
 export function getSelectableCodexModel(slug: string) {
