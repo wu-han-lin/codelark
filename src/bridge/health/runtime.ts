@@ -1,3 +1,4 @@
+import { clearSessionStopRequested } from '../session/stop-running-session.js';
 import type { BridgeStore } from '../../domain/audit.js';
 import type { BridgeSession } from '../../domain/session.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
@@ -17,7 +18,7 @@ import {
   shouldTrackSession,
   summarizeActiveTools,
 } from './reducer.js';
-import { getSessionActiveRuntime, getSessionCodexThreadId, getSessionClaudeSessionId, getSessionKimiSessionId, getSessionCursorSessionId, getSessionZcodeSessionId, getSessionDoubaoSessionId } from '../../domain/session-runtime.js';
+import { getSessionActiveRuntime, getSessionCodexThreadId, getSessionClaudeSessionId, getSessionKimiSessionId, getSessionCursorSessionId, getSessionZcodeSessionId, getSessionDoubaoSessionId, getSessionAgySessionId, getSessionAcpSessionId } from '../../domain/session-runtime.js';
 import type {
   SessionEndOutcome,
   SessionHealthDiagnosis,
@@ -37,6 +38,7 @@ export interface CreateSessionHealthRuntimeDeps {
   nowIso(): string;
   getProtocolSnapshot?(sessionId: string): ReturnType<CodexAppServerLifecycle['snapshot']> | undefined;
   probeThreadProcess?(threadId: string): Promise<ThreadProcessProbeResult>;
+  onInteractiveEnd?(sessionId: string): void;
 }
 
 export interface SessionHealthRuntime {
@@ -132,6 +134,7 @@ export function createSessionHealthRuntime(
   }
 
   function recordInteractiveStart(sessionId: string, detail?: string): void {
+    clearSessionStopRequested(sessionId);
     const nowIso = deps.nowIso();
     lastProgressPersistAt.set(sessionId, Date.now());
     updateSessionHealth(sessionId, {
@@ -248,6 +251,7 @@ export function createSessionHealthRuntime(
       stream_ui_consecutive_failures: undefined,
     }, { force: true });
     lastProgressPersistAt.set(sessionId, Date.now());
+    deps.onInteractiveEnd?.(sessionId);
   }
 
   function toIso(value: number | null | undefined): string | undefined {
@@ -291,7 +295,10 @@ export function createSessionHealthRuntime(
       : runtime === 'kimi' ? getSessionKimiSessionId(session)
       : runtime === 'cursor' ? getSessionCursorSessionId(session)
       : runtime === 'zcode' ? getSessionZcodeSessionId(session)
-      : runtime === 'doubao' ? getSessionDoubaoSessionId(session) : getSessionCodexThreadId(session);
+      : runtime === 'doubao' ? getSessionDoubaoSessionId(session)
+      : runtime === 'agy' ? getSessionAgySessionId(session)
+      : runtime === 'acp' ? getSessionAcpSessionId(session)
+      : getSessionCodexThreadId(session);
     if (currentThread && currentThread !== threadId) return;
     if (mirrorTurns.get(sessionId)?.threadId !== threadId) mirrorTurns.delete(sessionId);
     for (const record of records) {

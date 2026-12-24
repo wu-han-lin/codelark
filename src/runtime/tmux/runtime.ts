@@ -21,7 +21,7 @@ import {
   type CodexTuiSelectionPromptChoice,
   type CodexTuiSelectionPromptKind,
 } from '../codex/tmux-provider.js';
-import { resolveCodexCliExecutable } from '../codex/cli-executable.js';
+import { detectCodexCliVersionSync, resolveCodexCliExecutable } from '../codex/cli-executable.js';
 import { captureCodexResumeModelCheckpoint, readCodexResumeModelMismatch } from '../codex/session-index.js';
 import { setCodexTuiResumeModelWarning } from '../codex/tui-runtime-signals.js';
 import {
@@ -347,6 +347,9 @@ export function buildCodexResumeTmuxCommand(params: StartCodexResumeTmuxSessionP
   tmuxCommand: string | string[];
   launchLogPath: string;
 } {
+  const env = buildCodexTuiEnv();
+  const executable = resolveCodexCliExecutable({ env });
+  const codexVersion = detectCodexCliVersionSync(executable);
   const codexArgs = params.remoteEndpoint
     ? ['--remote', params.remoteEndpoint, ...(params.threadId ? ['resume', params.threadId] : [])]
     : buildCodexTuiArgs({
@@ -363,9 +366,7 @@ export function buildCodexResumeTmuxCommand(params: StartCodexResumeTmuxSessionP
     workingDirectory: params.workingDirectory,
     permissionMode: params.permissionMode,
     codexMode: params.codexMode,
-  }, []);
-  const env = buildCodexTuiEnv();
-  const executable = resolveCodexCliExecutable({ env });
+  }, [], { codexVersion });
   const launchLogPath = codexLaunchLogPath(params.sessionName);
   const codexCommand = buildCodexTuiShellCommand(executable, codexArgs, env, { stderrLogPath: launchLogPath });
   const tmuxCommand = buildCodexTuiTmuxCommand(executable, codexArgs, env, { stderrLogPath: launchLogPath });

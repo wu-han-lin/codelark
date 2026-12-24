@@ -48,6 +48,17 @@ export function isCodexThreadNotFoundError(error: unknown): boolean {
   return false;
 }
 
+export function isCodexServerDrainingError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 3 && current; depth += 1) {
+    if (current instanceof AppServerRpcError
+      && current.code === -32600
+      && /server is draining/i.test(current.message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 function unixSocketPath(endpoint: string): string | undefined {
   if (!endpoint.startsWith('unix://') && !endpoint.startsWith('ws+unix://')) return undefined;
   const url = new URL(endpoint);
@@ -69,6 +80,62 @@ export function appServerWebSocketUrl(endpoint: string): string {
 export function appServerCliUrl(endpoint: string): string {
   const socket = unixSocketPath(endpoint);
   return socket ? `unix://${socket}` : endpoint;
+}
+
+const SEMVER_PATTERN = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?';
+const CLI_VERSION_RE = new RegExp(`^(?:codex[^\\s]*\\s+)?v?(${SEMVER_PATTERN})$`);
+const SERVER_VERSION_RE = new RegExp(`^[^\\s/]+\\/v?(${SEMVER_PATTERN})(?:\\s|$)`);
+
+export function parseCodexCliVersion(output?: string): string | undefined {
+  const trimmed = output?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.match(CLI_VERSION_RE)?.[1];
+}
+
+export function parseCodexServerVersion(userAgent?: string): string | undefined {
+  const trimmed = userAgent?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.match(SERVER_VERSION_RE)?.[1];
+}
+
+export function compareCodexVersions(a: string, b: string): number {
+  const parse = (value: string) => value.split('-')[0]!.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function codexApiKeyAuthConfigOverride(codexVersion?: string): string {
+  if (codexVersion && compareCodexVersions(codexVersion, '0.177.0') >= 0) {
+    return 'forced_login_method="api"';
+  }
+  return 'preferred_auth_method="apikey"';
+}
+
+export async function hasActiveCodexServerTurns(endpoint: string, connectTimeoutMs = 2_000): Promise<boolean> {
+  const client = await CodexAppServerClient.connect(endpoint, { connectTimeoutMs, requestTimeoutMs: 5_000 });
+  try {
+    const loaded = await client.request<{ data?: string[] }>('thread/loaded/list');
+    const threadIds = Array.isArray(loaded?.data) ? loaded.data : [];
+    for (const threadId of threadIds) {
+      try {
+        const read = await client.request<{ thread?: { status?: { type?: string } } }>('thread/read', {
+          threadId,
+          includeTurns: false,
+        });
+        if (read?.thread?.status?.type === 'active') return true;
+      } catch {
+        // Ignore single thread read failures (e.g. thread closed concurrently).
+      }
+    }
+    return false;
+  } finally {
+    client.close();
+  }
 }
 
 /** A connection owns subscriptions, never the server process or its thread writer locks. */
@@ -122,7 +189,7 @@ export class CodexAppServerClient {
         socket.once('close', () => reject(new Error('Codex app-server closed before initialization')));
       });
       client.serverInfo = await client.request('initialize', {
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
         capabilities: { experimentalApi: true },
       }, connectTimeoutMs);
       client.send({ method: 'initialized' });

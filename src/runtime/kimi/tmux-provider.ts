@@ -632,6 +632,14 @@ export async function resolveKimiDeferredSession(params: {
       if (summary?.filePath) {
         return { sessionId: summary.sessionId, sessionFilePath: summary.filePath, cwd: summary.cwd || params.cwd };
       }
+    } else if (params.cwd) {
+      // Kimi 2.10.0+ defaults to fullscreen TUI mode, so the banner containing
+      // `Session:` may no longer be visible in capture-pane; fall back to the
+      // newly created workspace wire file on disk.
+      const latest = findLatestKimiSessionFile(params.cwd);
+      if (latest?.filePath && latest.filePath !== params.previousSessionFilePath) {
+        return { sessionId: latest.sessionId, sessionFilePath: latest.filePath, cwd: latest.cwd || params.cwd };
+      }
     }
     await sleep(DEFAULT_KIMI_POLL_INTERVAL_MS);
   }
@@ -987,9 +995,10 @@ async function waitForKimiInputReadyWithRelaunch(
 
 export function isKimiWorkspaceTrustPrompt(screenText: string): boolean {
   const normalized = normalizeKimiScreenText(screenText);
-  if (!/Trust this folder/i.test(normalized)) return false;
-  // Kimi 2.4.0 simplified the trust dialog ("Trust and continue / Exit");
-  // older versions listed MCP opt-in ("Enable project MCP servers / Don't trust").
+  if (!/Trust this (?:folder|project)/i.test(normalized)) return false;
+  // Kimi 2.4.0 simplified the trust dialog ("Trust this folder" -> "Trust and
+  // continue / Exit"), and 2.10.0 reworded the title to "Trust this project?".
+  // Older versions listed MCP opt-in ("Enable project MCP servers / Don't trust").
   // Accept any trust screen whose default action can be confirmed with Enter.
   return /Trust and continue/i.test(normalized)
     || /Enable project MCP servers/i.test(normalized);

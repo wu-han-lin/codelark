@@ -6,7 +6,9 @@ import type { StreamingCardHandle } from '../../domain/progress.js';
 
 export const ACP_HOST_PROTOCOL_VERSION = 1;
 
-export type AcpRuntimeKind = 'cursor' | 'doubao';
+export type BuiltinAcpRuntimeKind = 'cursor' | 'doubao' | 'agy';
+export type AcpRuntimeKind = string;
+export type AcpApprovalPolicy = 'prompt' | 'auto_allow';
 
 export type AcpSessionState =
   | 'starting'
@@ -40,8 +42,14 @@ export interface AcpTurnMeta {
   userText?: string;
   model?: string;
   cwd?: string;
+  acpAgentId?: string;
+  hostProfile?: string;
+  approvalPolicy?: AcpApprovalPolicy;
+  /** @deprecated Prefer approvalPolicy='auto_allow' */
   cursorForce?: boolean;
+  /** @deprecated Prefer approvalPolicy='auto_allow' */
   doubaoMode?: string;
+  extra?: Record<string, unknown>;
   card?: AcpCardCheckpoint;
 }
 
@@ -113,10 +121,14 @@ export interface AcpSessionSnapshot {
   configOptions: Array<Record<string, unknown>>;
   modes?: Record<string, unknown>;
   disposalError?: string;
+  supportsSteer?: boolean;
+  agentInfo?: Record<string, unknown>;
+  agentCapabilities?: Record<string, unknown>;
+  authMethods?: Array<Record<string, unknown>>;
 }
 
 export interface AcpHostHelloResult {
-  capabilities?: { cursorCommands?: boolean };
+  capabilities?: { cursorCommands?: boolean; genericAcp?: boolean };
   pid: number;
   protocolVersion: number;
   codeHash: string;
@@ -129,6 +141,7 @@ export interface AcpHostHelloResult {
 export interface AcpSessionEnsureParams {
   sessionKey: string;
   runtime: AcpRuntimeKind;
+  hostProfile?: string;
   bridgeSessionId: string;
   executable: string;
   args: string[];
@@ -227,6 +240,15 @@ export function makeAcpSessionKey(runtime: AcpRuntimeKind, bridgeSessionId: stri
   return `${runtime}:${bridgeSessionId}`;
 }
 
+export function hasAcpSessionCapability(caps: Record<string, unknown>, name: string): boolean {
+  if (name === 'load' && (caps.loadSession === true || caps.load_session === true)) return true;
+  return [caps.sessionCapabilities, caps.session_capabilities].some(group => {
+    if (!group || typeof group !== 'object') return false;
+    const value = (group as Record<string, unknown>)[name];
+    return value === true || Boolean(value && typeof value === 'object' && !Array.isArray(value));
+  });
+}
+
 function canonicalPath(value: string): string {
   let existing = path.resolve(value);
   const suffix: string[] = [];
@@ -243,8 +265,7 @@ function canonicalPath(value: string): string {
   }
 }
 
-/** Stable socket/pipe path per CODELARK_HOME; survives Bridge restarts. */
-export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
+export function legacyTmpAcpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
   const identity = canonicalPath(home);
   const hash = createHash('sha256')
     .update(platform === 'win32' ? identity.toLowerCase() : identity)
@@ -254,6 +275,21 @@ export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platfor
     return `\\\\.\\pipe\\codelark-acp-${hash}`;
   }
   return path.join('/tmp', `codelark-acp-${hash}`, 'host.sock');
+}
+
+/** Stable socket/pipe path per CODELARK_HOME; survives Bridge restarts and /tmp cleanups. */
+export function acpHostEndpoint(home = CODELARK_HOME, platform = process.platform): string {
+  if (platform === 'win32') {
+    return legacyTmpAcpHostEndpoint(home, platform);
+  }
+  const identity = canonicalPath(home);
+  const persistent = path.join(identity, 'runtime', 'acp-host.sock');
+  // POSIX AF_UNIX sun_path is capped at 104–108 bytes; keep the socket inside
+  // CODELARK_HOME/runtime whenever it fits, falling back to /tmp only for deep paths.
+  if (Buffer.byteLength(persistent, 'utf8') <= 96) {
+    return persistent;
+  }
+  return legacyTmpAcpHostEndpoint(home, platform);
 }
 
 export function acpHostStateFile(home = CODELARK_HOME): string {

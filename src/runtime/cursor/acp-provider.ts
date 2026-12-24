@@ -8,10 +8,19 @@ import { BRIDGE_SHUTDOWN_REASON } from '../contracts.js';
 import { cursorAcpCommandNotice, isCursorControlPrompt, prepareCursorAcpPrompt } from './acp-commands.js';
 import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
-import { assertCursorAcpRestrictiveResume, cursorAcpSessionStorePath } from './acp-session-policy.js';
+import { consumeSseEvents } from '../sse-stream-decoder.js';
+import { CURSOR_ACP_AUTH_FAILURE, cursorLoginManager } from './login.js';
+import { clearCursorParentSessionEnv } from './environment.js';
+import {
+  assertCursorAcpRestrictiveResume,
+  cursorAcpSessionStorePath,
+  hasCursorAcpSessionStore,
+  migrateLegacyCursorCliSessionToAcp,
+} from './acp-session-policy.js';
 import { readCursorNativeTodos } from './cli-store.js';
 import { CursorAcpClient, resolveCursorAcpExecutable, type CursorAcpClientOptions, type CursorAcpMessage } from './acp-client.js';
 import {
+  AcpHostTransportError,
   getSharedAcpHostClient,
   peekSharedAcpHostClient,
   tryConnectExistingAcpHost,
@@ -23,6 +32,13 @@ import {
   type AcpTurnSnapshot,
 } from '../acp/host-protocol.js';
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
+import {
+  buildAcpCompletedPatchInput,
+  buildAcpInitialToolInput,
+  extractAcpToolOutput,
+  mapAcpToolName,
+} from '../acp/tool-mapper.js';
+import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 
 type Connection = Pick<CursorAcpClient, 'request' | 'notify' | 'respond' | 'reject' | 'onMessage' | 'onDisconnect' | 'connected'> & { close(): void | Promise<void> };
 export interface CursorAcpProviderOptions {
@@ -49,7 +65,11 @@ const hostedCursorAppliedEffort = new Map<string, string>();
 const hostedCursorForce = new Map<string, boolean>();
 
 function isCursorAuthOrPlanError(message: string): boolean {
-  return /\[unauthenticated\]|authentication required|not logged in|login required|upgrade your plan to continue/i.test(message);
+  return CURSOR_ACP_AUTH_FAILURE.test(message) || /upgrade your plan to continue/i.test(message);
+}
+
+function standaloneAuthFailure(text: string): string | undefined {
+  return /^please sign in to continue\.?$/i.test(text.trim()) ? 'Please sign in to continue' : undefined;
 }
 
 function isStandalonePlanLimitText(text: string): boolean {
@@ -96,6 +116,7 @@ function readCursorAuthStamp(env?: NodeJS.ProcessEnv): string {
 // followed by end_turn. Interpret only that native envelope, never arbitrary
 // answer text or tool output containing an error example.
 function nativeErrorChunk(text: string): string | undefined {
+  if (/^\n\nPlease sign in to continue\.?$/i.test(text)) return 'Please sign in to continue';
   return /^\n\nError: ((?:(?:RetriableError|ConnectError|Error):|\[unauthenticated\])[^\r\n]+)$/.exec(text)?.[1];
 }
 
@@ -121,9 +142,10 @@ interface Session {
   todos: Map<string, { content: string; status: TaskProgressInfo['status'] | 'cancelled' }>;
   disposalError?: Error;
   client?: Connection;
+  supportsSteer?: boolean;
   ready: Promise<void>;
 }
-interface Turn { cancel(): Promise<void>; done: Promise<void> }
+interface Turn { cancel(): Promise<void>; done: Promise<void>; waitingForLogin?: boolean }
 const sessions = new Map<string, Session>();
 const turns = new Map<string, Turn>();
 
@@ -131,6 +153,22 @@ function record(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
+function isCursorAcpSessionNotFoundError(
+  error: unknown,
+  sessionId: string,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  if (!sessionId || hasCursorAcpSessionStore(sessionId, env)) return false;
+  const code = record(error).code;
+  if (code !== -32602) return false;
+  const dataMessage = typeof record(record(error).data).message === 'string'
+    ? String(record(record(error).data).message)
+    : '';
+  const text = `${errorMessage(error)}\n${dataMessage}`;
+  return text.includes(`Session "${sessionId}" not found`)
+    || /Session "[^"]+" not found/i.test(text);
+}
 
 function todoStatus(value: unknown): TaskProgressInfo['status'] | 'cancelled' {
   if (value === 'completed' || value === 3) return 'completed';
@@ -180,8 +218,122 @@ export async function interruptCursorAcpSession(sessionId: string): Promise<bool
   }
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host) return false;
-  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('cursor', sessionId) }).catch(() => ({ cancelled: false }));
+  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('cursor', sessionId) });
   return res.cancelled;
+}
+
+export async function syncCursorAcpForce(sessionId: string, force: boolean): Promise<'active' | 'idle' | 'offline'> {
+  const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+  if (!host) return 'offline';
+  const sessionKey = makeAcpSessionKey('cursor', sessionId);
+  const state = await host.getSessionStatus(sessionKey);
+  if (!state?.connected || !state.nativeSessionId) return 'offline';
+  if (state.activeTurnId) {
+    if (!force) return 'offline';
+    await host.updateTurnMeta(state.activeTurnId, { metaPatch: { cursorForce: true } });
+    const turn = await host.getTurn(state.activeTurnId);
+    for (const req of turn?.pendingRequests || []) {
+      if (req.method !== 'session/request_permission') continue;
+      const choices = Array.isArray(req.params.options) ? req.params.options : [];
+      const allow = choices.find((choice: any) => choice.kind === 'allow_always')
+        || choices.find((choice: any) => choice.kind === 'allow_once')
+        || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+      await host.respondTurnRequest({
+        turnId: state.activeTurnId,
+        requestId: req.requestId,
+        result: allow
+          ? { outcome: { outcome: 'selected', optionId: (allow as any).optionId } }
+          : { outcome: { outcome: 'cancelled' } },
+      });
+    }
+    return 'active';
+  }
+  return 'idle';
+}
+
+/** False means nothing was submitted. An uncertain RPC must never be retried as a new prompt. */
+export async function steerCursorAcpSession(sessionId: string, text: string, messageId: string): Promise<boolean> {
+  const hash = createHash('sha256').update(sessionId).update('\0').update(messageId).digest('hex');
+  const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+  let response: Record<string, any>;
+  try {
+    const session = sessionFor(sessionId);
+    if (session?.client?.connected) {
+      if (!session.supportsSteer) return false;
+      response = await session.client.request('_codelark/steer', { sessionId: session.nativeId, id, text }, 15_000);
+    } else {
+      const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+      if (!host) return false;
+      const sessionKey = makeAcpSessionKey('cursor', sessionId);
+      const state = await host.getSessionStatus(sessionKey);
+      if (!state?.nativeSessionId || !state.supportsSteer || !['ready', 'running', 'waiting_permission'].includes(state.state)) return false;
+      response = record((await host.sessionRpc({ sessionKey, method: '_codelark/steer',
+        params: { sessionId: state.nativeSessionId, id, text }, timeoutMs: 15_000 })).result);
+    }
+  } catch (error) {
+    if (record(error).code === -32601) return false;
+    throw new Error(`Cursor 追加消息的投递状态尚未确认，未中断原轮或自动重发：${errorMessage(error)}`);
+  }
+  if (response.status === 'unavailable') return false;
+  if (['submitted', 'queued', 'delivered', 'queuedForNextTurn'].includes(response.status)) return true;
+  throw new Error(`Cursor 未确认接收追加消息（${response.status || 'unknown'}），未自动重发。`);
+}
+
+function createCursorSteerTracker(emit: (type: string, data: unknown) => void) {
+  const shown = new Set<string>();
+  const unsent = new Map<string, string>();
+  const deferredCancelled = new Map<string, string>();
+  return {
+    handle(update: Record<string, any>): boolean {
+      if (update.sessionUpdate !== 'codelark_steer_update') return false;
+      if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
+      if (['queued', 'delivered'].includes(update.state)) {
+        unsent.delete(update.id);
+        deferredCancelled.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        emit('status', { reasoning: update.state === 'delivered' ? 'Cursor 已接收追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待 Cursor 接收。' });
+      } else if (update.state === 'queuedForNextTurn') {
+        deferredCancelled.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        unsent.set(update.id, update.text);
+        emit('status', { reasoning: 'Cursor 当前轮次已接近结束，追加指令将在本轮结束后自动接续执行。' });
+      } else if (update.state === 'cancelled') {
+        unsent.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        deferredCancelled.set(update.id, update.text);
+      } else if (['rejected', 'unconfirmed'].includes(update.state)) {
+        unsent.delete(update.id);
+        deferredCancelled.delete(update.id);
+        emit('history_item', { type: 'markdown', role: 'system',
+          content: `追加指令${update.state === 'rejected' ? '被 Cursor 拒绝' : '尚未确认送达'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
+      }
+      return true;
+    },
+    consumeForContinuation(): string | undefined {
+      const items = [...unsent.values(), ...deferredCancelled.values()];
+      if (!items.length) return undefined;
+      unsent.clear();
+      deferredCancelled.clear();
+      return items.join('\n\n');
+    },
+    flushUnstarted(reason: string): void {
+      for (const text of [...deferredCancelled.values(), ...unsent.values()]) {
+        emit('history_item', { type: 'markdown', role: 'system',
+          content: `追加指令${reason}，未自动重发：\n\n${formatUserPromptForDisplay(text)}` });
+      }
+      unsent.clear();
+      deferredCancelled.clear();
+    },
+  };
 }
 
 export async function closeCursorAcpSession(sessionId: string): Promise<void> {
@@ -195,7 +347,7 @@ export async function closeCursorAcpSession(sessionId: string): Promise<void> {
       await disposeSession(session);
       forget(session);
     }
-  }
+  } else if (turns.has(sessionId)) await interruptCursorAcpSession(sessionId);
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (host) {
     await host.closeSession(makeAcpSessionKey('cursor', sessionId)).catch(() => {});
@@ -203,6 +355,7 @@ export async function closeCursorAcpSession(sessionId: string): Promise<void> {
 }
 
 export function getCursorAcpSessionActivity(sessionId: string): 'idle' | 'active' | 'unknown' {
+  if (turns.get(sessionId)?.waitingForLogin) return 'active';
   const host = peekSharedAcpHostClient();
   const hosted = host?.getCachedSession(makeAcpSessionKey('cursor', sessionId));
   if (hosted) {
@@ -217,13 +370,14 @@ export function getCursorAcpSessionActivity(sessionId: string): 'idle' | 'active
 }
 
 export async function closeAllCursorAcpSessions(): Promise<void> {
-  await Promise.all([...sessions.keys()].map(closeCursorAcpSession));
+  await Promise.all([...new Set([...sessions.keys(), ...turns.keys()])].map(closeCursorAcpSession));
 }
 
 /** Detach bridge-local state during bridge shutdown without killing persistent hosted ACP sessions. */
 export async function detachCursorAcpHostSessions(): Promise<void> {
   hostedCursorAppliedEffort.clear();
   hostedCursorForce.clear();
+  await Promise.all([...turns.entries()].filter(([, turn]) => turn.waitingForLogin).map(([id]) => interruptCursorAcpSession(id)));
   await Promise.all([...sessions.keys()].map(async (sessionId) => {
     const session = sessionFor(sessionId);
     if (!session) return;
@@ -335,9 +489,10 @@ async function prepareSession(params: StreamChatParams, options: CursorAcpProvid
     });
     try {
       const initialized = await client.request<Record<string, unknown>>('initialize', {
-        protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.6.0' },
+        protocolVersion: 1, clientInfo: { name: 'codelark', version: '0.7.0' },
         clientCapabilities: { _meta: { parameterizedModelPicker: true } },
       });
+      session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
       if (params.cursorSessionId && record(initialized.agentCapabilities).loadSession !== true) {
         throw new Error('此 Cursor ACP 版本不能恢复会话，未创建替代会话或重发输入。');
       }
@@ -362,86 +517,21 @@ async function prepareSession(params: StreamChatParams, options: CursorAcpProvid
 }
 
 function toolName(update: Record<string, any>): string {
-  return ({ execute: 'Shell', read: 'Read', edit: 'apply_patch', delete: 'apply_patch', search: 'Search', fetch: 'WebFetch' } as Record<string, string>)[update.kind]
-    || update.title || 'Cursor Tool';
-}
-
-function textLines(text: string): string[] {
-  if (!text) return [];
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines;
-}
-
-function patchDiffLines(beforeText: string, afterText: string): string[] {
-  if (beforeText === afterText) return [];
-  const before = textLines(beforeText), after = textLines(afterText);
-  let prefix = 0, suffix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
-  while (suffix < before.length - prefix && suffix < after.length - prefix
-    && before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++;
-  // A trailing newline change still needs a visible replacement of the last line.
-  if (prefix === before.length && prefix === after.length) prefix = Math.max(0, prefix - 1);
-  const start = Math.max(0, prefix - 3), tail = Math.min(3, suffix);
-  const removed = before.slice(prefix, before.length - suffix).map(line => `-${line}`);
-  const added = after.slice(prefix, after.length - suffix).map(line => `+${line}`);
-  if (removed.length && !suffix && beforeText && !beforeText.endsWith('\n')) removed.push('\\ No newline at end of file');
-  if (added.length && !suffix && afterText && !afterText.endsWith('\n')) added.push('\\ No newline at end of file');
-  return [
-    `@@ -${start + 1},${before.length - suffix + tail - start} +${start + 1},${after.length - suffix + tail - start} @@`,
-    ...before.slice(start, prefix).map(line => ` ${line}`), ...removed, ...added,
-    ...before.slice(before.length - suffix, before.length - suffix + tail).map(line => ` ${line}`),
-  ];
+  return mapAcpToolName(update, 'Cursor Tool');
 }
 
 function completedPatchInput(update: Record<string, any>, kind: string | undefined, cwd: string): { patch: string; workdir: string } | undefined {
-  const diffs = (Array.isArray(update.content) ? update.content : []).map(record).filter(block =>
-    block.type === 'diff' && typeof block.path === 'string' && typeof block.newText === 'string'
-    && (block.oldText === null || typeof block.oldText === 'string'));
-  if (!diffs.length) return undefined;
-  const lines = ['*** Begin Patch'];
-  for (const diff of diffs) {
-    const action = kind === 'delete' ? 'Delete' : diff.oldText === null ? 'Add' : 'Update';
-    lines.push(`*** ${action} File: ${diff.path}`);
-    if (action === 'Update') lines.push(...patchDiffLines(diff.oldText, diff.newText));
-    // Cursor 2026.11.17 uses DeleteSuccess.deletedFile (the path) as oldText,
-    // dropping prevContent. A path placeholder is not deleted file content.
-    else if (!(action === 'Delete' && diff.oldText === diff.path)) {
-      lines.push(...textLines(action === 'Delete' ? diff.oldText || '' : diff.newText).map(line => `${action === 'Delete' ? '-' : '+'}${line}`));
-    }
-  }
-  lines.push('*** End Patch');
-  return { patch: lines.join('\n'), workdir: cwd };
+  return buildAcpCompletedPatchInput(update, kind, cwd);
 }
 
 function initialToolInput(update: Record<string, any>, cwd: string): unknown {
   const input = record(update.rawInput);
   if (!['edit', 'delete'].includes(update.kind) || typeof input.path !== 'string') return update.rawInput ?? {};
-  return { ...input, patch: `*** Begin Patch\n*** ${update.kind === 'delete' ? 'Delete' : 'Update'} File: ${input.path}\n*** End Patch`, workdir: cwd };
+  return buildAcpInitialToolInput(update, cwd);
 }
 
 function toolOutput(update: Record<string, any>, name: string): string {
-  const content = Array.isArray(update.content) ? update.content.map((item: unknown) => {
-    const block = record(item);
-    return block.type === 'content' ? record(block.content).text || '' : block.type === 'diff' ? block.newText || '' : '';
-  }).filter(Boolean).join('\n') : '';
-  const raw = record(update.rawOutput);
-  if (name === 'Shell' && (typeof raw.stdout === 'string' || typeof raw.stderr === 'string' || Number.isInteger(raw.exitCode))) {
-    // Use the process envelope already understood by the shared Shell renderer.
-    // Native ACP's camelCase exitCode would otherwise disappear inside raw JSON.
-    const output = [raw.stdout, raw.stderr].filter(value => typeof value === 'string' && value.length > 0).join('\n') || content;
-    return `${Number.isInteger(raw.exitCode) ? `Process exited with code ${raw.exitCode}\n` : ''}Output:\n${output}`;
-  }
-  if (content) return content;
-  // Native Read wraps the actual file body in {content}. Match the existing
-  // Cursor desktop path: keep visible text and its real newlines, not a JSON
-  // string whose quotes/backslashes/newlines get escaped again by card JSON.
-  for (const key of ['output', 'content', 'markdown', 'text']) {
-    if (typeof raw[key] === 'string') return raw[key];
-  }
-  // Grep/Glob currently send only counts and truncation metadata through ACP.
-  // Preserve exactly what the agent retained; do not invent or re-read results.
-  return typeof update.rawOutput === 'string' ? update.rawOutput : update.rawOutput === undefined ? '' : JSON.stringify(update.rawOutput, null, 2);
+  return extractAcpToolOutput(update, name);
 }
 
 /** Direct ACP owns the turn until prompt's terminal response, including cancellation. */
@@ -449,6 +539,77 @@ export class CursorAcpProvider implements LLMProvider {
   constructor(private pendingPerms?: PendingPermissions, private options: CursorAcpProviderOptions = {}) {}
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
+    const abort = params.abortController || new AbortController();
+    let canceled = false;
+    let settled!: () => void;
+    const done = new Promise<void>(resolve => { settled = resolve; });
+    const provider = this;
+    return new ReadableStream<string>({
+      async start(controller) {
+        const emit = (type: string, data: unknown) => { if (!canceled) controller.enqueue(sseEvent(type, data)); };
+        let nativeId = params.cursorSessionId;
+        let accepted = false;
+        let attemptParams = { ...params, abortController: abort, onInputAccepted: () => {
+          if (!accepted) { accepted = true; params.onInputAccepted?.(); }
+        } };
+        try {
+          for (let recovery = 0; ; recovery++) {
+            const terminal: Array<{ type: string; data: string }> = [];
+            let failure = '';
+            let result: Record<string, any> = {};
+            await consumeSseEvents(provider.streamAttempt(attemptParams), event => {
+              if (event.type === 'error') failure = event.data;
+              if (event.type === 'result' || event.type === 'status') {
+                const data = JSON.parse(event.data);
+                if (data.session_id) nativeId = data.session_id;
+                if (event.type === 'result') result = data;
+              }
+              if (['error', 'result', 'done'].includes(event.type)) terminal.push(event);
+              else emit(event.type, event.data);
+            });
+            if (recovery || result.outcome !== 'failed' || !CURSOR_ACP_AUTH_FAILURE.test(failure) || abort.signal.aborted) {
+              for (const event of terminal) emit(event.type, event.data);
+              return;
+            }
+            // Both transports have now settled and disposed the failed executor.
+            // Authentication owns only the gap between attempts, never a live prompt.
+            let finished!: () => void;
+            const loginTurn: Turn = { waitingForLogin: true, cancel: async () => { abort.abort(); },
+              done: new Promise<void>(resolve => { finished = resolve; }) };
+            turns.set(params.sessionId, loginTurn);
+            const notice = (content: string) => emit('history_item', { type: 'markdown', role: 'system', content });
+            try {
+              params.onRuntimeStatusChange?.('waiting');
+              notice('Cursor 登录已失效，正在发起官方登录。授权后会恢复原会话继续；停止按钮可取消等待。');
+              await cursorLoginManager.wait(provider.options.executable || resolveCursorAcpExecutable(), url => {
+                notice(`Cursor 登录已失效：[点击登录 Cursor](${url})。完成网页授权后会自动继续；停止按钮可取消等待。`);
+              }, abort.signal, clearCursorParentSessionEnv({ ...process.env, ...provider.options.env }, provider.options.env));
+              abort.signal.throwIfAborted();
+              if (result.hosted_turn_id) {
+                const host = provider.options.hostClient || peekSharedAcpHostClient();
+                await host?.ackTurn(result.hosted_turn_id);
+              }
+              notice('Cursor 登录完成，正在恢复原会话。');
+            } finally {
+              if (turns.get(params.sessionId) === loginTurn) turns.delete(params.sessionId);
+              finished();
+            }
+            attemptParams = { ...attemptParams, cursorSessionId: nativeId, reattachAcpTurnId: undefined,
+              // An accepted input is already in native history. Continue it once;
+              // never replay its original tool-producing instruction.
+              prompt: accepted ? '登录已恢复。请继续本会话中尚未完成的任务，先核对已保存的进度和工具结果，不要重复已完成的操作。' : params.prompt };
+          }
+        } catch (error) {
+          if (!abort.signal.aborted) emit('error', errorMessage(error));
+          emit('result', { ...(nativeId ? { session_id: nativeId } : {}), outcome: abort.signal.aborted ? 'aborted' : 'failed' });
+          emit('done', '');
+        } finally { if (!canceled) controller.close(); settled(); }
+      },
+      async cancel() { canceled = true; abort.abort(); await done; },
+    });
+  }
+
+  private streamAttempt(params: StreamChatParams): ReadableStream<string> {
     const commandNotice = cursorAcpCommandNotice(params.prompt);
     if (commandNotice) return new ReadableStream({ start(controller) {
       controller.enqueue(sseEvent('error', commandNotice));
@@ -466,6 +627,7 @@ export class CursorAcpProvider implements LLMProvider {
     return new ReadableStream<string>({
       async start(controller) {
         const emit = (type: string, data: unknown) => { if (!readerCanceled) controller.enqueue(sseEvent(type, data)); };
+        const steerTracker = createCursorSteerTracker(emit);
         if (turns.has(params.sessionId)) {
           emit('error', 'Cursor ACP 上一轮尚未确认结束，请等待中断确认后再提交。'); emit('done', ''); controller.close(); return;
         }
@@ -536,7 +698,25 @@ export class CursorAcpProvider implements LLMProvider {
         try {
           if (params.abortController?.signal.aborted) interrupted = true;
           if (interrupted) return;
-          session = await prepareSession(params, options);
+          try {
+            session = await prepareSession(params, options);
+          } catch (error) {
+            if (!params.cursorSessionId || params.cursorForce === false || !isCursorAcpSessionNotFoundError(error, params.cursorSessionId, options.env)) {
+              throw error;
+            }
+            const cwd = path.resolve(params.workingDirectory || process.cwd());
+            const migrated = migrateLegacyCursorCliSessionToAcp(params.cursorSessionId, cwd, options.env);
+            if (migrated.migrated) {
+              session = await prepareSession(params, options);
+            } else {
+              emit('history_item', {
+                type: 'markdown',
+                role: 'system',
+                content: `原 Cursor ACP 会话（${params.cursorSessionId}）的本地会话库已不存在，已自动新建 Cursor 会话继续执行。`,
+              });
+              session = await prepareSession({ ...params, cursorSessionId: undefined }, options);
+            }
+          }
           const client = session.client!;
           emit('status', { session_id: session.nativeId, cwd: session.cwd });
           if (params.cursorReasoningEffort) {
@@ -581,8 +761,17 @@ export class CursorAcpProvider implements LLMProvider {
             }
             if (message.method === 'session/request_permission') {
               markAccepted();
-              const resolution = await waitPermission(message, false);
               const choices = Array.isArray(payload.options) ? payload.options : [];
+              if (params.cursorForce === true) {
+                const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
+                  || choices.find((choice: any) => choice.kind === 'allow_once')
+                  || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+                client.respond(message.id, interrupted || !autoAllow
+                  ? { outcome: { outcome: 'cancelled' } }
+                  : { outcome: { outcome: 'selected', optionId: autoAllow.optionId } });
+                return;
+              }
+              const resolution = await waitPermission(message, false);
               const option = choices.find((choice: any) => choice.kind === (resolution.behavior === 'allow' ? 'allow_once' : 'reject_once'));
               client.respond(message.id, interrupted || !option ? { outcome: { outcome: 'cancelled' } }
                 : { outcome: { outcome: 'selected', optionId: option.optionId } });
@@ -632,6 +821,7 @@ export class CursorAcpProvider implements LLMProvider {
             const payload = record(message.params);
             if (!acceptingUpdates || message.method !== 'session/update' || payload.sessionId !== session!.nativeId) return;
             const update = record(payload.update);
+            if (steerTracker.handle(update)) { needsTextBoundary = true; return; }
             if (update.sessionUpdate === 'codelark_goal_update') {
               needsTextBoundary = true;
               emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });
@@ -712,6 +902,7 @@ export class CursorAcpProvider implements LLMProvider {
             promptPromise = undefined;
             if (interrupted) break;
             failure ||= nativeFailure;
+            if (!failure && tools.size === 0) failure = standaloneAuthFailure(turnTextSample);
             if (!failure && tools.size === 0 && isStandalonePlanLimitText(turnTextSample)) {
               failure = PLAN_LIMIT_FAILURE_MESSAGE;
             }
@@ -720,7 +911,10 @@ export class CursorAcpProvider implements LLMProvider {
               // disconnected executor, or the user's cancellation.
               const retryKind = retryableError(failure);
               if (!retryKind || retries >= RETRY_LIMIT || !client.connected
-                || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) throw new Error(failure);
+                || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) {
+                steerTracker.flushUnstarted('因上一轮执行失败未能接续');
+                throw new Error(failure);
+              }
               retries++;
               // ACP only exposes the native diagnostic string, without Retry-After.
               // Capacity/quota failures need slower, bounded attempts, not a tight loop.
@@ -734,19 +928,36 @@ export class CursorAcpProvider implements LLMProvider {
               });
               retryWake = undefined;
               if (interrupted) break;
-              prompt = RETRY_PROMPT;
+              const unsent = steerTracker.consumeForContinuation();
+              prompt = unsent
+                ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                : RETRY_PROMPT;
               continue;
             }
             stopReason = typeof result?.stopReason === 'string' ? result.stopReason : 'unknown';
             if (continuationText && !interrupted) {
-              prompt = continuationText; continuationText = undefined; tools.clear();
+              const unsent = steerTracker.consumeForContinuation();
+              prompt = unsent ? `${continuationText}\n\n${unsent}` : continuationText;
+              continuationText = undefined; tools.clear();
               emittedTextInTurn = false; needsTextBoundary = false; turnTextSample = '';
               emit('status', { reasoning: '自由文本回答已保留，正在作为新消息继续原任务。' });
               continue;
             }
+            const unsent = stopReason === 'end_turn' ? steerTracker.consumeForContinuation() : undefined;
+            if (unsent && !interrupted) {
+              prompt = unsent; tools.clear();
+              emittedTextInTurn = false; needsTextBoundary = false; turnTextSample = '';
+              emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+              continue;
+            }
             break;
           }
-          if (interrupted) stopReason = 'cancelled';
+          if (interrupted) {
+            stopReason = 'cancelled';
+            steerTracker.flushUnstarted('已取消');
+          } else if (stopReason !== 'end_turn') {
+            steerTracker.flushUnstarted('因上一轮未正常结束未能接续');
+          }
           if (stopReason !== 'cancelled') markAccepted();
           if (!['end_turn', 'cancelled'].includes(stopReason)) emit('error', `Cursor ACP 本轮未正常完成：${stopReason}`);
           emit('result', { session_id: session.nativeId, outcome: stopReason === 'cancelled' ? 'aborted' : stopReason === 'end_turn' ? 'completed' : 'failed', stop_reason: stopReason });
@@ -779,7 +990,7 @@ export class CursorAcpProvider implements LLMProvider {
     const pendingPerms = this.pendingPerms;
     const options = this.options;
     let activeHost: AcpHostClient | undefined;
-    let activeTurnId: string | undefined;
+    let activeTurnId: string | undefined = params.reattachAcpTurnId;
 
     return new ReadableStream<string>({
       async start(controller) {
@@ -795,6 +1006,7 @@ export class CursorAcpProvider implements LLMProvider {
         };
 
         let accepted = false;
+        let nativeSessionId: string | undefined = params.cursorSessionId;
         const markAccepted = () => {
           if (accepted) return;
           accepted = true;
@@ -816,7 +1028,7 @@ export class CursorAcpProvider implements LLMProvider {
           const host = options.hostClient || (params.reattachAcpTurnId
             ? await tryConnectExistingAcpHost()
             : await getSharedAcpHostClient());
-          if (!host) throw new Error('待续接的 Cursor ACP 后台暂时无法连接。');
+          if (!host) throw new AcpHostTransportError('待续接的 Cursor ACP 后台暂时无法连接。');
           activeHost = host;
           if (!params.reattachAcpTurnId && isCursorControlPrompt(params.prompt)
             && !(await host.hello()).capabilities?.cursorCommands) {
@@ -830,7 +1042,6 @@ export class CursorAcpProvider implements LLMProvider {
           const todoHolder = { todos } as unknown as Session;
 
           let currentTurn: AcpTurnSnapshot;
-          let nativeSessionId: string | undefined = params.cursorSessionId;
           let effectiveCwd = cwd;
 
           if (params.reattachAcpTurnId) {
@@ -859,43 +1070,65 @@ export class CursorAcpProvider implements LLMProvider {
             }
             const clearedReasoningOverride = Boolean(hostedCursorAppliedEffort.get(params.sessionId) && !requestedEffort);
             const authStamp = readCursorAuthStamp(options.env);
-            const fingerprint = JSON.stringify({
-              cwd,
-              nativeId: params.cursorSessionId || '',
-              force: params.cursorForce === true,
-              model: model || '',
-              authStamp,
-              ...(clearedReasoningOverride ? { resetAt: Date.now() } : {}),
-            });
-            const ensured = await host.ensureSession({
+            const buildEnsureParams = (targetNativeId: string | undefined) => ({
               sessionKey,
-              runtime: 'cursor',
+              runtime: 'cursor' as const,
               bridgeSessionId: params.sessionId,
               executable: options.executable || resolveCursorAcpExecutable(),
               args: [...(options.args || []), ...(model ? ['--model', model] : []), ...(params.cursorForce === true ? ['--force'] : []), 'acp'],
               cwd,
-              env: options.env as Record<string, string | undefined> | undefined,
+              env: {
+                ...(options.env as Record<string, string | undefined> | undefined),
+                NO_OPEN_BROWSER: options.env?.NO_OPEN_BROWSER ?? '1',
+              },
               requestTimeoutMs: options.requestTimeoutMs,
               label: 'Cursor ACP',
-              fingerprint,
+              fingerprint: JSON.stringify({
+                cwd,
+                nativeId: targetNativeId || '',
+                force: params.cursorForce === true,
+                model: model || '',
+                authStamp,
+                ...(clearedReasoningOverride ? { resetAt: Date.now() } : {}),
+              }),
               initializeParams: {
                 protocolVersion: 1,
-                clientInfo: { name: 'codelark', version: '0.6.0' },
+                clientInfo: { name: 'codelark', version: '0.7.0' },
                 clientCapabilities: { _meta: { parameterizedModelPicker: true } },
               },
               authenticateParams: { methodId: 'cursor_login' },
-              nativeSessionId: params.cursorSessionId,
+              nativeSessionId: targetNativeId,
               requireLoadCapability: true,
               loadUnsupportedMessage: '此 Cursor ACP 版本不能恢复会话，未创建替代会话或重发输入。',
               duplicateNativeMessage: '这个 Cursor ACP 会话已有执行者，未启动第二个进程。',
               missingNativeIdMessage: 'Cursor ACP 未返回原生会话 ID。',
             });
+            let ensured;
+            try {
+              ensured = await host.ensureSession(buildEnsureParams(params.cursorSessionId));
+            } catch (error) {
+              if (!params.cursorSessionId || params.cursorForce === false || !isCursorAcpSessionNotFoundError(error, params.cursorSessionId, options.env)) {
+                throw error;
+              }
+              const migrated = migrateLegacyCursorCliSessionToAcp(params.cursorSessionId, cwd, options.env);
+              if (migrated.migrated) {
+                ensured = await host.ensureSession(buildEnsureParams(params.cursorSessionId));
+              } else {
+                emit('history_item', {
+                  type: 'markdown',
+                  role: 'system',
+                  content: `原 Cursor ACP 会话（${params.cursorSessionId}）的本地会话库已不存在，已自动新建 Cursor 会话继续执行。`,
+                });
+                nativeSessionId = undefined;
+                ensured = await host.ensureSession(buildEnsureParams(undefined));
+              }
+            }
             hostedCursorForce.set(params.sessionId, params.cursorForce === true);
             if (clearedReasoningOverride) hostedCursorAppliedEffort.delete(params.sessionId);
 
             let configOptions = ensured.session.configOptions as Array<Record<string, any>>;
             nativeSessionId = ensured.session.nativeSessionId;
-            if (!ensured.reused && params.cursorSessionId) {
+            if (!ensured.reused && params.cursorSessionId && nativeSessionId === params.cursorSessionId) {
               const savedTodos = readCursorNativeTodos(cursorAcpSessionStorePath(params.cursorSessionId, options.env));
               if (savedTodos) updateTodos(todoHolder, savedTodos, false);
             }
@@ -953,6 +1186,7 @@ export class CursorAcpProvider implements LLMProvider {
 
           let retries = 0;
           let continuationText: string | undefined;
+          const steerTracker = createCursorSteerTracker(emit);
 
           for (;;) {
             activeTurnId = currentTurn.turnId;
@@ -996,6 +1230,7 @@ export class CursorAcpProvider implements LLMProvider {
               cancelTimeoutMs: options.cancelTimeoutMs,
               onSessionUpdate: (payload) => {
                 const update = record(payload.update);
+                if (steerTracker.handle(update)) { needsTextBoundary = true; return; }
                 if (update.sessionUpdate === 'codelark_goal_update') {
                   needsTextBoundary = true;
                   emit('status', { reasoning: update.continuing ? '目标尚未完成，Cursor 正在自动继续。' : ({ 2: 'Cursor 目标已暂停。', 3: 'Cursor 目标已完成。', 4: 'Cursor 目标已清除。' } as Record<number, string>)[Number(record(update.goal).status)] || 'Cursor 目标已停止。' });
@@ -1065,9 +1300,23 @@ export class CursorAcpProvider implements LLMProvider {
                 const payload = record(req.params);
                 if (req.method === 'session/request_permission') {
                   markAccepted();
+                  const choices = Array.isArray(payload.options) ? payload.options : [];
+                  const liveTurn = await host.getTurn(currentTurn.turnId).catch(() => null);
+                  if (liveTurn?.meta.cursorForce === true || params.cursorForce === true) {
+                    const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
+                      || choices.find((choice: any) => choice.kind === 'allow_once')
+                      || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
+                    await host.respondTurnRequest({
+                      turnId: currentTurn.turnId,
+                      requestId: req.requestId,
+                      result: autoAllow
+                        ? { outcome: { outcome: 'selected', optionId: autoAllow.optionId } }
+                        : { outcome: { outcome: 'cancelled' } },
+                    });
+                    return;
+                  }
                   const resolution = await waitPermission(req, false);
                   if (params.abortController?.signal.reason === BRIDGE_SHUTDOWN_REASON) return;
-                  const choices = Array.isArray(payload.options) ? payload.options : [];
                   const option = choices.find((choice: any) => choice.kind === (resolution.behavior === 'allow' ? 'allow_once' : 'reject_once'));
                   await host.respondTurnRequest({
                     turnId: currentTurn.turnId,
@@ -1145,14 +1394,15 @@ export class CursorAcpProvider implements LLMProvider {
             }
 
             if (continuationText && !params.abortController?.signal.aborted) {
-              const nextPrompt = continuationText;
+              const unsent = steerTracker.consumeForContinuation();
+              const nextPrompt = unsent ? `${continuationText}\n\n${unsent}` : continuationText;
               continuationText = undefined;
               await host.ackTurn(currentTurn.turnId).catch(() => {});
               emit('status', { reasoning: '自由文本回答已保留，正在作为新消息继续原任务。' });
               const started = await host.startTurn({
                 sessionKey,
                 prompt: [{ type: 'text', text: nextPrompt }],
-                meta: currentTurn.meta,
+                meta: unsent ? { ...currentTurn.meta, userText: nextPrompt } : currentTurn.meta,
               });
               currentTurn = started.turn;
               continue;
@@ -1165,7 +1415,8 @@ export class CursorAcpProvider implements LLMProvider {
               && isStandalonePlanLimitText(turnTextSample)
               ? PLAN_LIMIT_FAILURE_MESSAGE
               : undefined;
-            const failure = outcome.error || nativeFailure || planLimitFailure;
+            const failure = outcome.error || nativeFailure || planLimitFailure
+              || (outcome.status === 'completed' && tools.size === 0 ? standaloneAuthFailure(turnTextSample) : undefined);
             if (failure && outcome.status !== 'aborted') {
               const retryKind = retryableError(failure);
               const sessionStatus = await host.getSessionStatus(sessionKey).catch(() => null);
@@ -1189,21 +1440,27 @@ export class CursorAcpProvider implements LLMProvider {
                   params.abortController?.signal.addEventListener('abort', wake, { once: true });
                 });
                 if (params.abortController?.signal.aborted) {
+                  steerTracker.flushUnstarted('已取消');
                   emit('result', { ...(nativeSessionId ? { session_id: nativeSessionId } : {}), outcome: 'aborted', stop_reason: 'cancelled' });
                   return;
                 }
+                const unsent = steerTracker.consumeForContinuation();
+                const retryPrompt = unsent
+                  ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                  : RETRY_PROMPT;
                 const started = await host.startTurn({
                   sessionKey,
-                  prompt: [{ type: 'text', text: RETRY_PROMPT }],
-                  meta: currentTurn.meta,
+                  prompt: [{ type: 'text', text: retryPrompt }],
+                  meta: unsent ? { ...currentTurn.meta, userText: unsent } : currentTurn.meta,
                 });
                 currentTurn = started.turn;
                 continue;
               }
+              steerTracker.flushUnstarted('因上一轮执行失败未能接续');
               if (isCursorAuthOrPlanError(failure)) {
                 hostedCursorAppliedEffort.delete(params.sessionId);
                 hostedCursorForce.delete(params.sessionId);
-                await host.closeSession(sessionKey).catch(() => {});
+                await host.closeSession(sessionKey);
               }
               emit('error', failure);
               emit('result', {
@@ -1213,6 +1470,23 @@ export class CursorAcpProvider implements LLMProvider {
                 hosted_turn_id: currentTurn.turnId,
               });
               return;
+            }
+
+            if (outcome.status === 'completed' && !params.abortController?.signal.aborted) {
+              const unsent = steerTracker.consumeForContinuation();
+              if (unsent) {
+                await host.ackTurn(currentTurn.turnId).catch(() => {});
+                emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+                const started = await host.startTurn({
+                  sessionKey,
+                  prompt: [{ type: 'text', text: unsent }],
+                  meta: { ...currentTurn.meta, userText: unsent },
+                });
+                currentTurn = started.turn;
+                continue;
+              }
+            } else {
+              steerTracker.flushUnstarted(outcome.status === 'aborted' || params.abortController?.signal.aborted ? '已取消' : '因上一轮未正常结束未能接续');
             }
 
             if (outcome.status !== 'aborted') markAccepted();
@@ -1225,9 +1499,13 @@ export class CursorAcpProvider implements LLMProvider {
             return;
           }
         } catch (error) {
+          if (activeTurnId && error instanceof AcpHostTransportError) {
+            emit('result', { detached: true, hosted_turn_id: activeTurnId });
+            return;
+          }
           emit('error', errorMessage(error));
           emit('result', {
-            ...(params.cursorSessionId ? { session_id: params.cursorSessionId } : {}),
+            ...(nativeSessionId ? { session_id: nativeSessionId } : {}),
             outcome: 'failed',
             ...(activeTurnId ? { hosted_turn_id: activeTurnId } : {}),
           });

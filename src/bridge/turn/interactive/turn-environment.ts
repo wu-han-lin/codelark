@@ -80,7 +80,7 @@ export interface StaleTaskCompletionNoticePorts {
   resolveDisplayInfo?: ResolveInteractiveTurnDisplayInfo;
 }
 
-const SYNTHETIC_BINDING_PREFIXES = ['every:', 'then:'] as const;
+const SYNTHETIC_BINDING_PREFIXES = ['every:', 'then:', 'loop:'] as const;
 
 const STREAM_DEFAULTS: Record<string, InteractiveStreamConfig> = {
   default: { intervalMs: 1000, minDeltaChars: 30, maxChars: 4000 },
@@ -185,7 +185,13 @@ export function buildInteractiveStreamCardMetadata(
         threadId: display.threadId || fallback.threadId,
         executionProvider: display.executionProvider || fallback.executionProvider,
         creatorKind: display.creatorKind || fallback.creatorKind,
-        source: display.runtime === 'cursor' || display.runtime === 'zcode' || display.runtime === 'doubao' ? 'direct' : 'sdk',
+        source: display.runtime === 'cursor'
+          || display.runtime === 'zcode'
+          || display.runtime === 'doubao'
+          || display.runtime === 'agy'
+          || display.runtime === 'acp'
+          ? 'direct'
+          : 'sdk',
       }),
     ],
   };

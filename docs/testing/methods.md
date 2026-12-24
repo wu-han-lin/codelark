@@ -1,5 +1,7 @@
 # 测试方法与语义分层
 
+共享开发机上可用 `CODELARK_TEST_WORKERS=4 npm test` 限制同时运行的测试组数量；必须为正整数。真实 CLI 测试仍先独占执行，其他组随后按此并行度运行。该设置不跳过测试、不改变用例超时，也不限制原生 CLI 的 CPU affinity；默认并行度保持按 `os.availableParallelism()` 决定。容器暴露的 CPU 数可能大于实际配额，遇到资源争用时优先限制测试组数量。
+
 本文说明当前测试体系应该怎样使用，以及 `src/__tests__` 下的测试如何按验证目标理解。测试已经按 owner 和验证强度分层，不再使用旧的平铺 `src/__tests__/*.test.ts` 结构。
 
 当前测试目录已经按 `src/bridge`、`src/channels`、`src/runtime`、`src/operator-ui` 等源码 owner 组织，并按纯逻辑、本地 workflow、本地 mock app E2E、本地真实进程 E2E 和真实飞书 E2E 分层。本文作为测试入口和验证语义说明。
@@ -47,6 +49,8 @@ KIMI_CODE_HOME="$tmp/kimi-home" \
 node --test --import tsx --test-timeout=15000 src/__tests__/e2e/mock-app/bridge/command/bridge-command-e2e.test.ts
 rm -rf "$tmp"
 ```
+
+Setup wizard 的外层测试预算必须覆盖其子进程：两次各15秒的环境探测共35秒，60秒脚本共65秒，显式开启的600秒交互脚本共605秒，包含清理余量。`t.signal` 传给子进程，测试取消时停止执行，不能让全局15秒默认预算先取消外层、子进程仍继续运行。子进程原有上限和功能断言保持独立。
 
 Setup wizard / lark-cli 真实本地 E2E 不访问飞书 OpenAPI，也不触碰真实 `~/.lark-cli` 或 `~/.codelark`。示例：
 

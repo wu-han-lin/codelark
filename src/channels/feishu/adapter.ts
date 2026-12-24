@@ -57,7 +57,7 @@ import {
 } from './site.js';
 import { fetchFeishuBotIdentity, readFeishuAppCreator, buildFeishuChatOpenLink } from './bot-identity.js';
 import groupAuthorizationImageDataUrl from './assets/group-authorization-image.js';
-import { FeishuCardMath, findMarkdownFormulas, findMarkdownMathTables, formulaInlineMarkdown, renderedElementHasFormula } from './math.js';
+import { FeishuCardMath, findMarkdownFormulas, findMarkdownMathTables, formulaInlineMarkdown, mathTableNeedsImage, renderedElementHasFormula } from './math.js';
 import {
   BaseChannelAdapter,
   registerAdapterFactory,
@@ -140,6 +140,8 @@ const GROUP_AUTHORIZATION_IMAGE_FILE_NAME = 'codelark-group-authorization.png';
 /** State for an active CardKit v2 streaming card. */
 interface FeishuCardState {
   conciseEvicted?: Set<string>;
+  /** Fence late streaming writes once terminal delivery owns the last page. */
+  terminalWriteStarted?: boolean;
   /** Hold remote writes until the durable turn's history has been reconstructed. */
   restoringHistory?: boolean;
   chatId: string;
@@ -1375,7 +1377,7 @@ function countFeishuCardComponents(value: unknown): number {
   const record = value as Record<string, unknown>;
   let count = typeof record.tag === 'string' && record.tag.trim() ? 1 : 0;
   if (record.tag === 'markdown' && typeof record.content === 'string') {
-    const tables = findMarkdownMathTables(record.content);
+    const tables = findMarkdownMathTables(record.content).filter(mathTableNeedsImage);
     const formulas = findMarkdownFormulas(record.content).filter(formula => formulaInlineMarkdown(formula) === null
       && !tables.some(table => formula.start >= table.start && formula.end <= table.end)).length;
     if (formulas || tables.length) count += 3 * (formulas + tables.length) + 2; // Each table becomes one image, not one image per cell formula.
@@ -2581,6 +2583,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private botIds = new Set<string>();
   /** Track last incoming message ID per chat for replying with streaming cards. */
   private lastIncomingMessageId = new Map<string, string>();
+  /** Track last bot outbound message ID per chat for urgent notifications. */
+  private lastOutboundMessageIdByChat = new Map<string, string>();
   /** Background Typing reaction additions, awaited only by the outbound cleanup worker. */
   private cloudDocumentTypingReactionAdds = new Map<string, Promise<boolean>>();
   /** Active streaming card state per stream key. */
@@ -3281,6 +3285,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     // Clear state
     this.seenMessageIds.clear();
     this.lastIncomingMessageId.clear();
+    this.lastOutboundMessageIdByChat.clear();
 
     console.log('[feishu-adapter] Stopped');
   }
@@ -3861,12 +3866,22 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   onMessageEnd(chatId: string, streamKey?: string): void {
     if (this.isCloudDocumentChatId(chatId)) return;
-    this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId));
-    // Clean up any orphaned card state (normally cleaned by finalizeCard)
-    this.cleanupCard(chatId, streamKey);
     const key = this.resolveStreamKey(chatId, streamKey);
-    this.streamReplyTargets.delete(key);
-    this.streamReplyChanges.delete(key);
+    const state = this.activeCards.get(key);
+    const target = this.streamReplyTargets.get(key);
+    const cleanup = () => {
+      this.toolDetailsSignatures.delete(toolDetailsId(this.channelType, chatId, streamKey?.trim() || chatId));
+      // A background finalizer still owns its card and may create continuation
+      // pages. Never release that state just because the model turn has ended.
+      if (this.activeCards.get(key) === state) this.cleanupCard(chatId, key);
+      if (this.streamReplyTargets.get(key) === target) {
+        this.streamReplyTargets.delete(key);
+        this.streamReplyChanges.delete(key);
+      }
+    };
+    const finalizing = this.cardFinalizePromises.get(key);
+    if (finalizing) void finalizing.then(cleanup, cleanup);
+    else cleanup();
   }
 
   // ── Card Action Handler ─────────────────────────────────────
@@ -4479,7 +4494,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   private enqueueCardFlush(streamKey: string): void {
     const state = this.activeCards.get(streamKey);
-    if (!state || state.closingStream || state.restoringHistory) return;
+    if (!state || state.closingStream || state.restoringHistory || state.terminalWriteStarted) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
@@ -4509,7 +4524,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private scheduleCardFlush(streamKey: string): void {
     if (this.runtimeHandoffInProgress) return;
     const state = this.activeCards.get(streamKey);
-    if (!state || state.closingStream || state.restoringHistory) return;
+    if (!state || state.closingStream || state.restoringHistory || state.terminalWriteStarted) return;
     if (state.flushInFlight || state.backgroundFlushInFlight) {
       this.markCardFlushQueued(state);
       return;
@@ -5173,7 +5188,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   private async flushCardUpdate(streamKey: string): Promise<void> {
     const state = this.activeCards.get(streamKey);
-    if (!state || state.restoringHistory || !this.restClient) return;
+    if (!state || state.restoringHistory || state.terminalWriteStarted || !this.restClient) return;
     const cardkit = (this.restClient as any).cardkit?.v1;
     if (!cardkit?.cardElement?.content) return;
 
@@ -5371,6 +5386,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
             return action;
           }));
           const batchStartedAt = Date.now();
+          if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return;
           const result = await this.withFeishuRequestTimeout(streamKey, `card.batchUpdate:${batchableUpdates.map((item) => item.elementId).join(',')}`, () => cardkit.card.batchUpdate({
             path: { card_id: cardId },
             data: {
@@ -5427,14 +5443,18 @@ export class FeishuAdapter extends BaseChannelAdapter {
           const previousJson = Object.values(state.renderedHistoryElementJson).find(json => json.includes(`"${update.elementId}"`));
           const replaceMathElement = findMarkdownFormulas(update.content || '').length > 0
             || (previousJson && renderedElementHasFormula(JSON.parse(previousJson), update.elementId));
+          // Rendering is local work. Start the API timeout only when the
+          // payload is ready, so a slow image cannot launch overlapping retries.
+          const element = replaceMathElement ? JSON.stringify(await this.cardMath.element({ tag: 'markdown',
+            element_id: update.elementId, content: update.content || '', text_align: 'left', text_size: 'normal' })) : undefined;
+          if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return;
           const backgroundPromise = this.dispatchFeishuRequestInBackground(
             streamKey,
             `cardElement.${replaceMathElement ? 'update' : 'content'}:${update.elementId}`,
-            async () => replaceMathElement
+            () => replaceMathElement
               ? cardkit.cardElement.update({
                 path: { card_id: cardId, element_id: update.elementId },
-                data: { element: JSON.stringify(await this.cardMath.element({ tag: 'markdown',
-                  element_id: update.elementId, content: update.content || '', text_align: 'left', text_size: 'normal' })), sequence },
+                data: { element, sequence },
               })
               : cardkit.cardElement.content({
                 path: { card_id: cardId, element_id: update.elementId },
@@ -5519,12 +5539,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.create || !update.element) {
             throw new Error('cardElement.create is unavailable');
           }
-          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.create:${update.elementId}`, async () => cardkit.cardElement.create({
+          const elements = await this.cardMath.json(JSON.stringify([update.element]));
+          if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return;
+          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.create:${update.elementId}`, () => cardkit.cardElement.create({
             path: { card_id: cardId },
             data: {
               type: 'append',
               ...(update.targetElementId ? { target_element_id: update.targetElementId } : {}),
-              elements: await this.cardMath.json(JSON.stringify([update.element])),
+              elements,
               sequence: state.sequence,
             },
           }));
@@ -5533,10 +5555,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!cardkit.cardElement?.patch || !update.partialElement) {
             throw new Error('cardElement.patch is unavailable');
           }
-          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.patch:${update.elementId}`, async () => cardkit.cardElement.patch({
+          const partialElement = await this.cardMath.json(JSON.stringify(update.partialElement));
+          if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return;
+          const result = await this.withFeishuRequestTimeout(streamKey, `cardElement.patch:${update.elementId}`, () => cardkit.cardElement.patch({
             path: { card_id: cardId, element_id: update.elementId },
             data: {
-              partial_element: await this.cardMath.json(JSON.stringify(update.partialElement)),
+              partial_element: partialElement,
               sequence: state.sequence,
             },
           }));
@@ -5771,6 +5795,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       // 公式出站转换会增加真实字节数。关闭流式模式前验证最终页，
       // 超限时缩小同一分页器的预算，再排空剩余页，不能只写完成状态。
       for (;;) {
+        state.terminalWriteStarted = false;
         historyDrained = false;
         // 批量恢复可能仍有多页。逐页确认发送，最后才写终态；失败从未完成页恢复。
         while (state.historyDriven) {
@@ -5788,6 +5813,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
             || (state.shadowRevision === previousRevision && !state.renderedPageHasMore))) return false;
         }
         historyDrained = true;
+        state.terminalWriteStarted = true;
 
         // 先构造并检查最终卡，避免关闭流式模式后才发现超限。
         const statusLabels: Record<string, string> = {
@@ -6103,6 +6129,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
           console.warn('[feishu-adapter] Card finalization failed; allowing structured recovery:', error instanceof Error ? error.message : error);
           return false;
         })
+        // Recovery belongs to the same delivery operation, even after the
+        // foreground budget expires. Keep its history snapshot until it settles.
+        .then(ok => ok || this.recoverStructuredStream(chatId, cardKey, status, responseText))
         .finally(() => {
           if (this.cardFinalizePromises.get(cardKey) === trackedPromise) {
             this.cardFinalizePromises.delete(cardKey);
@@ -6324,6 +6353,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       );
       if (state.streamingModeExpired) (render.body.config as Record<string, unknown>).streaming_mode = false;
       const refreshCardJson = await this.cardMath.json(JSON.stringify(render.body));
+      if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return false;
       const payloadBytes = Buffer.byteLength(refreshCardJson, 'utf8');
       recordFeishuCardPayloadPerf(state.perf, payloadBytes, render.componentCount);
       console.log('[feishu-adapter] Streaming card full refresh payload:', {
@@ -6818,10 +6848,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
       });
     }
     if (await this.finalizeActiveCardWithoutBlocking(chatId, status, responseText, cardKey)) {
-      this.pendingCardCreateStates.delete(cardKey);
       const finalizing = this.cardFinalizePromises.get(cardKey);
-      if (finalizing) void finalizing.then(ok => { if (ok) releaseReplyTarget(); });
-      else releaseReplyTarget();
+      const release = (ok: boolean) => {
+        if (ok) {
+          this.pendingCardCreateStates.delete(cardKey);
+          releaseReplyTarget();
+        }
+      };
+      if (finalizing) void finalizing.then(release, () => {});
+      else release(true);
       return true;
     }
     const recovered = await this.recoverStructuredStream(chatId, cardKey, status, responseText);
@@ -7029,6 +7064,128 @@ export class FeishuAdapter extends BaseChannelAdapter {
       return { ok: true, messageId };
     } catch (err) {
       return { ok: false, messageId, error: err instanceof Error ? err.message : 'Unpin message failed' };
+    }
+  }
+
+  override getLatestOutboundMessageId(chatId: string): string | null {
+    const tracked = this.lastOutboundMessageIdByChat.get(chatId);
+    if (tracked) return tracked;
+    let fallback: string | null = null;
+    for (const card of this.activeCards.values()) {
+      if (card.chatId === chatId && card.messageId) {
+        fallback = card.messageId;
+      }
+    }
+    return fallback;
+  }
+
+  override async resolveUrgentUserIds(chatId: string): Promise<string[]> {
+    const config = this.customerServiceConfig();
+    const configuredUsers = (config.allowedUsers || []).map((id) => id.trim()).filter(Boolean);
+    if (configuredUsers.length > 0) return Array.from(new Set(configuredUsers));
+
+    const controlUsers = (config.customerServiceControlUsers || []).map((id) => id.trim()).filter(Boolean);
+    if (controlUsers.length > 0) return Array.from(new Set(controlUsers));
+
+    if (!this.botCreatorOpenId && this.restClient?.application?.application?.get && Date.now() >= this.botCreatorRetryAt) {
+      this.botCreatorRetryAt = Date.now() + 60_000;
+      try {
+        const payload = await this.withFeishuRequestTimeout(this.channelType, 'application.get:creator-for-urgent', async () => {
+          const result = await this.restClient!.application.application.get({
+            path: { app_id: 'me' },
+            params: { lang: 'zh_cn', user_id_type: 'open_id' },
+          });
+          return { code: result.code, data: { app: { app_id: result.data?.app?.app_id, creator_id: result.data?.app?.creator_id } } };
+        }, 10_000);
+        this.botCreatorOpenId = readFeishuAppCreator(payload, this.appId);
+      } catch { /* best effort */ }
+    }
+    if (this.botCreatorOpenId) return [this.botCreatorOpenId];
+
+    const physicalChatId = parseTopicConversationId(chatId)?.chatId || chatId;
+    if (this.restClient?.im?.chat?.get && physicalChatId.startsWith('oc_')) {
+      try {
+        const res = await this.withFeishuRequestTimeout<{ code?: number; data?: { owner_id?: string } }>(
+          chatId,
+          'im.chat.get:urgent-owner',
+          () => this.restClient!.im.chat.get({
+            path: { chat_id: physicalChatId },
+            params: { user_id_type: 'open_id' },
+          }),
+          10_000,
+        );
+        const ownerId = typeof res?.data?.owner_id === 'string' ? res.data.owner_id.trim() : '';
+        if (ownerId) return [ownerId];
+      } catch { /* best effort */ }
+    }
+    return [];
+  }
+
+  private urgentPermissionAuthUrl(): string {
+    const appId = this.appId || this.botOpenId || '';
+    const host = this.site === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+    return appId
+      ? `${host}/app/${encodeURIComponent(appId)}/auth?q=im%3Amessage.urgent&op_from=openapi&token_type=tenant`
+      : `${host}/app/`;
+  }
+
+  override async urgentMessage(chatId: string, messageId: string, userIds: string[]): Promise<SendResult> {
+    const urgentApi = (this.restClient as any)?.im?.message?.urgentApp;
+    if (!urgentApi) {
+      return { ok: false, messageId, error: 'Feishu urgentApp API is not available' };
+    }
+    const cleanUserIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (!messageId.trim()) {
+      return { ok: false, error: '加急失败：缺少目标消息 ID (message_id)。' };
+    }
+    if (cleanUserIds.length === 0) {
+      return { ok: false, messageId, error: '加急失败：缺少接收人 open_id。' };
+    }
+    try {
+      const res = await this.withFeishuRequestTimeout<{
+        code?: number;
+        msg?: string;
+        data?: { invalid_user_id_list?: string[] };
+      }>(chatId, 'im.message.urgentApp', () => urgentApi({
+        path: { message_id: messageId },
+        params: { user_id_type: 'open_id' },
+        data: { user_id_list: cleanUserIds },
+      }));
+      const apiError = feishuApiErrorFromResponse(res, 'im.message.urgentApp');
+      if (apiError) {
+        const code = feishuErrorCode(res);
+        const summary = feishuErrorSummary(res, apiError.message);
+        if (code === 99991672) {
+          return {
+            ok: false,
+            messageId,
+            error: `飞书应用缺少加急权限 im:message.urgent（code=99991672）。请开通并发布版本：${this.urgentPermissionAuthUrl()}；原始错误：${summary}`,
+          };
+        }
+        return { ok: false, messageId, error: summary };
+      }
+      const invalidUsers = Array.isArray(res?.data?.invalid_user_id_list)
+        ? res.data.invalid_user_id_list.filter(Boolean)
+        : [];
+      if (invalidUsers.length >= cleanUserIds.length) {
+        return {
+          ok: false,
+          messageId,
+          error: `飞书加急未送达：接收人不在当前会话或 ID 无效（invalid_user_id_list: ${invalidUsers.join(', ')}）`,
+        };
+      }
+      return { ok: true, messageId };
+    } catch (err) {
+      const code = feishuErrorCode(err);
+      const summary = feishuErrorSummary(err, 'Urgent message failed');
+      if (code === 99991672) {
+        return {
+          ok: false,
+          messageId,
+          error: `飞书应用缺少加急权限 im:message.urgent（code=99991672）。请开通并发布版本：${this.urgentPermissionAuthUrl()}；原始错误：${summary}`,
+        };
+      }
+      return { ok: false, messageId, error: summary };
     }
   }
 
@@ -7474,16 +7631,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
     const topic = parseTopicConversationId(chatId);
     const targetMessageId = topic?.rootMessageId || replyToMessageId;
     const data = { msg_type: msgType, content, ...(uuid ? { uuid } : {}) };
-    if (targetMessageId) {
-      return this.withFeishuRequestTimeout(chatId, `im.message.reply:${msgType}`, () => this.restClient!.im.message.reply({
-        path: { message_id: targetMessageId },
-        data: { ...data, ...(topic || (replyInThread ?? this.isThreadReplyChat(chatId)) ? { reply_in_thread: true } : {}) },
-      }));
+    const res = targetMessageId
+      ? await this.withFeishuRequestTimeout(chatId, `im.message.reply:${msgType}`, () => this.restClient!.im.message.reply({
+          path: { message_id: targetMessageId },
+          data: { ...data, ...(topic || (replyInThread ?? this.isThreadReplyChat(chatId)) ? { reply_in_thread: true } : {}) },
+        }))
+      : await this.withFeishuRequestTimeout(chatId, `im.message.create:${msgType}`, () => this.restClient!.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: { ...data, receive_id: chatId },
+        }));
+    const sentMessageId = (res as { data?: { message_id?: unknown } } | undefined)?.data?.message_id;
+    if (typeof sentMessageId === 'string' && sentMessageId.trim()) {
+      this.lastOutboundMessageIdByChat.set(chatId, sentMessageId.trim());
     }
-    return this.withFeishuRequestTimeout(chatId, `im.message.create:${msgType}`, () => this.restClient!.im.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { ...data, receive_id: chatId },
-    }));
+    return res;
   }
 
   private async sendStructuredMessage(

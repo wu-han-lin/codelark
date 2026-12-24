@@ -56,7 +56,7 @@ const RETIRED_SESSION_FIELDS = [
   'threadId',
 ];
 
-const RUNTIME_KEYS = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao'] as const;
+const RUNTIME_KEYS = ['codex', 'claude', 'kimi', 'cursor', 'zcode', 'doubao', 'agy', 'acp'] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -147,17 +147,23 @@ function ensureNestedContainer(parent: Record<string, unknown>, key: string): Re
   return parent[key] as Record<string, unknown>;
 }
 
-function normalizeRuntimeBridgeSessionIds(value: unknown): Record<string, string> {
+function normalizeRuntimeBridgeSessionIds(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {};
-  const result: Record<string, string> = {};
-  const codex = typeof value.codex === 'string' && value.codex.trim() ? value.codex.trim() : '';
-  const claude = typeof value.claude === 'string' && value.claude.trim() ? value.claude.trim() : '';
-  const kimi = typeof value.kimi === 'string' && value.kimi.trim() ? value.kimi.trim() : '';
-  const cursor = typeof value.cursor === 'string' && value.cursor.trim() ? value.cursor.trim() : '';
-  if (codex) result.codex = codex;
-  if (claude) result.claude = claude;
-  if (kimi) result.kimi = kimi;
-  if (cursor) result.cursor = cursor;
+  const result: Record<string, unknown> = {};
+  for (const runtime of RUNTIME_KEYS) {
+    if (runtime === 'acp') continue;
+    const id = readString(value, runtime);
+    if (id) result[runtime] = id;
+  }
+  if (isRecord(value.acpAgents)) {
+    const acpAgents: Record<string, string> = {};
+    for (const [agentId, sessionId] of Object.entries(value.acpAgents)) {
+      if (typeof sessionId === 'string' && sessionId.trim()) {
+        acpAgents[agentId] = sessionId.trim();
+      }
+    }
+    if (Object.keys(acpAgents).length > 0) result.acpAgents = acpAgents;
+  }
   return result;
 }
 
@@ -189,13 +195,7 @@ function migrateSessions(
   for (const [key, value] of Object.entries(sessions)) {
     if (!isRecord(value)) continue;
     const runtime = ensureRuntimeContainer(value);
-    const activeRuntime = runtime.activeRuntime === 'claude'
-      ? 'claude'
-      : runtime.activeRuntime === 'kimi'
-        ? 'kimi'
-        : runtime.activeRuntime === 'cursor'
-          ? 'cursor'
-          : 'codex';
+    const activeRuntime = RUNTIME_KEYS.find(runtimeKey => runtimeKey === runtime.activeRuntime) || 'codex';
     const activeRuntimeState = ensureNestedContainer(runtime, activeRuntime);
     const codex = activeRuntime === 'codex' ? activeRuntimeState : {};
     const claude = activeRuntime === 'claude' ? activeRuntimeState : {};
@@ -269,15 +269,10 @@ function migrateChannelChats(
     const bridgeSessionId = readString(value, 'bridgeSessionId');
     if (!bridgeSessionId) continue;
     const session = isRecord(sessions[bridgeSessionId]) ? sessions[bridgeSessionId] as Record<string, unknown> : null;
-    const runtime = isRecord(session?.runtime) && session?.runtime.activeRuntime === 'claude'
-      ? 'claude'
-      : isRecord(session?.runtime) && session?.runtime.activeRuntime === 'kimi'
-        ? 'kimi'
-        : isRecord(session?.runtime) && session?.runtime.activeRuntime === 'cursor'
-          ? 'cursor'
-        : 'codex';
+    const sessionRuntime = isRecord(session?.runtime) ? session.runtime.activeRuntime : undefined;
+    const runtime = RUNTIME_KEYS.find(runtimeKey => runtimeKey === sessionRuntime) || 'codex';
     const runtimeBridgeSessionIds = normalizeRuntimeBridgeSessionIds(value.runtimeBridgeSessionIds);
-    if (!runtimeBridgeSessionIds[runtime]) {
+    if (runtime !== 'acp' && !runtimeBridgeSessionIds[runtime]) {
       runtimeBridgeSessionIds[runtime] = bridgeSessionId;
       value.runtimeBridgeSessionIds = runtimeBridgeSessionIds;
       migratedChannelRuntimeBindings += 1;

@@ -84,7 +84,7 @@ Codex 保留 `startCodexResumeTmuxSession` 和 `waitForCodexResumeTmuxReady` 作
 
 当用户把当前 Codex runtime 切到 `/provider tmux` 时，`src/bridge/command/provider-settings.ts` 先从 `BridgeSession.runtime.codex.threadId` 或 binding 推导已有 Codex thread。若没有 thread，会通过 `bootstrapCodexThreadLocally` 本地预创建 Codex thread，并把结果写回 `BridgeSession`。
 
-旧适配器先通过短命 stdio app-server 的 `config/read` 获取有效 `model_provider`（由 CLI 解析用户和项目配置），再用相同 provider 创建 bootstrap `exec`。占位请求只临时覆盖该 provider 的 base URL 为 loopback；内建 OpenAI 使用 `openai_base_url`。参数不写入用户配置，也不传给恢复后的 TUI。Codex 0.166 会拒绝 bootstrap 与恢复 provider 不一致的线程；无法读取有效配置时直接失败，不猜测 provider，也不发送占位请求到真实模型。两个短命子进程均在继续前完成关闭和输出管道清理。
+旧适配器先通过短命 stdio app-server 的 `config/read` 获取有效 `model_provider`（由 CLI 解析用户和项目配置），再用相同 provider 创建 bootstrap `exec`。占位请求只临时覆盖该 provider 的 base URL 为 loopback；内建 OpenAI 使用 `openai_base_url`。参数不写入用户配置，也不传给恢复后的 TUI。Codex 0.166 会拒绝 bootstrap 与恢复 provider 不一致的线程；无法读取有效配置时直接失败，不猜测 provider，也不发送占位请求到真实模型。两个短命子进程均在继续前完成关闭和输出管道清理。 `exec` 的 `thread.started` 只表示身份已分配，必须等同一 thread 的 JSONL 含有效 `session_meta` 后才交接；两步共用现有15秒启动截止时间，不另设2秒文件可见性窗口。超时会区分未收到身份与会话文件未就绪，并取消后续查找、完成子进程清理。
 
 完成 thread 解析后，`codexTmuxSessionName(threadId)` 生成 `codex_<threadId>`，`startCodexResumeTmuxSession` 用 `codex resume <threadId>` 启动 TUI。启动参数来自 `resolveSessionRuntimeConfig`，包括 model、sandbox、network、reasoning effort、mode 和 skipGitRepoCheck。
 
@@ -128,13 +128,13 @@ app-server 的工具输出可能远大于飞书卡片实际能展示的内容，
 
 `app-server-local.ts` 使用当前安装的普通 `codex app-server --listen`，不调用要求 managed standalone 安装的 `app-server daemon start`，不替用户安装或复制二进制。各平台的 npm 入口解析到同一安装自带的原生 Codex（包括 Windows 的 `codex.exe`），避免只持有命令或 Node 包装层的句柄。私有启动保留 `CODELARK_CODEX_BASE_URL` 与 `CODELARK_CODEX_API_KEY > CODEX_API_KEY > OPENAI_API_KEY` 的既有优先级。原生 app-server 不自动读取环境中的登录 key；有显式 key 时，私有子进程使用官方 `cli_auth_credentials_store="ephemeral"`，核对有效配置后通过 `account/login/start` 注入内存认证。密钥不放进命令参数，不写入或替换用户的 `auth.json`；已有服务复用不修改其认证。没有显式 key 时沿用原有 Codex 登录配置。
 
-地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1:40000–48999` 端口，避开默认动态端口及其系统保留范围（49152–65535）；自定义系统保留或地址冲突仍明确报错。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。已有但不可连接、且没有本进程创建证据的 Unix socket 不会被删除或替换；确定的端口冲突也不会改选另一个地址。
+地址由规范化的 `CODELARK_HOME` 哈希确定；目录尚不存在时先解析最近存在父路径的 realpath，再拼接未创建的后缀，确保 macOS `/tmp` 与 symlink 父目录不会使创建前后的地址改变。Unix 使用 `/tmp/codelark-codex-<hash>/rpc.sock`，目录属于当前用户且权限为 `0700`；Windows 使用确定的 `127.0.0.1:40000–48999` 端口，避开默认动态端口及其系统保留范围（49152–65535）；自定义系统保留或地址冲突仍明确报错。准备时先以 `initialize` 核对 `CODEX_HOME`，再查询 `thread/loaded/list`；同地址已有兼容后端就连接它。地址已被其他程序或不同 `CODEX_HOME` 使用、握手/鉴权/协议失败均直接报错。重启后已有但不可连接的私有 Unix socket，由当前 UID 所有的固定 `0700` 目录确定归属：再次确认无监听者且入口 dev/ino 未变后自动回收并在原地址启动。Codex 管理的符号链接仅回收发布入口，绝不删除目标 socket；普通文件、异常链接、权限错误和协议失败保持原样并报错。确定的端口冲突不会改选另一个地址。
 
 本机版本升级的已验证范围与 legacy TUI 未通过项见 [Codex CLI 兼容性验收](../testing/codex-cli-compatibility.md)。
 
 Codex 0.163.0 在 Unix 上可将 `--listen` 指定路径发布为指向原生管理 socket 的符号链接。协议与 `CODEX_HOME` 校验成功后，CodeLark 同时接受普通 socket 和目标确为 socket 的符号链接；记录的是入口自身的类型、dev/ino。子进程退出后的清理仅删除未被替换且已无监听者的入口，不跟随链接删除 Codex 管理的目标。
 
-同一 Bridge 内的并发准备复用一个 Promise，多个聊天共用一个后端。没有新增 PID 文件、进程出生时间检查、磁盘锁或独立守护。只有真正启动进程的一方持有其 `ChildProcess`；`closeCodexAppServerSessions()` 会同步发出关闭请求，并返回可等待进程退出的 Promise。其他进程复用的后端、显式外部服务和 Desktop LaunchAgent 不归该关闭操作管理。manager.stop 等待该关闭 Promise，再结束 Bridge。私有后端跟随 Bridge；Bridge 意外退出可能遗留可用服务，下次只按同地址协议核对并复用，不扫描 PID 或猜测归属。若本进程持有的后端异常退出，仅允许清理本次成功启动后记录、dev/ino 未变、且已无监听者的自有 socket。若路径被替换，或是跨 Bridge 重启留下且无法确认归属的残留，保持原样并报错。
+同一 Bridge 内的并发准备复用一个 Promise，多个聊天共用一个后端。没有新增 PID 文件、进程出生时间检查、磁盘锁或独立守护。只有真正启动进程的一方持有其 `ChildProcess`；`closeCodexAppServerSessions()` 会同步发出关闭请求，并返回可等待进程退出的 Promise。其他进程复用的后端、显式外部服务和 Desktop LaunchAgent 不归该关闭操作管理。manager.stop 等待该关闭 Promise，再结束 Bridge。私有后端跟随 Bridge；Bridge 意外退出可能遗留可用服务，下次只按同地址协议核对并复用，不扫描 PID 或猜测归属。若本进程持有的后端异常退出，仅允许清理本次成功启动后记录、dev/ino 未变、且已无监听者的自有 socket。跨 Bridge 重启时以私有目录为持久所有权边界恢复失效入口，保留原 thread ID；路径被普通文件或非 socket 目标替换时仍拒绝处理。
 
 `/clear`、`/new` 继承本实例的确定性 endpoint 时，新 session 即使尚无 registry 记录，也保留 private 归属。已保存的私有后端绑定保留相同 endpoint 与 threadId；服务正常关闭后可在原地址启动并 resume，不更换 writer 或重复提交旧输入。`CODELARK_CODEX_APP_SERVER=0` 关闭未绑定新线程的自动启用，供显式选择旧路径和 legacy 测试使用；已有 pinned 线程或显式 endpoint 不能借此退回旧适配器。只有 CLI 明确报告无 `app-server` 子命令，或有效 app-server 帮助明确不含 `--listen` 时，新线程才允许兼容回退；启动错误不能当作“不支持”。
 
@@ -158,7 +158,7 @@ Codex 0.163.0 在 Unix 上可将 `--listen` 指定路径发布为指向原生管
 
 后台订阅只恢复已有的原生线程，包括 registry 已持久保存、但 BridgeSession 尚未写回 threadId 的绑定。`/clear` 和 `/new` 继承 endpoint 只表示选择了后端，不能因此创建空线程；第一条真实输入或显式 `/p tmux` 才负责创建。尚未创建线程的空会话不需要请求后端停止。原生 Codex 可能不持久保存零输入的预热线程，因此不能用后台创建空线程来代替订阅恢复。
 
-消息发给协议执行适配器，由 thread/start 或 thread/resume 确认线程，再用 turn/start 提交；活动轮次上的明确追加用 turn/steer 并携带 expectedTurnId。/stop 使用 turn/interrupt，目标必须为当前服务器确认的 turnId。普通消息与 direct provider 共用 turn 配置转换，后续修改模型、sandbox、approvalPolicy、工作目录会传给下一次 turn/start；remote resume 不能再传本地权限覆盖参数。
+消息发给协议执行适配器，由 thread/start 或 thread/resume 确认线程，再用 turn/start 提交；活动轮次上的明确追加用 turn/steer 并携带 expectedTurnId。/stop 使用 turn/interrupt，目标必须为当前服务器确认的 turnId；若后端断连、处于 draining 或无法确认中断，`/stop` 仍会无条件清理本地任务与阻塞状态，不报错失败也不阻塞 `/runtime` 切换。当私有 app-server 返回 `-32600: Server is draining` 或发送 `serverShuttingDown` 时，lifecycle 会主动断开旧连接并回收卡在 draining 的私有后端（含旧 Bridge 遗留的孤儿私有进程）后重建连接。普通消息与 direct provider 共用 turn 配置转换，后续修改模型、sandbox、approvalPolicy、工作目录会传给下一次 turn/start；remote resume 不能再传本地权限覆盖参数。
 
 通知转换为既有 BridgeMirrorRecord，复用现有卡片、投递重试和 TurnCoordinator。协议线程只允许这一份事件源决定进度和终态，不能再由 JSONL 与抓屏平行生成结束事件。其他 runtime 与旧 Codex 继续使用原记录来源。进程关闭、静默超时、编辑框出现、JSONL 暂无增量都不是协议轮次完成的证据。
 

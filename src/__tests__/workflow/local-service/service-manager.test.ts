@@ -239,6 +239,11 @@ describe('service-manager startup config and daemon env', () => {
       'PATH',
       'CLAUDECODE',
       'CLAUDE_CODE_CHILD_SESSION',
+      'AGENT_CLI_CREDENTIAL_STORE',
+      'CURSOR_AGENT',
+      'CURSOR_AGENT_WORKER_EXTENSION',
+      'CURSOR_AGENT_WORKER_ID',
+      'CURSOR_DATA_DIR',
     ];
     const previousEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 
@@ -247,6 +252,11 @@ describe('service-manager startup config and daemon env', () => {
       process.env.CODELARK_AGENT = 'user-env-agent';
       process.env.CLAUDECODE = 'legacy-flag';
       process.env.CLAUDE_CODE_CHILD_SESSION = '1';
+      process.env.AGENT_CLI_CREDENTIAL_STORE = 'memory';
+      process.env.CURSOR_AGENT = '1';
+      process.env.CURSOR_AGENT_WORKER_EXTENSION = '1';
+      process.env.CURSOR_AGENT_WORKER_ID = 'worker-123';
+      process.env.CURSOR_DATA_DIR = '/tmp/anysphere.cursor-agent-worker/worker-data/worker-123';
       process.env.LARK_CHANNEL = '1';
       process.env.LARK_CHANNEL_HOME = home;
       process.env.LARK_CHANNEL_CONFIG = path.join(home, 'runtime', 'lark-cli-source', 'config.json');
@@ -307,6 +317,11 @@ describe('service-manager startup config and daemon env', () => {
       assert.notEqual(pathEntries[0], runtimeBinDir);
       assert.equal(env.CLAUDECODE, undefined);
       assert.equal(env.CLAUDE_CODE_CHILD_SESSION, undefined);
+      assert.equal(env.AGENT_CLI_CREDENTIAL_STORE, undefined);
+      assert.equal(env.CURSOR_AGENT, undefined);
+      assert.equal(env.CURSOR_AGENT_WORKER_EXTENSION, undefined);
+      assert.equal(env.CURSOR_AGENT_WORKER_ID, undefined);
+      assert.equal(env.CURSOR_DATA_DIR, undefined);
     } finally {
       if (previousToml === null) fs.rmSync(configTomlPath, { force: true });
       else fs.writeFileSync(configTomlPath, previousToml, 'utf-8');
@@ -551,7 +566,7 @@ describe('service-manager Codex skill integration', () => {
     startupProjection.config.channels = [];
     try {
       await assert.rejects(startBridge({ startupProjection }), /未配置任何通道/u);
-      for (const name of ['codelark', 'condition-monitor']) {
+      for (const name of ['codelark', 'codelark-urgent', 'condition-monitor']) {
         assert.equal(fs.readFileSync(path.join(skillsDir, name, 'SKILL.md'), 'utf8'),
           fs.readFileSync(path.join(process.cwd(), 'skills', name, 'SKILL.md'), 'utf8'));
       }
@@ -588,6 +603,7 @@ describe('service-manager Codex skill integration', () => {
       const names = result.skills.map((skill) => skill.name).sort();
       assert.deepEqual(names, [
         'codelark',
+        'codelark-urgent',
         'condition-monitor',
       ]);
       assert.deepEqual(result.externalSkills.map((skill) => skill.name), ['lark-doc']);
@@ -614,12 +630,13 @@ describe('service-manager Codex skill integration', () => {
 
     try {
       const result = await installCodexIntegration({
-        skillNames: ['codelark', 'condition-monitor', 'lark-doc'],
+        skillNames: ['codelark', 'codelark-urgent', 'condition-monitor', 'lark-doc'],
         externalSkillRunner: fakeExternalSkillRunner,
       });
-      assert.deepEqual(result.skills.map((skill) => skill.name), ['codelark', 'condition-monitor']);
+      assert.deepEqual(result.skills.map((skill) => skill.name), ['codelark', 'codelark-urgent', 'condition-monitor']);
       assert.deepEqual(result.externalSkills.map((skill) => skill.name), ['lark-doc']);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark', 'SKILL.md')), true);
+      assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark-urgent', 'SKILL.md')), true);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'condition-monitor', 'SKILL.md')), true);
       assert.equal(fs.existsSync(path.join(codexHome, 'skills', 'codelark-question', 'SKILL.md')), false);
       assert.equal(isCodexIntegrationInstalled(), true);

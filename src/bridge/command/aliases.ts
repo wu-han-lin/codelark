@@ -2,7 +2,7 @@ export const REASONING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'm
 export const LOCAL_SESSION_LIST_LIMIT_OPTIONS = [20, 50, 100] as const;
 export const DEFAULT_LOCAL_SESSION_LIST_LIMIT = 20;
 export const MAX_LOCAL_SESSION_LIST_LIMIT = 100;
-export type LocalSessionListRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+export type LocalSessionListRuntime = 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
 
 export function parseListIndex(raw: string): number | null {
   const trimmed = raw.trim();
@@ -31,7 +31,7 @@ export function resolveCommandAlias(rawCommand: string, args: string): string {
         ? '/t'
         : !args
         ? '/threads'
-        : /^(all|n\b|codex\b|claude\b|kimi\b|cursor\b|zcode\b|doubao\b|runtime\b)/i.test(args.trim())
+        : /^(all|n\b|codex\b|claude\b|kimi\b|cursor\b|zcode\b|doubao\b|agy\b|acp\b|runtime\b)/i.test(args.trim())
           ? '/threads'
           : '/thread';
     case '/n':
@@ -83,9 +83,12 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/every',
   '/every-form',
   '/then',
+  '/loop',
+  '/loop-until',
   '/then-form',
   '/reasoning',
   '/runtime',
+  '/acp',
   '/cd',
   '/cwd',
   '/mode',
@@ -111,11 +114,30 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/sync-history',
   '/hot-update',
   '/codex-desktop-restart',
+  '/codex-backend-restart',
   '/shell',
   '/cat',
   '/file',
   '/stop',
   '/help',
+]);
+
+const STRICT_NO_ARG_COMMANDS = new Set([
+  '/stop',
+  '/clear-cancel',
+]);
+
+const MULTILINE_ARG_COMMANDS = new Set([
+  '/every',
+  '/then',
+  '/loop',
+  '/loop-until',
+  '/shell',
+  '/tmux',
+  '/tmux-key',
+  '/tmux-keys',
+  '/set',
+  '/doctor',
 ]);
 
 export function isKnownBridgeCommand(rawCommand: string, args = ''): boolean {
@@ -128,7 +150,18 @@ export function isEscapedSlashPrompt(rawText: string): boolean {
 
 export function isBridgeCommandText(rawText: string): boolean {
   const trimmed = rawText.trim();
-  return trimmed.startsWith('/') && !trimmed.startsWith('//');
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+  const commandToken = trimmed.split(/\s+/)[0] || '';
+  const rawCommand = commandToken.split('@')[0].toLowerCase();
+  const args = trimmed.slice(commandToken.length).trim();
+  const resolvedCommand = resolveCommandAlias(rawCommand, args);
+  // Strict no-arg control commands (e.g. /stop) must not swallow pasted error
+  // messages or prose that merely start with "/stop ...".
+  if (STRICT_NO_ARG_COMMANDS.has(resolvedCommand) && args.length > 0) return false;
+  // Multiline messages are treated as commands only for commands that accept
+  // multiline payloads (e.g. /every, /then, /shell, /tmux, /set, /doctor).
+  if (/[\r\n]/.test(trimmed) && !MULTILINE_ARG_COMMANDS.has(resolvedCommand)) return false;
+  return true;
 }
 
 export function toModelPromptText(rawText: string): string {
@@ -136,25 +169,36 @@ export function toModelPromptText(rawText: string): string {
   return trimmed.startsWith('//') ? trimmed.slice(1) : trimmed;
 }
 
-export function parseLocalSessionListArgs(args: string): { showAll: boolean; limit: number; runtime?: LocalSessionListRuntime } | null {
-  const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+export function parseLocalSessionListArgs(args: string): { showAll: boolean; limit: number; runtime?: LocalSessionListRuntime; acpAgentId?: string } | null {
+  const rawParts = args.trim().split(/\s+/).filter(Boolean);
+  const parts = rawParts.map((part) => part.toLowerCase());
   let runtime: LocalSessionListRuntime | undefined;
-  if (parts[0] === 'runtime') parts.shift();
-  if (parts[0] === 'codex' || parts[0] === 'claude' || parts[0] === 'kimi' || parts[0] === 'cursor' || parts[0] === 'zcode' || parts[0] === 'doubao') {
+  let acpAgentId: string | undefined;
+  if (parts[0] === 'runtime') {
+    parts.shift();
+    rawParts.shift();
+  }
+  if (parts[0] === 'codex' || parts[0] === 'claude' || parts[0] === 'kimi' || parts[0] === 'cursor' || parts[0] === 'zcode' || parts[0] === 'doubao' || parts[0] === 'agy' || parts[0] === 'acp') {
     runtime = parts.shift() as LocalSessionListRuntime;
+    rawParts.shift();
+    const nextToken = parts[0] as string | undefined;
+    if (runtime === 'acp' && nextToken && nextToken !== 'all' && nextToken !== 'n') {
+      acpAgentId = rawParts.shift();
+      parts.shift();
+    }
   }
   if (parts.length === 0) {
-    return { showAll: false, limit: DEFAULT_LOCAL_SESSION_LIST_LIMIT, ...(runtime ? { runtime } : {}) };
+    return { showAll: false, limit: DEFAULT_LOCAL_SESSION_LIST_LIMIT, ...(runtime ? { runtime } : {}), ...(acpAgentId ? { acpAgentId } : {}) };
   }
   if (parts.length === 1 && parts[0] === 'all') {
-    return { showAll: true, limit: MAX_LOCAL_SESSION_LIST_LIMIT, ...(runtime ? { runtime } : {}) };
+    return { showAll: true, limit: MAX_LOCAL_SESSION_LIST_LIMIT, ...(runtime ? { runtime } : {}), ...(acpAgentId ? { acpAgentId } : {}) };
   }
   const match = parts.join(' ').match(/^n\s+(\d+)$/);
   if (!match) return null;
   const requestedLimit = Number(match[1]);
   const limit = Math.min(requestedLimit, MAX_LOCAL_SESSION_LIST_LIMIT);
   if (!Number.isInteger(limit) || limit < 1) return null;
-  return { showAll: false, limit, ...(runtime ? { runtime } : {}) };
+  return { showAll: false, limit, ...(runtime ? { runtime } : {}), ...(acpAgentId ? { acpAgentId } : {}) };
 }
 
 export function normalizeReasoningEffort(raw: string): typeof REASONING_LEVELS[number] | null {

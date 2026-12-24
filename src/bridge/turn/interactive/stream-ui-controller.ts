@@ -66,6 +66,8 @@ export interface CreateInteractiveStreamUiControllerParams {
   taskState: InteractiveStreamUiTaskState;
   statusTiming: StreamStatusTimingConfig;
   stopCallbackData?: string;
+  /** Passive cloud recovery must not create UI until actual new text/tools arrive. */
+  deferUntilContent?: boolean;
   nowMs(): number;
   setIntervalFn(callback: () => void, intervalMs: number): unknown;
   clearIntervalFn(handle: unknown): void;
@@ -153,46 +155,75 @@ export function createInteractiveStreamUiController(
     baseFeedback.pushHistory(conciseProcessHistory(params.streamState.historyItems));
   };
   let hasStructuredContent = false;
+  let deferredMetadata: StructuredStreamingUiMetadata | undefined;
+  let deferredActions: StructuredStreamingUiActionButton[][] | undefined;
+  const activateContent = () => {
+    if (!params.deferUntilContent || hasStructuredContent) return;
+    hasStructuredContent = true;
+    if (deferredMetadata) {
+      baseFeedback.pushMetadata(concise ? { ...deferredMetadata, concise: true,
+        ...conciseContextMetadata(params.streamState),
+        userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length } : deferredMetadata);
+    }
+    if (deferredActions) baseFeedback.pushActions(deferredActions);
+  };
   const feedback: InteractiveStreamFeedback = {
     ...baseFeedback,
     pushText(text) {
+      if (params.deferUntilContent && !text.trim()) return;
       bindInput();
-      if (concise) { pushConciseProgress(); return; }
+      activateContent();
       hasStructuredContent = hasStructuredContent || Boolean(text.trim());
+      if (concise) { pushConciseProgress(); return; }
       baseFeedback.pushText(text);
     },
     pushHistory(items) {
+      if (params.deferUntilContent && items.length === 0) return;
       bindInput();
-      if (concise) { pushConciseProgress(); return; }
+      activateContent();
       hasStructuredContent = hasStructuredContent || items.length > 0;
+      if (concise) { pushConciseProgress(); return; }
       baseFeedback.pushHistory(items);
     },
     pushTools(tools) {
-      if (concise) { pushConciseProgress(); return; }
+      if (params.deferUntilContent && tools.length === 0) return;
+      activateContent();
       hasStructuredContent = hasStructuredContent || tools.length > 0;
+      if (concise) { pushConciseProgress(); return; }
       baseFeedback.pushTools(tools);
     },
     pushTasks(tasks) {
-      if (concise) { pushConciseProgress(); return; }
+      if (params.deferUntilContent && !hasStructuredContent) return;
       hasStructuredContent = hasStructuredContent || tasks.length > 0;
+      if (concise) { pushConciseProgress(); return; }
       baseFeedback.pushTasks(tasks);
     },
     pushMetadata(metadata) {
       bindInput();
       streamMetadata = metadata;
+      deferredMetadata = metadata;
+      if (params.deferUntilContent && !hasStructuredContent) return false;
       return baseFeedback.pushMetadata(concise ? { ...metadata, concise: true,
         ...conciseContextMetadata(params.streamState),
         userMessageCount: params.streamState.historyItems.filter(item => item.type === 'markdown' && item.role === 'user').length } : metadata);
     },
+    pushActions(actions) {
+      deferredActions = actions;
+      if (params.deferUntilContent && !hasStructuredContent) return false;
+      return baseFeedback.pushActions(actions);
+    },
     pushStatus(text) {
-      if (!concise) return baseFeedback.pushStatus(text);
-      pushConciseProgress();
-      const nowMs = params.nowMs();
-      return baseFeedback.pushStatus(formatStreamRuntimeStatus(
-        Math.max(0, nowMs - params.streamState.startedAtMs),
-        getVisibleStreamLastActivityAgeMs(params.streamState, nowMs, params.statusTiming),
-        null, params.streamState.contextUsage, null, nowMs,
-      ));
+      if (params.deferUntilContent && !hasStructuredContent) return false;
+      if (concise) {
+        pushConciseProgress();
+        const nowMs = params.nowMs();
+        return baseFeedback.pushStatus(formatStreamRuntimeStatus(
+          Math.max(0, nowMs - params.streamState.startedAtMs),
+          getVisibleStreamLastActivityAgeMs(params.streamState, nowMs, params.statusTiming),
+          null, params.streamState.contextUsage, null, nowMs,
+        ));
+      }
+      return baseFeedback.pushStatus(text);
     },
   };
   const hasStreamingCards = typeof params.adapter.onStreamText === 'function';
@@ -302,6 +333,7 @@ export function createInteractiveStreamUiController(
       stopStatusUpdates();
       this.recordInactiveOnce();
       params.endPreview();
+      if (params.deferUntilContent && !hasStructuredContent && !responseText.trim()) return false;
       if (supportsStructuredStreamUi && params.stopCallbackData) {
         feedback.pushActions(buildStopActions(params.stopCallbackData, status));
       }

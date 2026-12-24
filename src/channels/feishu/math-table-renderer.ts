@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import MarkdownIt from 'markdown-it';
-import { Resvg } from '@resvg/resvg-js';
+import { createCanvas, GlobalFonts, Image } from '@napi-rs/canvas';
 import { findMarkdownFormulas, type MarkdownMathTable } from './math.js';
 import { renderMathSvg } from './math-renderer.js';
 
@@ -7,6 +8,30 @@ const markdown = new MarkdownIt({ html: false, linkify: false });
 const escape = (s: string) => s.replace(/[&<>"']/gu, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]!));
 const font = 16, padding = 12;
 type Run = { text?: string; svg?: string; width: number; ascent: number; descent: number; bold?: boolean; italic?: boolean; code?: boolean; newline?: boolean };
+
+const CJK_FONT_CANDIDATES: Array<{ file: string; family: string }> = [
+  { file: '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc', family: 'WenQuanYi Zen Hei Mono' },
+  { file: '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', family: 'Noto Sans Mono CJK SC' },
+  { file: '/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc', family: 'Noto Sans Mono CJK SC' },
+  { file: '/System/Library/Fonts/PingFang.ttc', family: 'PingFang SC' },
+  { file: 'C:\\Windows\\Fonts\\msyh.ttc', family: 'Microsoft YaHei' },
+];
+const LATIN_FALLBACK_FONTS = [
+  '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+];
+
+let fontsRegistered = false;
+function registerTableFonts(): void {
+  if (fontsRegistered) return;
+  const cjk = CJK_FONT_CANDIDATES.find(candidate => fs.existsSync(candidate.file));
+  // Register once per worker; Skia also supplies platform fallback fonts.
+  for (const file of [...(cjk ? [cjk.file] : []), ...LATIN_FALLBACK_FONTS]) {
+    if (fs.existsSync(file)) GlobalFonts.registerFromPath(file);
+  }
+  fontsRegistered = true;
+}
 
 function cellRuns(source: string, maxWidth: number, heading: boolean): Run[] {
   const formulas = findMarkdownFormulas(source);
@@ -63,18 +88,34 @@ function layout(runs: Run[], width: number, align: string) {
     const descent = Math.max(6, ...line.map(r => r.descent));
     const used = line.reduce((sum, r) => sum + r.width, 0);
     let x = align === 'right' ? width - used : align === 'center' ? (width - used) / 2 : 0;
-    for (const r of line) {
-      if (r.svg) elements.push(`<g transform="translate(${x},${y + ascent - r.ascent + 2})">${r.svg}</g>`);
-      // Resvg does not synthesize bold for CJK fonts with only a regular face.
-      else elements.push(`<text x="${x}" y="${y + ascent}"${r.bold ? ' font-weight="bold" stroke="currentColor" stroke-width="0.35" paint-order="stroke"' : ''}${r.italic ? ' font-style="italic"' : ''}${r.code ? ' fill="#475569" color="#475569"' : ''}>${escape(r.text || '')}</text>`);
-      x += r.width;
+    for (let i = 0; i < line.length; i++) {
+      const r = line[i]!;
+      if (r.svg) {
+        elements.push(`<g transform="translate(${x},${y + ascent - r.ascent + 2})">${r.svg}</g>`);
+        x += r.width;
+        continue;
+      }
+      // Coalesce adjacent text runs with identical styling into one <text> node
+      // so CJK cells do not emit hundreds of separate SVG text elements.
+      let text = r.text || '';
+      let spanWidth = r.width;
+      while (i + 1 < line.length) {
+        const next = line[i + 1]!;
+        if (next.svg || Boolean(next.bold) !== Boolean(r.bold) || Boolean(next.italic) !== Boolean(r.italic) || Boolean(next.code) !== Boolean(r.code)) break;
+        text += next.text || '';
+        spanWidth += next.width;
+        i++;
+      }
+      // Retain the explicit emphasis stroke for CJK fonts with only a regular face.
+      elements.push(`<text x="${x}" y="${y + ascent}"${r.bold ? ' font-weight="bold" stroke="currentColor" stroke-width="0.35" paint-order="stroke"' : ''}${r.italic ? ' font-style="italic"' : ''}${r.code ? ' fill="#475569" color="#475569"' : ''}>${escape(text)}</text>`);
+      x += spanWidth;
     }
     y += ascent + descent + 3;
   }
   return { svg: elements.join(''), height: y };
 }
 
-/** Bounded, local rendering using the same MathJax/Resvg stack as individual formulas. */
+/** MathJax supplies formula paths; Skia handles the table's Unicode text and pixels. */
 export function renderMathTablePng(table: MarkdownMathTable): Buffer {
   const columns = table.rows[0]?.length || 0;
   if (columns < 1 || columns > 8 || table.rows.length > 40 || table.source.length > 16000) throw new Error('Table exceeds image limits');
@@ -99,5 +140,14 @@ export function renderMathTablePng(table: MarkdownMathTable): Buffer {
     y += height;
   }
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width + 2}" height="${y + 1}" font-family="WenQuanYi Zen Hei Mono, Noto Sans Mono CJK SC, Microsoft YaHei, PingFang SC, monospace" font-size="${font}" fill="#1e293b" color="#1e293b">${shapes.join('')}</svg>`;
-  return Buffer.from(new Resvg(svg, { background: '#ffffff', fitTo: { mode: 'zoom', value: 2 } }).render().asPng());
+  registerTableFonts();
+  const image = new Image();
+  image.src = Buffer.from(svg);
+  if (!image.complete || image.width <= 0 || image.height <= 0) throw new Error('Table SVG could not be decoded');
+  const canvas = createCanvas(Math.ceil((width + 2) * 2), Math.ceil((y + 1) * 2));
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toBuffer('image/png');
 }

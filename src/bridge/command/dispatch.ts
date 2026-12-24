@@ -83,10 +83,15 @@ import { createConfigService } from '../../configuration/service.js';
 import { mergePatch } from '../../configuration/merge.js';
 import type { ConfigPatch } from '../../configuration/schema.js';
 import type { ConfigPath } from '../../configuration/fields.js';
-import { resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, scopedConfigForRuntime } from '../session/support.js';
-import { getSessionActiveRuntime, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
+import { resolveCursorRuntimeConfig, resolveEffectiveRuntimeProvider, resolveSessionWorkingDirectoryPath, scopedConfigForRuntime } from '../session/support.js';
+import { getSessionActiveRuntime, getSessionAcpAgentId, getSessionCursorNativeProvider, getSessionWorkingDirectory, setSessionCursorProviderUpdate } from '../../domain/session-runtime.js';
 import { listCursorAvailableModels } from '../../runtime/cursor/models.js';
+import { syncCursorAcpForce } from '../../runtime/cursor/acp-provider.js';
 import { listDoubaoModels } from '../../runtime/doubao/models.js';
+import { syncDoubaoAcpMode } from '../../runtime/doubao/acp-provider.js';
+import { listAgyModels } from '../../runtime/agy/models.js';
+import { syncAgyAcpMode } from '../../runtime/agy/acp-provider.js';
+import { syncGenericAcpApprovalPolicy } from '../../runtime/acp/generic-provider.js';
 import {
   attachCursorDesktopModelNotice,
   attachCursorModelPickerControls,
@@ -110,6 +115,11 @@ import {
   type ModelCatalogSyncResult,
   type PickerModelEntry,
 } from './model-tab-picker.js';
+import {
+  attachAgyModelPickerControls,
+  sessionAgyModelOverride,
+} from './agy-model-picker.js';
+import { handleAcpCommand } from './acp.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
   handleEveryCommand,
@@ -140,9 +150,19 @@ import {
 import { validateThreadName } from '../session/command-use-cases/args.js';
 import { requestCodexTuiSelectionViaPermissionBroker } from './codex-tui-selection.js';
 import { cancelCodexDesktopRestart, consumeCodexDesktopRestart } from './codex-desktop-restart-confirmation.js';
+import {
+  cancelCodexBackendRestart,
+  consumeCodexBackendRestart,
+  requestCodexBackendRestart,
+} from './codex-backend-restart-confirmation.js';
+import {
+  inspectCodexManagedBackendDrift,
+  restartCodexManagedBackends,
+} from '../../runtime/codex/app-server-registry.js';
 import { restartCodexDesktop } from '../../runtime/codex/desktop-restart.js';
 import { handleMirrorHistorySyncCommand } from '../mirror/history-sync.js';
 import { resolveCursorTransport } from '../session/cursor-transport.js';
+import { handleLoopCommand } from './loop.js';
 
 function describeReactionError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -233,7 +253,11 @@ export interface BridgeCommandDispatchDeps {
   hotUpdateLogRefreshIntervalMs?: number;
   shellRunner?: ShellCommandRunner;
   restartCodexDesktop?: typeof restartCodexDesktop;
+  restartCodexManagedBackends?: typeof restartCodexManagedBackends;
+  inspectCodexManagedBackendDrift?: typeof inspectCodexManagedBackendDrift;
   tmuxProviderAutoForward?: boolean;
+  beforeInputSubmission?: () => void;
+  loopTaskId?: string;
   onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   dispatchPostCommandMessage?(adapter: BaseChannelAdapter, msg: InboundMessage): Promise<void>;
 }
@@ -313,6 +337,25 @@ async function buildCurrentCommandRichCardWithCursorModels(
       scopeSessionId: session.id,
     }).card;
   }
+  if (section === 'agy') {
+    const targetId = mappedRuntimeSessionId(options.store, options.binding, 'agy') || session.id;
+    try {
+      const models = await listAgyModels();
+      if (models.length === 0) return card;
+      return attachAgyModelPickerControls({
+        card,
+        models,
+        target: 'session',
+        selectedModelId: sessionAgyModelOverride(targetId),
+        scopeSessionId: session.id,
+        configuredLabel: '当前会话配置',
+        controlIdPrefix: 'current_agy',
+        targetRuntime: 'agy',
+      }).card;
+    } catch {
+      return card;
+    }
+  }
   if (section === 'doubao') {
     const targetId = mappedRuntimeSessionId(options.store, options.binding, 'doubao') || session.id;
     try {
@@ -386,6 +429,23 @@ async function buildSetCommandRichCardWithCursorModels(
       syncNotice,
       syncResult,
     }).card;
+  }
+  if (selectedGroup === 'runtime.agy') {
+    try {
+      const models = await listAgyModels();
+      if (models.length === 0) return card;
+      const configured = createConfigService({ migrate: false }).snapshot({ kind: 'global' }).config.runtime.agy.model.trim() || undefined;
+      return attachAgyModelPickerControls({
+        card,
+        models,
+        target: 'global',
+        selectedModelId: configured,
+        configuredLabel: '全局默认配置',
+        controlIdPrefix: 'set_agy',
+      }).card;
+    } catch {
+      return card;
+    }
   }
   if (selectedGroup === 'runtime.doubao') {
     try {
@@ -653,6 +713,24 @@ async function handleCurrentConfigFormCommand(options: {
   }
   const refreshedBinding = options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId) || binding;
   const savedSession = options.store.getSession(refreshedBinding.bridgeSessionId) || session;
+  const savedRuntime = getSessionActiveRuntime(savedSession);
+  if (savedRuntime === 'agy' && (updatedSettings.some((d) => d.key === 'agyMode') || fallbackSettings.some((d) => d.key === 'agyMode'))) {
+    const nextAgyMode = currentConfig.runtime.agy.mode;
+    await syncAgyAcpMode(savedSession.id, nextAgyMode).catch(() => {});
+  } else if (savedRuntime === 'acp' && (updatedSettings.some((d) => d.key === 'acpMode') || fallbackSettings.some((d) => d.key === 'acpMode'))) {
+    const acpAgentId = getSessionAcpAgentId(savedSession);
+    if (acpAgentId) {
+      const nextAcpMode = (currentConfig.runtime.acp.mode || '').trim().toLowerCase();
+      const nextPolicy = nextAcpMode === 'yolo' || nextAcpMode === 'auto_allow' || nextAcpMode === 'bypass_permissions'
+        ? 'auto_allow'
+        : nextAcpMode === 'normal' || nextAcpMode === 'prompt'
+          ? 'prompt'
+          : undefined;
+      if (nextPolicy) {
+        await syncGenericAcpApprovalPolicy(acpAgentId, savedSession.id, nextPolicy).catch(() => {});
+      }
+    }
+  }
   return {
     response: responses.length > 0 || updatedSettings.length > 0 || fallbackSettings.length > 0
       ? [
@@ -695,7 +773,7 @@ async function handleCurrentRuntimeCommand(options: {
   if (modelTab.invalid) return { response: '模型分类参数无效，请重新打开配置卡。' };
   const section = parseCurrentConfigSectionArg(modelTab.args);
   if (!section) {
-    return { response: '请选择有效配置分栏：common、codex、claude、kimi、cursor、zcode 或 doubao。' };
+    return { response: '请选择有效配置分栏：common、codex、claude、kimi、cursor、zcode、doubao、agy 或 acp。' };
   }
 
   const session = options.store.getSession(binding.bridgeSessionId);
@@ -717,7 +795,7 @@ async function handleCurrentRuntimeCommand(options: {
   };
 }
 
-function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | undefined {
+function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp' | undefined {
   const section = parseCurrentConfigSectionArg(args);
   return section === 'common' ? undefined : section;
 }
@@ -725,7 +803,7 @@ function parseCurrentRuntimeArg(args: string): 'codex' | 'claude' | 'kimi' | 'cu
 function parseCurrentConfigSectionArg(args: string): CurrentSessionConfigSection | undefined {
   const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const runtime = parts[0] === 'runtime' ? parts[1] : parts[0];
-  return runtime === 'common' || runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao'
+  return runtime === 'common' || runtime === 'codex' || runtime === 'claude' || runtime === 'kimi' || runtime === 'cursor' || runtime === 'zcode' || runtime === 'doubao' || runtime === 'agy' || runtime === 'acp'
     ? runtime
     : undefined;
 }
@@ -1000,6 +1078,56 @@ export async function handleBridgeCommand(
         store,
         markdown: responseParseMode === 'Markdown',
       });
+      const modeToken = args.trim().toLowerCase();
+      const requestedMode = command === '/yolo'
+        ? modeToken === '' || modeToken === 'on' ? 'yolo' : modeToken === 'off' ? 'normal' : undefined
+        : ['normal', 'plan', 'yolo', 'accept-edits', 'auto'].includes(modeToken) ? modeToken as 'normal' | 'plan' | 'yolo' | 'accept-edits' | 'auto' : undefined;
+      const binding = currentBinding || router.resolve(msg.address);
+      const liveSession = store.getSession(binding.bridgeSessionId);
+      const activeRuntime = getSessionActiveRuntime(liveSession);
+      if (requestedMode && activeRuntime === 'doubao' && (requestedMode === 'normal' || requestedMode === 'plan' || requestedMode === 'yolo')) {
+        try {
+          const applied = await syncDoubaoAcpMode(binding.bridgeSessionId, requestedMode);
+          if (applied === 'active') response += '\n\n当前轮权限策略已同步，原任务继续执行；已有审批随 yolo 放行，无需重启。';
+          else if (applied === 'idle') response += '\n\n当前原生会话权限已同步。';
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      } else if (requestedMode && activeRuntime === 'agy') {
+        try {
+          const applied = await syncAgyAcpMode(binding.bridgeSessionId, requestedMode);
+          if (applied === 'active') response += requestedMode === 'yolo'
+            ? '\n\n当前轮挂起的工具审批已自动放行，原任务继续执行。'
+            : '\n\n当前轮后续工具请求恢复人工审批；原生进程启动参数将在下一轮更新。';
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      } else if (activeRuntime === 'acp' && (requestedMode === 'yolo' || requestedMode === 'normal'
+        || (command === '/mode' && (modeToken === 'auto_allow' || modeToken === 'prompt')))) {
+        const agentId = getSessionAcpAgentId(liveSession);
+        if (agentId) {
+          const isYolo = requestedMode === 'yolo' || modeToken === 'auto_allow';
+          try {
+            const applied = await syncGenericAcpApprovalPolicy(agentId, binding.bridgeSessionId, isYolo ? 'auto_allow' : 'prompt');
+            if (applied === 'active') {
+              response += isYolo
+                ? '\n\n当前轮 ACP 已同步为 yolo：已自动放行当前挂起的审批请求，后续请求也将自动放行，原任务继续执行。'
+                : '\n\n当前轮 ACP 已同步为 normal：后续权限请求将恢复飞书审批卡片确认，原任务继续执行。';
+            }
+          } catch (error) {
+            response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。`;
+          }
+        }
+      } else if (requestedMode === 'yolo' && activeRuntime === 'cursor' && resolveCursorRuntimeConfig(liveSession, binding).provider === 'acp') {
+        try {
+          const applied = await syncCursorAcpForce(binding.bridgeSessionId, true);
+          if (applied === 'active') {
+            response += '\n\n当前轮已同步为 yolo：已自动放行当前挂起的权限请求，本轮后续权限请求也将自动放行；下一轮新消息会自动以 `--force` 重建进程。';
+          }
+        } catch (error) {
+          response += `\n\n当前轮权限同步失败：${error instanceof Error ? error.message : String(error)}。配置已保存，但当前轮未确认生效。`;
+        }
+      }
       break;
     }
 
@@ -1013,6 +1141,22 @@ export async function handleBridgeCommand(
         deps,
         markdown: responseParseMode === 'Markdown',
       });
+      break;
+    }
+
+    case '/acp': {
+      const formValue = extractCardActionFormValue(msg.raw);
+      const result = await handleAcpCommand({
+        msg,
+        args,
+        currentBinding,
+        store,
+        deps,
+        markdown: responseParseMode === 'Markdown',
+        formValue,
+      });
+      response = result.response;
+      responseRichCard = result.richCard;
       break;
     }
 
@@ -1087,6 +1231,64 @@ export async function handleBridgeCommand(
           text: pending.retryText,
           contextText: pending.retryContextText,
           messageId: `codex-desktop-retry:${confirmId}`,
+          timestamp: Date.now(),
+        });
+      }
+      break;
+    }
+
+    case '/codex-backend-restart': {
+      const cancelId = args.match(/^--cancel=([0-9a-f-]+)$/i)?.[1];
+      if (cancelId) {
+        response = cancelCodexBackendRestart(cancelId)
+          ? '已取消重启 Codex app-server 后端，当前后端与会话均未改变。'
+          : '这个重启按钮已失效或已使用。';
+        break;
+      }
+      const confirmId = args.match(/^--confirm=([0-9a-f-]+)$/i)?.[1];
+      const session = currentBinding ? store.getSession(currentBinding.bridgeSessionId) : null;
+      if (!confirmId) {
+        if (!currentBinding || !session) {
+          response = '当前聊天尚未绑定会话，无法发起 Codex 后端重启确认。';
+          break;
+        }
+        const drift = await (deps.inspectCodexManagedBackendDrift || inspectCodexManagedBackendDrift)().catch(() => undefined);
+        const prompt = requestCodexBackendRestart({ binding: currentBinding, session, drift });
+        response = prompt.response;
+        responseRichCard = prompt.richCard;
+        break;
+      }
+      const pending = currentBinding && session
+        ? consumeCodexBackendRestart(confirmId, currentBinding, session)
+        : undefined;
+      if (!pending) {
+        response = '这个重启按钮已失效、已使用，或当前聊天已切换会话。';
+        break;
+      }
+      let restarted: Awaited<ReturnType<typeof restartCodexManagedBackends>>;
+      try {
+        restarted = await (deps.restartCodexManagedBackends || restartCodexManagedBackends)();
+      } catch (error) {
+        response = `Codex app-server 后端重启失败；未重试原输入。\n\n${describeReactionError(error)}`;
+        break;
+      }
+      if (!restarted.desktopRestarted && !restarted.localRestarted) {
+        response = '未检测到需要重启的托管 Codex app-server 后端（可能尚未启动或已关闭）；未重试原输入。';
+        break;
+      }
+      const restartedTargets = [
+        ...(restarted.desktopRestarted ? ['共享 Desktop app-server'] : []),
+        ...(restarted.localRestarted ? ['私有本地 app-server'] : []),
+      ].join('、');
+      response = pending.retryText
+        ? `已手动重启${restartedTargets}。正在自动重试原输入。`
+        : `已手动重启${restartedTargets}；正在运行的桌面客户端会自动重连，请重新发送消息。`;
+      if (pending.retryText) {
+        postDeliveryUserMessages.push({
+          address: msg.address,
+          text: pending.retryText,
+          contextText: pending.retryContextText,
+          messageId: `codex-backend-retry:${confirmId}`,
           timestamp: Date.now(),
         });
       }
@@ -1242,6 +1444,15 @@ export async function handleBridgeCommand(
       response = result.response;
       responseRichCard = result.richCard;
       threadTableCardScope = result.threadTableCardScope;
+      break;
+    }
+
+    case '/loop':
+    case '/loop-until': {
+      const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
+      const result = handleLoopCommand({ msg, args, session, deps, until: command === '/loop-until' });
+      response = result.response;
+      if (result.startTaskId) afterDelivery = () => deps.startThenTask?.(result.startTaskId!);
       break;
     }
 

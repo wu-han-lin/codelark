@@ -3,6 +3,7 @@ import { latestInputMessageId, readInputReceipt } from '../../shared/accepted-in
 import { conciseContextMetadata } from '../turn/concise.js';
 import type { StructuredStreamingUiMetadata } from '../../channels/contracts.js';
 import type { HistoryForkSource, RuntimeNoticeInfo, StreamingHistoryItem, TaskProgressInfo, ToolCallInfo } from '../../domain/index.js';
+import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 import { buildMirrorStreamKey, formatMirrorUserText } from './formatters.js';
 import { toolCallEventFromMirrorRecord } from '../../shared/progress/tool-events.js';
 import type { BridgeMirrorRecord } from '../../runtime/contracts.js';
@@ -500,10 +501,16 @@ export function consumeMirrorRecords<TSubscription extends MirrorTurnStateHolder
       const pendingTurn = ensureMirrorTurnState(subscription, record);
       const text = record.content.trim();
       if (text) {
-        const inputId = readInputReceipt(record.userPrompt || text).messageId;
-        if (inputId && inputId !== latestInputMessageId(pendingTurn.historyItems)) pendingTurn.finalAssistantText = '';
-        appendMirrorUserText(pendingTurn, text);
-        applyUnifiedTurnHistoryUserText(pendingTurn, (record.userPrompt || text).trim());
+        const rawPrompt = (record.userPrompt || text).trim();
+        const receipt = readInputReceipt(rawPrompt);
+        if (receipt.messageId && receipt.messageId !== latestInputMessageId(pendingTurn.historyItems)) pendingTurn.finalAssistantText = '';
+        const displayText = formatUserPromptForDisplay(readInputReceipt(text).text);
+        const displayPrompt = formatUserPromptForDisplay(receipt.text);
+        appendMirrorUserText(pendingTurn, displayText);
+        applyUnifiedTurnHistoryUserText(
+          pendingTurn,
+          receipt.messageId ? `${displayPrompt}\n<codelark_input message_id="${receipt.messageId}" />` : displayPrompt,
+        );
         stampHistoryForkSource(subscription, pendingTurn, record);
         hooks.onStreamText?.(subscription, pendingTurn);
       }

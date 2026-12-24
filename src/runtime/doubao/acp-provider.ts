@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { TaskProgressInfo } from '../../domain/progress.js';
 import type { DoubaoMode } from '../../domain/session.js';
@@ -9,6 +9,7 @@ import type { PendingPermissions } from '../permission-gateway.js';
 import { sseEvent } from '../sse.js';
 import { AcpClient, type AcpClientOptions, type AcpConnection, type AcpMessage } from '../acp/client.js';
 import {
+  AcpHostTransportError,
   getSharedAcpHostClient,
   peekSharedAcpHostClient,
   tryConnectExistingAcpHost,
@@ -17,10 +18,20 @@ import {
 import {
   makeAcpSessionKey,
   type AcpPendingServerRequest,
+  type AcpSessionEnsureParams,
   type AcpTurnSnapshot,
 } from '../acp/host-protocol.js';
 import { consumeHostedAcpTurn } from '../acp/hosted-session.js';
+import {
+  buildAcpCompletedPatchInput,
+  buildAcpInitialToolInput,
+  extractAcpToolOutput,
+  mapAcpToolName,
+} from '../acp/tool-mapper.js';
 import { resolveDoubaoExecutable } from './models.js';
+import { doubaoAcpSteeringOptions } from './acp-steering-patch.js';
+import { reclaimBrokenDoubaoSharedProcesses } from './service-recovery.js';
+import { formatUserPromptForDisplay } from '../../shared/user-prompt-display.js';
 
 export type DoubaoAcpModeId = 'default' | 'plan' | 'bypass_permissions';
 
@@ -35,6 +46,7 @@ export interface DoubaoAcpProviderOptions {
   requestTimeoutMs?: number;
   cancelTimeoutMs?: number;
   retryDelayMs?: number;
+  reclaimBrokenSharedProcesses?: () => Promise<unknown>;
 }
 
 function shouldUseDoubaoAcpHost(options: DoubaoAcpProviderOptions): boolean {
@@ -66,6 +78,7 @@ interface Session {
   configOptions: Array<Record<string, any>>;
   disposalError?: Error;
   client?: AcpConnection;
+  supportsSteer?: boolean;
   ready: Promise<void>;
 }
 interface Turn { cancel(): Promise<void>; done: Promise<void> }
@@ -82,12 +95,105 @@ function errorMessage(error: unknown): string {
   if (/\b(?:unauthenticated|not logged in|please login|auth(?:entication)? required)\b|未登录/iu.test(raw)) {
     return `${raw}（请先在终端运行 \`doubao login\` 完成登录）`;
   }
+  if (/Execution could not be confirmed stopped|history-only/iu.test(raw)) {
+    return `${raw}（豆包上一次停止未在超时内确认，会话被锁定为只读；发送 \`/p acp\` 可重启 ACP 并尝试自动解锁拉回原会话，若云端仍在运行请稍候再试，或用 \`/new\` 开启新会话）`;
+  }
+  if (/getDeviceInfo did not respond within/iu.test(raw)) {
+    return `${raw}（豆包本地共享服务响应超时，可重试或发送 \`/p acp\` 重启拉起）`;
+  }
+  if (/请求超时：initialize|进程已退出（code=3\b/u.test(raw)) {
+    return `${raw}（豆包冷启动或旧版共享服务 \`doubao --type=service\` 的 /tmp socket 目录失效且仍占用控制锁时可能失败；请在空闲后清理异常共享服务再重试或发送 \`/p acp\`）`;
+  }
   return raw;
 }
 
+export const DOUBAO_ACP_REQUEST_TIMEOUT_MS = 60_000;
+
+export function buildDoubaoHostSessionEnsureParams(params: {
+  sessionId: string;
+  nativeSessionId?: string;
+  cwd: string;
+  model?: string;
+  reasoningEffort?: string;
+  executable?: string;
+  extraArgs?: string[];
+  env?: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
+  resetFingerprint?: boolean;
+}): AcpSessionEnsureParams {
+  const cwd = path.resolve(params.cwd);
+  const requestedModel = params.model?.trim() || '';
+  const requestedEffort = params.reasoningEffort?.trim() || '';
+  const patchedExecutable = doubaoAcpSteeringOptions({
+    executable: params.executable || resolveDoubaoExecutable(params.env),
+    args: [],
+    cwd,
+    env: params.env,
+  }).executable;
+  return {
+    sessionKey: makeAcpSessionKey('doubao', params.sessionId),
+    runtime: 'doubao',
+    bridgeSessionId: params.sessionId,
+    executable: patchedExecutable,
+    args: [
+      'acp', 'serve',
+      '-C', cwd,
+      ...(requestedModel ? ['--model', requestedModel] : []),
+      ...(requestedEffort ? ['--effort', requestedEffort] : []),
+      ...(params.extraArgs || []),
+    ],
+    cwd,
+    ...(params.env ? { env: params.env as Record<string, string | undefined> } : {}),
+    stdinPipe: true,
+    requestTimeoutMs: params.requestTimeoutMs ?? DOUBAO_ACP_REQUEST_TIMEOUT_MS,
+    label: 'Doubao ACP',
+    fingerprint: JSON.stringify({
+      cwd,
+      nativeId: params.nativeSessionId || '',
+      executable: patchedExecutable,
+      ...(params.resetFingerprint ? { resetAt: Date.now() } : {}),
+    }),
+    initializeParams: {
+      protocolVersion: 1,
+      clientInfo: { name: 'codelark', version: '0.7.0' },
+      clientCapabilities: {},
+    },
+    ...(params.nativeSessionId ? { nativeSessionId: params.nativeSessionId } : {}),
+    requireLoadCapability: true,
+    loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
+    duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
+    missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
+  };
+}
+
+function retryableEnsureSessionError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  return /getDeviceInfo did not respond within|与共享服务断开|ServiceIPC|econnreset|etimedout|进程已退出（code=3\b|请求超时：initialize/iu.test(raw);
+}
+
+async function ensureDoubaoHostSessionWithRetry(
+  host: AcpHostClient,
+  params: Parameters<AcpHostClient['ensureSession']>[0],
+  retryDelayMs = 600,
+  reclaimBrokenSharedProcessesFn: () => Promise<unknown> = reclaimBrokenDoubaoSharedProcesses,
+): Promise<Awaited<ReturnType<AcpHostClient['ensureSession']>>> {
+  await reclaimBrokenSharedProcessesFn().catch(() => {});
+  try {
+    return await host.ensureSession(params);
+  } catch (error) {
+    if (!retryableEnsureSessionError(error)) throw error;
+    await host.closeSession(params.sessionKey).catch(() => {});
+    await reclaimBrokenSharedProcessesFn().catch(() => {});
+    if (retryDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+    }
+    return await host.ensureSession(params);
+  }
+}
+
 function retryableError(message: string): 'resource_exhausted' | 'transport' | undefined {
-  if (/\b(?:resource_exhausted|rate[_\s-]?limit|429|quota)\b/iu.test(message)) return 'resource_exhausted';
-  if (/\b(?:unavailable|service_unavailable|deadline_exceeded|econnreset|etimedout|502|503|504)\b|http\/2 stream closed|error code cancel|与共享服务断开/iu.test(message)) return 'transport';
+  if (/\b(?:resource_exhausted|rate[_\s-]?limit|429|quota)\b|too many requests|service is busy|\(error code (?:710022004|710012007)\)/iu.test(message)) return 'resource_exhausted';
+  if (/\b(?:unavailable|service_unavailable|deadline_exceeded|econnreset|etimedout|502|503|504)\b|http\/2 stream closed|error code cancel|与共享服务断开|error code 710020702/iu.test(message)) return 'transport';
   return undefined;
 }
 
@@ -135,8 +241,182 @@ export async function interruptDoubaoAcpSession(sessionId: string): Promise<bool
   }
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host) return false;
-  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('doubao', sessionId) }).catch(() => ({ cancelled: false }));
+  const res = await host.cancelTurn({ sessionKey: makeAcpSessionKey('doubao', sessionId) });
   return res.cancelled;
+}
+
+export async function syncDoubaoAcpMode(sessionId: string, mode: DoubaoMode): Promise<'active' | 'idle' | 'offline'> {
+  const modeId = doubaoModeToAcpModeId(mode);
+  const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+  if (!host) return 'offline';
+  const sessionKey = makeAcpSessionKey('doubao', sessionId);
+  const state = await host.getSessionStatus(sessionKey);
+  if (!state?.connected || !state.nativeSessionId) return 'offline';
+  // Busy Native rejects set_mode. The host owns live permission requests and can
+  // change their policy immediately, without interrupting or restarting execution.
+  if (state.activeTurnId) {
+    await host.updateTurnMeta(state.activeTurnId, { metaPatch: { doubaoMode: modeId } });
+    if (modeId === 'bypass_permissions') {
+      const turn = await host.getTurn(state.activeTurnId);
+      for (const req of turn?.pendingRequests || []) {
+        if (req.method !== 'session/request_permission') continue;
+        const choices = Array.isArray(req.params.options) ? req.params.options : [];
+        const allow = choices.find((choice: any) => choice.kind === 'allow_always')
+          || choices.find((choice: any) => choice.kind === 'allow_once');
+        if (allow) await host.respondTurnRequest({ turnId: state.activeTurnId, requestId: req.requestId,
+          result: { outcome: { outcome: 'selected', optionId: (allow as any).optionId } } });
+      }
+    }
+    return 'active';
+  }
+  await host.sessionRpc({ sessionKey, method: 'session/set_mode',
+    params: { sessionId: state.nativeSessionId, modeId }, timeoutMs: 15_000 });
+  return 'idle';
+}
+
+export async function steerDoubaoAcpSession(sessionId: string, text: string, messageId: string): Promise<boolean> {
+  const id = createHash('sha256').update(sessionId).update('\0').update(messageId).digest('hex');
+  let response: Record<string, any>;
+  try {
+    const session = sessionFor(sessionId);
+    if (session?.client?.connected) {
+      if (!session.supportsSteer) return false;
+      response = await session.client.request('_codelark/steer', { sessionId: session.nativeId, id, text }, 15_000);
+    } else {
+      const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
+      if (!host) return false;
+      const sessionKey = makeAcpSessionKey('doubao', sessionId);
+      const state = await host.getSessionStatus(sessionKey);
+      if (!state?.nativeSessionId || !state.supportsSteer || !['ready', 'running', 'waiting_permission'].includes(state.state)) return false;
+      response = record((await host.sessionRpc({ sessionKey, method: '_codelark/steer',
+        params: { sessionId: state.nativeSessionId, id, text }, timeoutMs: 15_000 })).result);
+    }
+  } catch (error) {
+    if (record(error).code === -32601) return false;
+    throw new Error(`豆包追加消息的投递状态尚未确认，未中断原轮或自动重发：${errorMessage(error)}`);
+  }
+  if (response.status === 'unavailable') return false;
+  if (['submitted', 'queued', 'delivered', 'unsent'].includes(response.status)) return true;
+  throw new Error(`豆包未确认接收追加消息（${response.status || 'unknown'}），未自动重发。`);
+}
+
+function createDoubaoSteerTracker(emit: (type: string, data: unknown) => void) {
+  const shown = new Set<string>();
+  const unsent = new Map<string, string>();
+  return {
+    handle(update: Record<string, any>): boolean {
+      if (update.sessionUpdate !== 'codelark_steer_update') return false;
+      if (typeof update.id !== 'string' || typeof update.text !== 'string') return true;
+      if (['queued', 'delivered'].includes(update.state)) {
+        unsent.delete(update.id);
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        emit('status', { reasoning: update.state === 'delivered' ? '豆包已收到追加指令，继续当前任务。' : '追加指令已进入当前轮次，等待工具边界送达。' });
+      } else if (update.state === 'unsent') {
+        if (!shown.has(update.id)) {
+          shown.add(update.id);
+          emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(update.text) });
+        }
+        unsent.set(update.id, update.text);
+        emit('status', { reasoning: '原轮次已进入收尾阶段，追加指令将在本轮结束后自动接续执行。' });
+      } else if (['cancelled', 'unconfirmed'].includes(update.state)) {
+        unsent.delete(update.id);
+        emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${update.state === 'cancelled' ? '已取消' : '投递状态未确认（可能已随工具结果发出）'}，未自动重发：\n\n${formatUserPromptForDisplay(update.text)}` });
+      }
+      return true;
+    },
+    consumeUnsent(): string | undefined {
+      if (!unsent.size) return undefined;
+      const combined = [...unsent.values()].join('\n\n');
+      unsent.clear();
+      return combined;
+    },
+    flushUnstarted(reason: string): void {
+      for (const text of unsent.values()) {
+        emit('history_item', { type: 'markdown', role: 'system', content: `追加指令${reason}，未自动重发：\n\n${formatUserPromptForDisplay(text)}` });
+      }
+      unsent.clear();
+    },
+  };
+}
+
+export interface RestartDoubaoAcpSessionResult {
+  closed: boolean;
+  reloaded: boolean;
+  nativeSessionId?: string;
+  clearedFailure?: string | null;
+  cloudBusy?: boolean;
+  failure?: string;
+}
+
+export async function restartDoubaoAcpSession(params: {
+  sessionId: string;
+  nativeSessionId?: string;
+  cwd?: string;
+  model?: string;
+  reasoningEffort?: string;
+  mode?: DoubaoMode;
+  executable?: string;
+  env?: NodeJS.ProcessEnv;
+  hostClient?: AcpHostClient;
+  requestTimeoutMs?: number;
+  retryDelayMs?: number;
+}): Promise<RestartDoubaoAcpSessionResult> {
+  await closeDoubaoAcpSession(params.sessionId);
+  if (!params.nativeSessionId || (!params.hostClient && process.env.CODELARK_ACP_HOST_DISABLE === '1')) {
+    return { closed: true, reloaded: false, nativeSessionId: params.nativeSessionId };
+  }
+  const host = params.hostClient || await getSharedAcpHostClient();
+  const cwd = path.resolve(params.cwd || process.cwd());
+  const sessionKey = makeAcpSessionKey('doubao', params.sessionId);
+  const ensured = await ensureDoubaoHostSessionWithRetry(host, buildDoubaoHostSessionEnsureParams({
+    sessionId: params.sessionId,
+    nativeSessionId: params.nativeSessionId,
+    cwd,
+    model: params.model,
+    reasoningEffort: params.reasoningEffort,
+    executable: params.executable,
+    env: params.env,
+    requestTimeoutMs: params.requestTimeoutMs,
+  }), params.retryDelayMs ?? 600);
+  const nativeSessionId = ensured.session.nativeSessionId || params.nativeSessionId;
+  let clearedFailure: string | null = null;
+  let cloudBusy = false;
+  let failure: string | undefined;
+  try {
+    const reviveRes = await host.sessionRpc({
+      sessionKey,
+      method: '_codelark/revive',
+      params: { sessionId: nativeSessionId },
+      timeoutMs: 15_000,
+    });
+    const res = record(reviveRes.result);
+    clearedFailure = typeof res.clearedFailure === 'string' ? res.clearedFailure : null;
+    cloudBusy = res.cloudBusy === true;
+    failure = typeof res.failure === 'string' ? res.failure : undefined;
+  } catch (error) {
+    if (record(error).code !== -32601) throw error;
+  }
+  const desiredModeId = doubaoModeToAcpModeId(params.mode);
+  const currentModeId = record(ensured.session.modes).currentModeId;
+  if (!cloudBusy && currentModeId !== desiredModeId) {
+    await host.sessionRpc({
+      sessionKey,
+      method: 'session/set_mode',
+      params: { sessionId: nativeSessionId, modeId: desiredModeId },
+      timeoutMs: 15_000,
+    }).catch(() => {});
+  }
+  return {
+    closed: true,
+    reloaded: true,
+    nativeSessionId,
+    clearedFailure,
+    cloudBusy,
+    ...(failure ? { failure } : {}),
+  };
 }
 
 export async function closeDoubaoAcpSession(sessionId: string): Promise<void> {
@@ -247,6 +527,9 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
   };
   sessions.set(params.sessionId, session);
   session.ready = (async () => {
+    if (!options.clientFactory) {
+      await (options.reclaimBrokenSharedProcesses || reclaimBrokenDoubaoSharedProcesses)().catch(() => {});
+    }
     const launchArgs = [
       'acp', 'serve',
       '-C', cwd,
@@ -254,15 +537,15 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
       ...(effort ? ['--effort', effort] : []),
       ...(options.args || []),
     ];
-    const client = await (options.clientFactory || AcpClient.start)({
+    const client = await (options.clientFactory || AcpClient.start)(doubaoAcpSteeringOptions({
       executable: options.executable || resolveDoubaoExecutable(options.env),
       args: launchArgs,
       cwd,
       env: options.env,
-      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+      requestTimeoutMs: options.requestTimeoutMs ?? DOUBAO_ACP_REQUEST_TIMEOUT_MS,
       label: 'Doubao ACP',
       stdinPipe: true,
-    });
+    }));
     session.client = client;
     // Reject server requests during session/load replay; history updates are ignored because no turn listener is registered yet.
     const loadingRequests = client.onMessage(message => {
@@ -271,9 +554,10 @@ async function prepareSession(params: StreamChatParams, options: DoubaoAcpProvid
     try {
       const initialized = await client.request<Record<string, unknown>>('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'codelark', version: '0.6.0' },
+        clientInfo: { name: 'codelark', version: '0.7.0' },
         clientCapabilities: {},
       });
+      session.supportsSteer = record(record(initialized.agentCapabilities)._meta).codelarkSteer === true;
       if (params.doubaoSessionId && record(initialized.agentCapabilities).loadSession !== true) {
         throw new Error('当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。');
       }
@@ -380,94 +664,19 @@ async function syncSessionRuntimeOptions(
 }
 
 function toolName(update: Record<string, any>): string {
-  const byKind = ({
-    execute: 'Shell',
-    read: 'Read',
-    edit: 'apply_patch',
-    delete: 'apply_patch',
-    search: 'Search',
-    fetch: 'WebFetch',
-  } as Record<string, string>)[update.kind];
-  if (byKind) return byKind;
-  if (typeof update.title === 'string' && update.title.trim()) return update.title.trim();
-  return 'Doubao Tool';
-}
-
-function textLines(text: string): string[] {
-  if (!text) return [];
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines;
-}
-
-function patchDiffLines(beforeText: string, afterText: string): string[] {
-  if (beforeText === afterText) return [];
-  const before = textLines(beforeText);
-  const after = textLines(afterText);
-  let prefix = 0;
-  let suffix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
-  while (
-    suffix < before.length - prefix
-    && suffix < after.length - prefix
-    && before[before.length - suffix - 1] === after[after.length - suffix - 1]
-  ) suffix++;
-  if (prefix === before.length && prefix === after.length) prefix = Math.max(0, prefix - 1);
-  const start = Math.max(0, prefix - 3);
-  const tail = Math.min(3, suffix);
-  const removed = before.slice(prefix, before.length - suffix).map(line => `-${line}`);
-  const added = after.slice(prefix, after.length - suffix).map(line => `+${line}`);
-  return [
-    `@@ -${start + 1},${before.length - suffix + tail - start} +${start + 1},${after.length - suffix + tail - start} @@`,
-    ...before.slice(start, prefix).map(line => ` ${line}`),
-    ...removed,
-    ...added,
-    ...before.slice(before.length - suffix, before.length - suffix + tail).map(line => ` ${line}`),
-  ];
+  return mapAcpToolName(update, 'Doubao Tool');
 }
 
 function completedPatchInput(update: Record<string, any>, kind: string | undefined, cwd: string): { patch: string; workdir: string } | undefined {
-  const diffs = (Array.isArray(update.content) ? update.content : []).map(record).filter(block =>
-    block.type === 'diff' && typeof block.path === 'string' && typeof block.newText === 'string'
-    && (block.oldText === null || typeof block.oldText === 'string'));
-  if (!diffs.length) return undefined;
-  const lines = ['*** Begin Patch'];
-  for (const diff of diffs) {
-    const action = kind === 'delete' ? 'Delete' : diff.oldText === null ? 'Add' : 'Update';
-    lines.push(`*** ${action} File: ${diff.path}`);
-    if (action === 'Update') lines.push(...patchDiffLines(diff.oldText, diff.newText));
-    else lines.push(...textLines(action === 'Delete' ? diff.oldText || '' : diff.newText).map(line => `${action === 'Delete' ? '-' : '+'}${line}`));
-  }
-  lines.push('*** End Patch');
-  return { patch: lines.join('\n'), workdir: cwd };
+  return buildAcpCompletedPatchInput(update, kind, cwd);
 }
 
 function initialToolInput(update: Record<string, any>, cwd: string): unknown {
-  const input = record(update.rawInput);
-  if (['edit', 'delete'].includes(update.kind) && typeof input.path === 'string') {
-    return { ...input, patch: `*** Begin Patch\n*** ${update.kind === 'delete' ? 'Delete' : 'Update'} File: ${input.path}\n*** End Patch`, workdir: cwd };
-  }
-  if (update.rawInput !== undefined) return update.rawInput;
-  if (typeof update.title === 'string' && update.title.trim()) return { description: update.title.trim() };
-  return {};
+  return buildAcpInitialToolInput(update, cwd);
 }
 
 function toolOutput(update: Record<string, any>, name: string): string {
-  const content = Array.isArray(update.content) ? update.content.map((item: unknown) => {
-    const block = record(item);
-    return block.type === 'content' ? record(block.content).text || '' : block.type === 'diff' ? block.newText || '' : '';
-  }).filter(Boolean).join('\n') : '';
-  const raw = record(update.rawOutput);
-  if (name === 'Shell' && (typeof raw.stdout === 'string' || typeof raw.stderr === 'string' || Number.isInteger(raw.exitCode))) {
-    const output = [raw.stdout, raw.stderr].filter(value => typeof value === 'string' && value.length > 0).join('\n') || content;
-    return `${Number.isInteger(raw.exitCode) ? `Process exited with code ${raw.exitCode}\n` : ''}Output:\n${output}`;
-  }
-  if (content) return content;
-  for (const key of ['output', 'content', 'markdown', 'text']) {
-    if (typeof raw[key] === 'string') return raw[key];
-  }
-  if (typeof update.rawOutput === 'string') return update.rawOutput;
-  return update.rawOutput === undefined ? '' : JSON.stringify(update.rawOutput, null, 2);
+  return extractAcpToolOutput(update, name);
 }
 
 /** Direct ACP v1 provider for Doubao CLI (`doubao acp serve`). */
@@ -572,7 +781,9 @@ export class DoubaoAcpProvider implements LLMProvider {
             ...(displayedModel ? { model: displayedModel } : {}),
           });
 
-          const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
+          const steerTracker = createDoubaoSteerTracker(emit);
+          const sentTurnPrompts = new Set<string>([prepareTextAttachmentPrompt(params)]);
+          const tools = new Map<string, { name: string; kind?: string; complete: boolean; input?: unknown }>();
           const handleRequest = async (message: AcpMessage) => {
             if (message.id === undefined) return;
             const payload = record(message.params);
@@ -625,6 +836,18 @@ export class DoubaoAcpProvider implements LLMProvider {
             const payload = record(message.params);
             if (!acceptingUpdates || message.method !== 'session/update' || payload.sessionId !== session!.nativeId) return;
             const update = record(payload.update);
+            if (update.sessionUpdate === 'codelark_cloud_wait') {
+              emit('status', { reasoning: update.reason });
+              return;
+            }
+            if (update.sessionUpdate === 'user_message_chunk') {
+              const text = record(update.content).text;
+              if (typeof text === 'string' && !sentTurnPrompts.has(text)) {
+                emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
+              }
+              return;
+            }
+            if (steerTracker.handle(update)) return;
             if (update.sessionUpdate === 'current_mode_update') {
               const modeId = update.currentModeId;
               if (modeId === 'default' || modeId === 'plan' || modeId === 'bypass_permissions') {
@@ -653,9 +876,13 @@ export class DoubaoAcpProvider implements LLMProvider {
             } else if (typeof update.toolCallId === 'string') {
               let tool = tools.get(update.toolCallId);
               if (!tool) {
-                tool = { name: toolName(update), kind: update.kind, complete: false };
+                tool = { name: toolName(update), kind: update.kind, complete: false, input: initialToolInput(update, session!.cwd) };
                 tools.set(update.toolCallId, tool);
                 emit('tool_use', { id: update.toolCallId, name: tool.name, input: initialToolInput(update, session!.cwd) });
+              } else if (update.rawInput !== undefined || typeof update.title === 'string' && update.title.trim()) {
+                const nextInput = initialToolInput(update, session!.cwd);
+                tool.input = { ...record(tool.input), ...record(nextInput) };
+                emit('tool_use_update', { id: update.toolCallId, name: tool.name, input: tool.input });
               }
               if (!tool.complete && ['completed', 'failed', 'cancelled'].includes(update.status)) {
                 tool.complete = true;
@@ -678,6 +905,7 @@ export class DoubaoAcpProvider implements LLMProvider {
 
           let prompt = prepareTextAttachmentPrompt(params);
           if (!params.doubaoSessionId && params.systemPrompt) prompt = `${params.systemPrompt}\n\n${prompt}`;
+          sentTurnPrompts.add(prompt);
           let stopReason = 'cancelled';
           let retries = 0;
           while (!interrupted) {
@@ -700,6 +928,7 @@ export class DoubaoAcpProvider implements LLMProvider {
               const retryKind = retryableError(failure);
               if (!retryKind || retries >= RETRY_LIMIT || !client.connected
                 || [...tools.values()].some(tool => !tool.complete) || waitingPermissions.size) {
+                steerTracker.flushUnstarted('因上一轮执行失败未能接续');
                 throw new Error(failure);
               }
               retries++;
@@ -713,13 +942,30 @@ export class DoubaoAcpProvider implements LLMProvider {
               });
               retryWake = undefined;
               if (interrupted) break;
-              prompt = RETRY_PROMPT;
+              const unsent = steerTracker.consumeUnsent();
+              prompt = unsent
+                ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                : RETRY_PROMPT;
+              sentTurnPrompts.add(prompt);
               continue;
             }
             stopReason = typeof result?.stopReason === 'string' ? result.stopReason : 'unknown';
+            const unsent = stopReason === 'end_turn' ? steerTracker.consumeUnsent() : undefined;
+            if (unsent && !interrupted) {
+              prompt = unsent;
+              sentTurnPrompts.add(prompt);
+              tools.clear();
+              emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+              continue;
+            }
             break;
           }
-          if (interrupted) stopReason = 'cancelled';
+          if (interrupted) {
+            stopReason = 'cancelled';
+            steerTracker.flushUnstarted('已取消');
+          } else if (stopReason !== 'end_turn') {
+            steerTracker.flushUnstarted('因上一轮未正常结束未能接续');
+          }
           if (stopReason !== 'cancelled') markAccepted();
           if (!['end_turn', 'cancelled'].includes(stopReason)) emit('error', `豆包 ACP 本轮未正常完成：${stopReason}`);
           const finalModel = displayedModelFromConfigOptions(session.configOptions);
@@ -761,11 +1007,15 @@ export class DoubaoAcpProvider implements LLMProvider {
     const pendingPerms = this.pendingPerms;
     const options = this.options;
     let activeHost: AcpHostClient | undefined;
-    let activeTurnId: string | undefined;
+    let activeTurnId: string | undefined = params.reattachAcpTurnId;
 
     return new ReadableStream<string>({
       async start(controller) {
+        let visibleCloudUpdates = 0;
+        const passiveRecovery = Boolean(params.reattachAcpTurnId);
         const emit = (type: string, data: unknown) => {
+          if (['text', 'tool_use', 'tool_result', 'history_item'].includes(type)) visibleCloudUpdates++;
+          if (passiveRecovery && visibleCloudUpdates === 0 && type === 'task_update') return;
           if (!readerCanceled) controller.enqueue(sseEvent(type, data));
         };
         const waitingPermissions = new Map<string, string>();
@@ -798,7 +1048,7 @@ export class DoubaoAcpProvider implements LLMProvider {
           const host = options.hostClient || (params.reattachAcpTurnId
             ? await tryConnectExistingAcpHost()
             : await getSharedAcpHostClient());
-          if (!host) throw new Error('待续接的豆包 ACP 后台暂时无法连接。');
+          if (!host) throw new AcpHostTransportError('待续接的豆包 ACP 后台暂时无法连接。');
           activeHost = host;
           const sessionKey = makeAcpSessionKey('doubao', params.sessionId);
           const cwd = path.resolve(params.workingDirectory || process.cwd());
@@ -811,6 +1061,8 @@ export class DoubaoAcpProvider implements LLMProvider {
           let effectiveCwd = cwd;
           let currentModeId: DoubaoAcpModeId = desiredModeId;
           let configOptions: Array<Record<string, any>> = [];
+          const sentTurnPrompts = new Set<string>([prepareTextAttachmentPrompt(params)]);
+          const steerTracker = createDoubaoSteerTracker(emit);
 
           if (params.reattachAcpTurnId) {
             const fetched = await host.getTurn(params.reattachAcpTurnId);
@@ -818,6 +1070,9 @@ export class DoubaoAcpProvider implements LLMProvider {
               throw new Error(`找不到待续接的豆包 ACP 轮次：${params.reattachAcpTurnId}`);
             }
             currentTurn = fetched;
+            if (fetched.meta.requestMessageId?.startsWith('steer:') && fetched.meta.userText) {
+              sentTurnPrompts.add(fetched.meta.userText);
+            }
             nativeSessionId = fetched.nativeSessionId || params.doubaoSessionId;
             effectiveCwd = fetched.meta.cwd || cwd;
             const sessionStatus = await host.getSessionStatus(sessionKey).catch(() => null);
@@ -835,41 +1090,18 @@ export class DoubaoAcpProvider implements LLMProvider {
           } else {
             const clearedModelOverride = Boolean(hostedDoubaoAppliedModel.get(params.sessionId) && !requestedModel);
             const clearedEffortOverride = Boolean(hostedDoubaoAppliedEffort.get(params.sessionId) && !requestedEffort);
-            const fingerprint = JSON.stringify({
-              cwd,
-              nativeId: params.doubaoSessionId || '',
-              ...(clearedModelOverride || clearedEffortOverride ? { resetAt: Date.now() } : {}),
-            });
-            const launchArgs = [
-              'acp', 'serve',
-              '-C', cwd,
-              ...(requestedModel ? ['--model', requestedModel] : []),
-              ...(requestedEffort ? ['--effort', requestedEffort] : []),
-              ...(options.args || []),
-            ];
-            const ensured = await host.ensureSession({
-              sessionKey,
-              runtime: 'doubao',
-              bridgeSessionId: params.sessionId,
-              executable: options.executable || resolveDoubaoExecutable(options.env),
-              args: launchArgs,
-              cwd,
-              env: options.env as Record<string, string | undefined> | undefined,
-              stdinPipe: true,
-              requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
-              label: 'Doubao ACP',
-              fingerprint,
-              initializeParams: {
-                protocolVersion: 1,
-                clientInfo: { name: 'codelark', version: '0.6.0' },
-                clientCapabilities: {},
-              },
+            const ensured = await ensureDoubaoHostSessionWithRetry(host, buildDoubaoHostSessionEnsureParams({
+              sessionId: params.sessionId,
               nativeSessionId: params.doubaoSessionId,
-              requireLoadCapability: true,
-              loadUnsupportedMessage: '当前豆包 CLI ACP 版本不支持恢复会话，未创建替代会话或重发输入。',
-              duplicateNativeMessage: '这个豆包 ACP 会话已有执行者，未启动第二个进程。',
-              missingNativeIdMessage: '豆包 ACP 未返回原生会话 ID。',
-            });
+              cwd,
+              model: requestedModel,
+              reasoningEffort: requestedEffort,
+              executable: options.executable,
+              extraArgs: options.args,
+              env: options.env,
+              requestTimeoutMs: options.requestTimeoutMs,
+              resetFingerprint: clearedModelOverride || clearedEffortOverride,
+            }), options.retryDelayMs ?? 600, options.reclaimBrokenSharedProcesses ?? (options.hostClient ? async () => [] : reclaimBrokenDoubaoSharedProcesses));
             if (clearedModelOverride) hostedDoubaoAppliedModel.delete(params.sessionId);
             if (clearedEffortOverride) hostedDoubaoAppliedEffort.delete(params.sessionId);
 
@@ -945,6 +1177,7 @@ export class DoubaoAcpProvider implements LLMProvider {
 
             let prompt = prepareTextAttachmentPrompt(params);
             if (!params.doubaoSessionId && params.systemPrompt) prompt = `${params.systemPrompt}\n\n${prompt}`;
+            sentTurnPrompts.add(prompt);
             const started = await host.startTurn({
               sessionKey,
               prompt: [{ type: 'text', text: prompt }],
@@ -968,7 +1201,29 @@ export class DoubaoAcpProvider implements LLMProvider {
           for (;;) {
             activeTurnId = currentTurn.turnId;
             params.onHostedAcpTurn?.(currentTurn.turnId);
-            const tools = new Map<string, { name: string; kind?: string; complete: boolean }>();
+            const tools = new Map<string, { name: string; kind?: string; complete: boolean; input?: unknown }>();
+            const priorDelivered = params.doubaoDeliveredCloudMessages && params.doubaoDeliveredCloudMessages.nativeSessionId === nativeSessionId
+              ? params.doubaoDeliveredCloudMessages.messages : {};
+            const delivered = new Map(Object.entries(priorDelivered));
+            const streamedTexts = new Map<string, string>();
+            const oldAnswers = new Set<string>();
+            for (const item of params.conversationHistory || []) {
+              if (item.role !== 'assistant') continue;
+              try {
+                const blocks = JSON.parse(item.content);
+                if (!Array.isArray(blocks)) continue;
+                for (const block of blocks) {
+                  if (block.type === 'text' && typeof block.text === 'string') oldAnswers.add(block.text);
+                  if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && !delivered.has(block.tool_use_id)) {
+                    delivered.set(block.tool_use_id, { turnId: 'stored-history', terminal: true });
+                  }
+                }
+              } catch { oldAnswers.add(item.content); }
+            }
+            const remember = (id: string, delivery: { turnId: string; text?: string; terminal?: boolean }) => {
+              delivered.set(id, delivery);
+              if (nativeSessionId) params.onDoubaoCloudMessageDelivered?.(nativeSessionId, id, delivery);
+            };
 
             const waitPermission = async (req: AcpPendingServerRequest) => {
               const payload = record(req.params);
@@ -1000,6 +1255,39 @@ export class DoubaoAcpProvider implements LLMProvider {
               cancelTimeoutMs: options.cancelTimeoutMs,
               onSessionUpdate: (payload) => {
                 const update = record(payload.update);
+                const cloudId = typeof update.toolCallId === 'string' ? update.toolCallId : typeof update.messageId === 'string' ? update.messageId : undefined;
+                const previous = cloudId ? delivered.get(cloudId) : undefined;
+                if (!currentTurn.meta?.requestMessageId && update.sessionUpdate === 'agent_message_chunk' && cloudId && !previous && oldAnswers.has(record(update.content).text)) {
+                  remember(cloudId, { turnId: 'stored-history', text: record(update.content).text });
+                  return;
+                }
+                if (cloudId && previous?.turnId !== currentTurn.turnId && previous) {
+                  if (typeof update.toolCallId === 'string' && previous.terminal) return;
+                  if (typeof update.messageId === 'string' && typeof previous.text === 'string') {
+                    const content = record(update.content), text = content.text;
+                    if (typeof text === 'string' && (text === previous.text || previous.text.startsWith(text))) return;
+                    if (typeof text === 'string' && text.startsWith(previous.text)) update.content = { ...content, text: text.slice(previous.text.length) };
+                  }
+                }
+                if (cloudId && typeof update.messageId === 'string' && typeof record(update.content).text === 'string') {
+                  const currentText = streamedTexts.get(cloudId) || '';
+                  const prefix = previous?.turnId !== currentTurn.turnId ? previous?.text || '' : '';
+                  const text = currentText + record(update.content).text;
+                  streamedTexts.set(cloudId, text);
+                  remember(cloudId, { turnId: currentTurn.turnId, text: prefix + text });
+                }
+                if (update.sessionUpdate === 'codelark_cloud_wait') {
+                  emit('status', { reasoning: update.reason });
+                  return;
+                }
+                if (update.sessionUpdate === 'user_message_chunk') {
+                  const text = record(update.content).text;
+                  if (typeof text === 'string' && !sentTurnPrompts.has(text)) {
+                    emit('history_item', { type: 'markdown', role: 'user', content: formatUserPromptForDisplay(text) });
+                  }
+                  return;
+                }
+                if (steerTracker.handle(update)) return;
                 if (update.sessionUpdate === 'current_mode_update') {
                   const modeId = update.currentModeId;
                   if (modeId === 'default' || modeId === 'plan' || modeId === 'bypass_permissions') {
@@ -1028,9 +1316,13 @@ export class DoubaoAcpProvider implements LLMProvider {
                 } else if (typeof update.toolCallId === 'string') {
                   let tool = tools.get(update.toolCallId);
                   if (!tool) {
-                    tool = { name: toolName(update), kind: update.kind, complete: false };
+                    tool = { name: toolName(update), kind: update.kind, complete: false, input: initialToolInput(update, effectiveCwd) };
                     tools.set(update.toolCallId, tool);
                     emit('tool_use', { id: update.toolCallId, name: tool.name, input: initialToolInput(update, effectiveCwd) });
+                  } else if (update.rawInput !== undefined || typeof update.title === 'string' && update.title.trim()) {
+                    const nextInput = initialToolInput(update, effectiveCwd);
+                    tool.input = { ...record(tool.input), ...record(nextInput) };
+                    emit('tool_use_update', { id: update.toolCallId, name: tool.name, input: tool.input });
                   }
                   if (!tool.complete && ['completed', 'failed', 'cancelled'].includes(update.status)) {
                     tool.complete = true;
@@ -1047,6 +1339,7 @@ export class DoubaoAcpProvider implements LLMProvider {
                       is_error: update.status !== 'completed' || (tool.name === 'Shell' && Number.isInteger(exitCode) && exitCode !== 0),
                       show_output: !patch || Boolean(output),
                     });
+                    remember(update.toolCallId, { turnId: currentTurn.turnId, terminal: true });
                   }
                 }
               },
@@ -1055,7 +1348,9 @@ export class DoubaoAcpProvider implements LLMProvider {
                 if (req.method === 'session/request_permission') {
                   markAccepted();
                   const choices = Array.isArray(payload.options) ? payload.options : [];
-                  if (currentModeId === 'bypass_permissions') {
+                  const liveTurn = await host.getTurn(currentTurn.turnId);
+                  const permissionMode = liveTurn?.meta.doubaoMode || currentModeId;
+                  if (permissionMode === 'bypass_permissions') {
                     const autoAllow = choices.find((choice: any) => choice.kind === 'allow_always')
                       || choices.find((choice: any) => choice.kind === 'allow_once')
                       || choices.find((choice: any) => String(choice.kind || '').startsWith('allow'));
@@ -1131,17 +1426,24 @@ export class DoubaoAcpProvider implements LLMProvider {
                   params.abortController?.signal.addEventListener('abort', wake, { once: true });
                 });
                 if (params.abortController?.signal.aborted) {
+                  steerTracker.flushUnstarted('已取消');
                   emit('result', { ...(nativeSessionId ? { session_id: nativeSessionId } : {}), outcome: 'aborted', stop_reason: 'cancelled' });
                   return;
                 }
+                const unsent = steerTracker.consumeUnsent();
+                const retryPrompt = unsent
+                  ? `${RETRY_PROMPT}\n\n另外，上一轮结束前尚未进入上下文的用户追加指令如下，请一并执行：\n\n${unsent}`
+                  : RETRY_PROMPT;
+                sentTurnPrompts.add(retryPrompt);
                 const started = await host.startTurn({
                   sessionKey,
-                  prompt: [{ type: 'text', text: RETRY_PROMPT }],
-                  meta: currentTurn.meta,
+                  prompt: [{ type: 'text', text: retryPrompt }],
+                  meta: unsent ? { ...(currentTurn.meta || {}), userText: unsent } : (currentTurn.meta || {}),
                 });
                 currentTurn = started.turn;
                 continue;
               }
+              steerTracker.flushUnstarted('因上一轮执行失败未能接续');
               emit('error', outcome.error);
               emit('result', {
                 ...(outcome.nativeSessionId || nativeSessionId ? { session_id: outcome.nativeSessionId || nativeSessionId } : {}),
@@ -1152,7 +1454,30 @@ export class DoubaoAcpProvider implements LLMProvider {
               return;
             }
 
-            if (outcome.status !== 'aborted') markAccepted();
+            if (outcome.status === 'completed' && !params.abortController?.signal.aborted) {
+              const unsent = steerTracker.consumeUnsent();
+              if (unsent) {
+                await host.ackTurn(currentTurn.turnId).catch(() => {});
+                emit('status', { reasoning: '上一轮已结束，正在自动接续执行追加指令。' });
+                sentTurnPrompts.add(unsent);
+                const started = await host.startTurn({
+                  sessionKey,
+                  prompt: [{ type: 'text', text: unsent }],
+                  meta: {
+                    ...(currentTurn.meta || {}),
+                    requestMessageId: currentTurn.meta?.requestMessageId || `steer:${params.sessionId}:${Date.now()}`,
+                    userText: unsent,
+                  },
+                });
+                currentTurn = started.turn;
+                continue;
+              }
+            } else {
+              steerTracker.flushUnstarted(outcome.status === 'aborted' || params.abortController?.signal.aborted ? '已取消' : '因上一轮未正常结束未能接续');
+            }
+
+            const emptyCloudReplay = Boolean(params.reattachAcpTurnId && !currentTurn.meta?.requestMessageId && visibleCloudUpdates === 0);
+            if (outcome.status !== 'aborted' && !emptyCloudReplay) markAccepted();
             const finalModel = displayedModelFromConfigOptions(configOptions);
             emit('result', {
               ...(outcome.nativeSessionId || nativeSessionId ? { session_id: outcome.nativeSessionId || nativeSessionId } : {}),
@@ -1160,10 +1485,15 @@ export class DoubaoAcpProvider implements LLMProvider {
               outcome: outcome.status,
               stop_reason: outcome.stopReason || (outcome.status === 'aborted' ? 'cancelled' : 'end_turn'),
               hosted_turn_id: currentTurn.turnId,
+              ...(emptyCloudReplay ? { suppress_empty_cloud_replay: true } : {}),
             });
             return;
           }
         } catch (error) {
+          if (activeTurnId && error instanceof AcpHostTransportError) {
+            emit('result', { detached: true, hosted_turn_id: activeTurnId });
+            return;
+          }
           emit('error', errorMessage(error));
           emit('result', {
             ...(params.doubaoSessionId ? { session_id: params.doubaoSessionId } : {}),

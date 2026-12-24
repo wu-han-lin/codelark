@@ -6,11 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CODELARK_HOME } from '../../configuration/paths.js';
+import { clearCursorParentSessionEnv } from '../cursor/environment.js';
 import { AcpRpcError } from './client.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
   acpHostEndpoint,
   isAcpTurnActiveStatus,
+  legacyTmpAcpHostEndpoint,
   type AcpCardCheckpoint,
   type AcpHostHelloResult,
   type AcpHostPushEnvelope,
@@ -81,6 +83,9 @@ function connectSocket(socketPath: string, timeoutMs = 2_000): Promise<net.Socke
   });
 }
 
+/** A lost observer connection is not a terminal result from the native turn. */
+export class AcpHostTransportError extends Error {}
+
 export class AcpHostClient {
   private sequence = 0;
   private pending = new Map<number, {
@@ -99,7 +104,7 @@ export class AcpHostClient {
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => this.receive(chunk));
     socket.on('error', (error) => this.handleDisconnect(error instanceof Error ? error : new Error(String(error))));
-    socket.on('close', () => this.handleDisconnect(new Error('ACP Host 连接已关闭。')));
+    socket.on('close', () => this.handleDisconnect(new AcpHostTransportError('ACP Host 连接已关闭。')));
   }
 
   get connected(): boolean {
@@ -136,14 +141,14 @@ export class AcpHostClient {
 
   request<T = unknown>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
     if (this.failure || this.socket.destroyed) {
-      return Promise.reject(this.failure || new Error('ACP Host 连接已关闭。'));
+      return Promise.reject(this.failure || new AcpHostTransportError('ACP Host 连接已关闭。'));
     }
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs > 0
         ? setTimeout(() => {
           this.pending.delete(id);
-          reject(new Error(`ACP Host 请求超时：${method}`));
+          reject(new AcpHostTransportError(`ACP Host 请求超时：${method}`));
         }, timeoutMs)
         : undefined;
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject, timer });
@@ -308,6 +313,7 @@ export class AcpHostClient {
 
   private handleDisconnect(error: Error): void {
     if (this.failure) return;
+    error = error instanceof AcpHostTransportError ? error : new AcpHostTransportError(error.message, { cause: error });
     this.failure = error;
     for (const pending of this.pending.values()) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -339,7 +345,7 @@ function currentHome(): string {
 }
 
 function buildHostChildEnv(home: string, socketPath: string, codeHash: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = clearCursorParentSessionEnv({ ...process.env });
   delete env.NODE_OPTIONS;
   env.CODELARK_HOME = home;
   env.CODELARK_ACP_HOST_SOCKET = socketPath;
@@ -379,6 +385,16 @@ async function spawnDetachedAcpHost(home: string, socketPath: string): Promise<A
   throw new Error(`启动独立 ACP Host 失败：${lastError instanceof Error ? lastError.message : String(lastError)}`);
 }
 
+async function tryConnectEndpoint(socketPath: string, timeoutMs = 1_500): Promise<AcpHostClient | undefined> {
+  try {
+    return await connectAcpHostAt(socketPath, timeoutMs);
+  } catch (error) {
+    // A timed-out handshake is not evidence that a live host can be replaced.
+    if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+    return undefined;
+  }
+}
+
 /**
  * Connect to an already-running ACP Host without spawning one.
  * Used at Bridge startup to check for active/unacked turns to re-attach.
@@ -386,43 +402,48 @@ async function spawnDetachedAcpHost(home: string, socketPath: string): Promise<A
 export async function tryConnectExistingAcpHost(home = currentHome()): Promise<AcpHostClient | null> {
   if (sharedClient?.connected) return sharedClient;
   const socketPath = acpHostEndpoint(home);
-  try {
-    const client = await connectAcpHostAt(socketPath, 1_500);
-    sharedClient = client;
-    client.onDisconnect(() => {
-      if (sharedClient === client) sharedClient = null;
-    });
-    return client;
-  } catch {
-    return null;
+  const legacyPath = legacyTmpAcpHostEndpoint(home);
+  const candidates = legacyPath !== socketPath ? [socketPath, legacyPath] : [socketPath];
+  for (const candidate of candidates) {
+    try {
+      const client = await connectAcpHostAt(candidate, 1_500);
+      sharedClient = client;
+      client.onDisconnect(() => {
+        if (sharedClient === client) sharedClient = null;
+      });
+      return client;
+    } catch {
+      // Try next endpoint candidate.
+    }
   }
+  return null;
 }
 
 /**
  * Get or lazily spawn the detached persistent ACP Host for this CODELARK_HOME.
- * If an idle host is running an older build, transparently upgrades it; if active
- * or unacked turns exist, stays seamlessly connected without interrupting them.
+ * If an idle host is running an older build or legacy /tmp endpoint, transparently
+ * upgrades it; if active or unacked turns exist, stays seamlessly connected.
  */
 export async function getSharedAcpHostClient(home = currentHome()): Promise<AcpHostClient> {
   if (sharedConnecting) return sharedConnecting;
 
   sharedConnecting = (async () => {
     const socketPath = acpHostEndpoint(home);
+    const legacyPath = legacyTmpAcpHostEndpoint(home);
     const entry = resolveAcpHostEntrypoint();
     let existing = sharedClient?.connected ? sharedClient : undefined;
     if (!existing) {
-      try {
-        existing = await connectAcpHostAt(socketPath, 1_500);
-      } catch (error) {
-        // A timed-out handshake is not evidence that a live host can be replaced.
-        if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+      existing = await tryConnectEndpoint(socketPath, 1_500);
+      if (!existing && legacyPath !== socketPath) {
+        existing = await tryConnectEndpoint(legacyPath, 1_500);
       }
     }
     if (existing) {
       const hello = await existing.hello();
+      const onPreferredEndpoint = existing.socketPath === socketPath;
       if (
         hello.protocolVersion === ACP_HOST_PROTOCOL_VERSION
-        && (hello.codeHash === entry.codeHash || hello.activeTurnCount > 0 || hello.unackedTurnCount > 0)
+        && ((onPreferredEndpoint && hello.codeHash === entry.codeHash) || hello.activeTurnCount > 0 || hello.unackedTurnCount > 0)
       ) {
         if (sharedClient !== existing) {
           sharedClient = existing;
@@ -432,7 +453,7 @@ export async function getSharedAcpHostClient(home = currentHome()): Promise<AcpH
         }
         return existing;
       }
-      // Host is idle and outdated; recycle cleanly to pick up the new acp-host build.
+      // Host is idle and outdated (or still on the legacy /tmp socket); recycle cleanly.
       const shut = await existing.shutdownHost(false);
       if (!shut.ok) {
         if (sharedClient !== existing) {

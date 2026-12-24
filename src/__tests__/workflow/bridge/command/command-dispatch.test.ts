@@ -51,7 +51,7 @@ import {
   persistAndPinLatestThreadTableMessage,
 } from '../../../../bridge/command/thread-table-message-pins.js';
 import { listEveryTasks } from '../../../../bridge/automation/every-tasks.js';
-import { listThenTasks, updateThenTask } from '../../../../bridge/automation/then-tasks.js';
+import { createThenTask, listThenTasks, updateThenTask } from '../../../../bridge/automation/then-tasks.js';
 import {
   buildCodexSandboxArgs,
   detectCodexSandboxCliStyleFromHelp,
@@ -99,6 +99,9 @@ import type { LLMProvider, StreamChatParams } from '../../../../runtime/contract
 import { resolveConfigPaths } from '../../../../configuration/sources.js';
 import { LARGE_FILE_UPLOAD_THRESHOLD_BYTES } from '../../../../bridge/command/file-upload-confirmations.js';
 import { requestCodexDesktopRestart } from '../../../../bridge/command/codex-desktop-restart-confirmation.js';
+import { startAcpHostServer } from '../../../../runtime/acp/host-server.js';
+import { acpHostEndpoint } from '../../../../runtime/acp/host-protocol.js';
+import { detachSharedAcpHostClient, tryConnectExistingAcpHost } from '../../../../runtime/acp/host-client.js';
 
 const DATA_DIR = path.join(CODELARK_HOME, 'data');
 const HOME_CONFIG_TOML_PATH = resolveConfigPaths({ codelarkHome: CODELARK_HOME }).homeToml;
@@ -2161,7 +2164,7 @@ describe('command-dispatch', () => {
     assert.deepEqual(card?.tags, ['codex', '019e7d66...card01']);
     assert.match(card?.title || '', /Codex Card title/);
     assert.equal(card?.selects?.[0]?.id, 'cur_runtime');
-    assert.deepEqual(card?.selects?.[0]?.options.map((option) => option.text), ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao']);
+    assert.deepEqual(card?.selects?.[0]?.options.map((option) => option.text), ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao', 'Antigravity (agy)', 'ACP 框架']);
     assert.equal(parseCommandCallbackData(card?.selects?.[0]?.selectedCallbackData || '')?.commandText, '/current-runtime codex');
     assert.equal(card?.form?.layout, 'two_column');
     assert.equal(card?.form?.inputElementId, undefined);
@@ -4603,7 +4606,7 @@ enabled = true
     assert.match(currentCard?.subtitle || '', /zcode_session_id: sess_current_zcode/);
     assert.deepEqual(
       currentCard?.selects?.[0]?.options.map((option) => option.text),
-      ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao'],
+      ['通用配置', 'Codex', 'Claude Code', 'Kimi Code', 'Cursor Agent', 'ZCode', 'Doubao', 'Antigravity (agy)', 'ACP 框架'],
     );
 
     await handleBridgeCommand(adapter, { address, text: '/runtime codex', messageId: 'zcode-2' } as any, '/runtime codex', deps);
@@ -6663,7 +6666,7 @@ enabled = true
     assert.match(sent.at(-1)?.richCard?.footer?.[1] || '', /Provider.*tmux.*sdk/);
     assert.deepEqual(
       sent.at(-1)?.richCard?.selects?.[0]?.options.map((option: any) => option.text),
-      ['通用配置', 'Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao', 'Bridge', '通道配置（feishu-default）'],
+      ['通用配置', 'Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao', 'Antigravity (agy)', '通用 ACP 框架', 'Bridge', '通道配置（feishu-default）'],
     );
     assert.deepEqual(sent.at(-1)?.richCard?.sections, []);
     assert.deepEqual(
@@ -7797,7 +7800,7 @@ enabled = true
     assert.equal(message?.richCard?.tableBlocks?.[0]?.table.rows.length, 20);
     assert.equal(message?.richCard?.tableBlocks?.[0]?.selects?.[0]?.options.length, 20);
     assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[1]?.options.map((option) => option.text), ['显示 20', '显示 50', '显示 100']);
-    assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[2]?.options.map((option) => option.text), ['Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao']);
+    assert.deepEqual(message?.richCard?.tableBlocks?.[0]?.selects?.[2]?.options.map((option) => option.text), ['Codex', 'Claude', 'Kimi', 'Cursor', 'ZCode', 'Doubao', 'Antigravity', 'ACP']);
     assert.deepEqual(
       message?.richCard?.tableBlocks?.[0]?.actions?.map((row) => row.map((action) => action.text)),
       [['接管', '归档', '新建'], ['解绑', '刷新']],
@@ -11438,7 +11441,7 @@ enabled = true
     }
   });
 
-  it('recovers provider tmux auto-forward input when the startup selection callback outlives its waiter', async () => {
+  for (const expiredLoop of [false, true]) it(`recovers provider tmux auto-forward after waiter loss (expired loop: ${expiredLoop})`, async () => {
     const settings = makeSettings();
     const store = new JsonFileStore(settings, { dynamicSettings: true });
     initBridgeContext({
@@ -11479,6 +11482,10 @@ enabled = true
         },
       });
 
+      const loop = expiredLoop ? createThenTask({ bridgeSessionId: binding.bridgeSessionId, address, prompt: 'expired input', loop: true,
+        deadline: { until: '2000-01-01T00:00:00.000Z', timeZone: 'UTC' } }) : null;
+      if (loop) updateThenTask(loop.id, { status: 'running' });
+
       const permissionRequestId = `codex-selection:update:provider-auto-forward-startup:${binding.bridgeSessionId}:orphan`;
       forwardPermissionRequest(
         adapter,
@@ -11506,6 +11513,7 @@ enabled = true
         binding.bridgeSessionId,
         [{
           kind: 'tmux-provider-auto-forward',
+          ...(loop ? { loopTaskId: loop.id } : {}),
           version: 1,
           target: tmuxSession,
           actions: [
@@ -11544,8 +11552,13 @@ enabled = true
       assert.ok(firstDownIndex > firstCaptureIndex, 'selection choice should be sent after prompt capture');
       assert.ok(enterIndex > firstDownIndex, 'selection should be confirmed before readiness wait');
       assert.ok(readyCaptureIndex > enterIndex, 'recovery should wait for the TUI to become ready');
-      assert.ok(pasteIndex > readyCaptureIndex, 'original auto-forward input should be sent after readiness returns');
-      assert.match(sent.at(-1)?.text || '', /已继续转发原始消息/);
+      if (expiredLoop) {
+        assert.equal(pasteIndex, -1, 'a recovered callback must not submit an expired loop');
+        assert.match(sent.at(-1)?.text || '', /已到截止时间/);
+      } else {
+        assert.ok(pasteIndex > readyCaptureIndex, 'original auto-forward input should be sent after readiness returns');
+        assert.match(sent.at(-1)?.text || '', /已继续转发原始消息/);
+      }
     } finally {
       restoreProcessEnv(oldEnv);
       fs.rmSync(fakeTmux.binDir, { recursive: true, force: true });
@@ -12416,6 +12429,113 @@ enabled = true
         process.env.TMUX_FAKE_LOG = oldFakeLog;
       }
       fs.rmSync(fakeTmux.binDir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs /yolo on to an active Cursor ACP turn and clears pending session/request_permission without restart', async () => {
+    const store = initTestContext();
+    const deps = {
+      getActiveTask: () => undefined,
+      diagnoseSessionHealth: async () => null,
+      diagnoseAllActiveSessions: async () => [],
+    };
+    const session = store.createSession('Cursor ACP Yolo', 'default', undefined, DEFAULT_WORKSPACE_ROOT);
+    store.updateSession(session.id, { runtime: { activeRuntime: 'cursor', cursor: { provider: 'acp', force: false } } });
+    const address = { channelType: 'feishu' as const, chatId: 'cursor-acp-yolo-live-sync' };
+    store.upsertChannelChat({ ...address, bridgeSessionId: session.id });
+    const sent: string[] = [];
+    const adapter = {
+      channelType: 'feishu' as const,
+      provider: 'feishu',
+      send: async (msg: { text: string }) => {
+        sent.push(msg.text);
+        return { ok: true, messageId: `sent-${sent.length}` };
+      },
+    } as any;
+
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    let onNativeMessage: ((msg: Record<string, unknown>) => void) | undefined;
+    const responded: Array<{ id: unknown; result: unknown }> = [];
+    const prevDisable = process.env.CODELARK_ACP_HOST_DISABLE;
+    delete process.env.CODELARK_ACP_HOST_DISABLE;
+    const server = await startAcpHostServer({
+      socketPath: acpHostEndpoint(CODELARK_HOME),
+      codeHash: 'test-build',
+      clientFactory: async () => ({
+        connected: true,
+        async request<T>(method: string): Promise<T> {
+          if (method === 'session/new') return { sessionId: 'native-cursor-yolo' } as T;
+          if (method === 'session/prompt') { await waiting; return { stopReason: 'end_turn' } as T; }
+          return {} as T;
+        },
+        notify() {},
+        respond(id: unknown, result: unknown) { responded.push({ id, result }); },
+        reject() {},
+        onMessage(cb: (msg: Record<string, unknown>) => void) { onNativeMessage = cb; return () => { onNativeMessage = undefined; }; },
+        onDisconnect() { return () => {}; },
+        close() {},
+      }),
+    });
+
+    try {
+      const host = await tryConnectExistingAcpHost(CODELARK_HOME);
+      assert.ok(host);
+      const sessionKey = `cursor:${session.id}`;
+      await host.ensureSession({
+        sessionKey,
+        runtime: 'cursor',
+        bridgeSessionId: session.id,
+        executable: 'fixture',
+        args: [],
+        cwd: DEFAULT_WORKSPACE_ROOT,
+        label: 'Cursor ACP',
+        fingerprint: 'test-yolo-sync',
+        initializeParams: { protocolVersion: 1 },
+      });
+      const { turn } = await host.startTurn({
+        sessionKey,
+        prompt: [{ type: 'text', text: 'do work' }],
+        meta: { runtime: 'cursor', bridgeSessionId: session.id, cursorForce: false },
+      });
+      assert.ok(onNativeMessage);
+      onNativeMessage({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'native-cursor-yolo',
+          toolCall: { toolCallId: 'tool-1', title: 'ps' },
+          options: [
+            { optionId: 'allow-once', kind: 'allow_once' },
+            { optionId: 'allow-always', kind: 'allow_always' },
+          ],
+        },
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal((await host.getTurn(turn.turnId))?.status, 'waiting_permission');
+
+      await handleBridgeCommand(
+        adapter,
+        { address, text: '/yolo on', messageId: 'incoming-cursor-yolo-on' } as any,
+        '/yolo on',
+        deps,
+      );
+
+      assert.equal(sent.length, 1);
+      assert.match(sent[0], /已切换 Cursor Agent 模式/);
+      assert.match(sent[0], /当前轮已同步为 yolo：已自动放行当前挂起的权限请求/);
+      assert.deepEqual(responded.find(entry => entry.id === 77), {
+        id: 77,
+        result: { outcome: { outcome: 'selected', optionId: 'allow-always' } },
+      });
+      assert.equal((await host.getTurn(turn.turnId))?.meta.cursorForce, true);
+      assert.equal((await host.getTurn(turn.turnId))?.status, 'running');
+    } finally {
+      release();
+      detachSharedAcpHostClient();
+      await server.close(true);
+      if (prevDisable !== undefined) process.env.CODELARK_ACP_HOST_DISABLE = prevDisable;
     }
   });
 });

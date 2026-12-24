@@ -49,10 +49,13 @@ import {
   parseContextUsageInfo,
   type ContextUsageInfo,
 } from '../../../shared/progress/context-usage.js';
-import { resolveClaudeRuntimeConfig, resolveCodexInvocationModel, resolveCursorInvocationModel, resolveCursorRuntimeConfig, resolveDoubaoRuntimeConfig, resolveKimiRuntimeConfig, resolveSessionRuntimeConfig, resolveZcodeRuntimeConfig } from '../../session/support.js';
+import { resolveAcpRuntimeConfig, resolveAgyRuntimeConfig, resolveClaudeRuntimeConfig, resolveCodexInvocationModel, resolveCursorInvocationModel, resolveCursorRuntimeConfig, resolveDoubaoRuntimeConfig, resolveKimiRuntimeConfig, resolveSessionRuntimeConfig, resolveZcodeRuntimeConfig } from '../../session/support.js';
 import { migrateLegacyCursorCliSessionToAcp } from '../../../runtime/cursor/acp-session-policy.js';
 import {
   getSessionActiveRuntime,
+  getSessionAcpAgentId,
+  getSessionAcpSessionId,
+  getSessionAgySessionId,
   getSessionClaudeSessionId,
   getSessionCodexThreadId,
   getSessionKimiSessionId,
@@ -68,6 +71,8 @@ import {
   setSessionCursorIdentityUpdate,
   setSessionZcodeIdentityUpdate,
   setSessionDoubaoIdentityUpdate,
+  setSessionAgyIdentityUpdate,
+  setSessionAcpIdentityUpdate,
 } from '../../../domain/session-runtime.js';
 import type { RuntimeAgent } from '../../../domain/session.js';
 
@@ -130,8 +135,9 @@ export interface ConversationResult {
   tokenUsage: TokenUsage | null;
   hasError: boolean;
   outcome?: RuntimeTurnOutcome;
-  /** True when the bridge cleanly detached from a still-running persistent ACP host turn on shutdown. */
+  /** True when the observer detached from a persistent ACP turn for shutdown or connection recovery. */
   detached?: boolean;
+  suppressEmptyCloudReplay?: boolean;
   /** Durable turn ID on persistent `acp-host` when this turn ran on or re-attached to `acp-host`. */
   hostedTurnId?: string;
   errorMessage: string;
@@ -242,6 +248,8 @@ export async function processMessage(
     const cursorRuntimeConfig = activeRuntime === 'cursor' ? resolveCursorRuntimeConfig(session, binding) : null;
     const zcodeRuntimeConfig = activeRuntime === 'zcode' ? resolveZcodeRuntimeConfig(session, binding) : null;
     const doubaoRuntimeConfig = activeRuntime === 'doubao' ? resolveDoubaoRuntimeConfig(session, binding) : null;
+    const agyRuntimeConfig = activeRuntime === 'agy' ? resolveAgyRuntimeConfig(session, binding) : null;
+    const acpRuntimeConfig = activeRuntime === 'acp' ? resolveAcpRuntimeConfig(session, binding) : null;
 
     if (cursorRuntimeConfig && cursorRuntimeConfig.transport !== 'desktop' && getSessionCursorSessionId(session)
       && !getSessionCursorSessionIdForProvider(session, cursorRuntimeConfig.provider)) {
@@ -285,9 +293,16 @@ export async function processMessage(
       : undefined;
     const zcodeSessionId = getSessionZcodeSessionId(session);
     const doubaoSessionId = getSessionDoubaoSessionId(session);
+    const agySessionId = getSessionAgySessionId(session);
+    const acpAgentId = acpRuntimeConfig?.agentId || getSessionAcpAgentId(session);
+    const acpSessionId = getSessionAcpSessionId(session);
 
     // Effective model
-    const effectiveModel = activeRuntime === 'doubao'
+    const effectiveModel = activeRuntime === 'acp'
+      ? acpRuntimeConfig?.model
+      : activeRuntime === 'agy'
+      ? agyRuntimeConfig?.model
+      : activeRuntime === 'doubao'
       ? doubaoRuntimeConfig?.model
       : activeRuntime === 'zcode'
       ? zcodeRuntimeConfig?.model
@@ -302,7 +317,7 @@ export async function processMessage(
 
     // Load conversation history for context
     const { messages: recentMsgs } = store.getMessages(sessionId, { limit: 50 });
-    const historyMsgs = recentMsgs.slice(0, -1).map(m => ({
+    const historyMsgs = (options?.reattachAcpTurnId ? recentMsgs : recentMsgs.slice(0, -1)).map(m => ({
       role: m.role as 'user' | 'assistant',
       content: m.content,
     }));
@@ -336,6 +351,24 @@ export async function processMessage(
       doubaoProvider: doubaoRuntimeConfig?.provider,
       doubaoMode: doubaoRuntimeConfig?.mode,
       doubaoReasoningEffort: doubaoRuntimeConfig?.reasoningEffort,
+      doubaoDeliveredCloudMessages: session?.runtime?.doubao?.deliveredCloudMessages,
+      onDoubaoCloudMessageDelivered: (nativeSessionId, messageId, delivery) => {
+        const current = store.getSession(sessionId);
+        if (current?.runtime?.activeRuntime !== 'doubao' || current.runtime.doubao?.sessionId !== nativeSessionId) return;
+        const checkpoint = current.runtime.doubao.deliveredCloudMessages;
+        const messages = { ...(checkpoint?.nativeSessionId === nativeSessionId ? checkpoint.messages : {}), [messageId]: delivery };
+        const bounded = Object.fromEntries(Object.entries(messages).slice(-4096));
+        store.updateSession(sessionId, { runtime: { doubao: { deliveredCloudMessages: { nativeSessionId, messages: bounded } } } }, { touch: false });
+      },
+      agySessionId,
+      agyProvider: agyRuntimeConfig?.provider,
+      agyMode: agyRuntimeConfig?.mode,
+      agyReasoningEffort: agyRuntimeConfig?.reasoningEffort,
+      acpAgentId,
+      acpSessionId,
+      acpProvider: acpRuntimeConfig?.provider,
+      acpMode: acpRuntimeConfig?.mode,
+      acpReasoningEffort: acpRuntimeConfig?.reasoningEffort,
       claudeExecutable: claudeRuntimeConfig?.executable,
       claudeProvider: claudeRuntimeConfig?.provider,
       model: effectiveModel,
@@ -389,6 +422,8 @@ export async function processMessage(
         isCurrentTask: (
           (cursorRuntimeConfig?.provider === 'acp' && cursorRuntimeConfig.transport !== 'desktop')
           || doubaoRuntimeConfig?.provider === 'acp'
+          || agyRuntimeConfig?.provider === 'acp'
+          || acpRuntimeConfig?.provider === 'acp'
         )
           ? () => options?.isCurrentTask?.() !== false
           : isCurrentTask,
@@ -449,6 +484,7 @@ async function consumeStream(
   let hasError = false;
   let outcome: RuntimeTurnOutcome | undefined;
   let detached = false;
+  let suppressEmptyCloudReplay = false;
   let hostedTurnId: string | undefined;
   let errorMessage = '';
   const seenToolResultIds = new Set<string>();
@@ -456,6 +492,11 @@ async function consumeStream(
   let capturedCodexThreadId: string | null = null;
   let capturedCursorSessionId = getSessionCursorSessionId(store.getSession(sessionId)) || null;
   let capturedDoubaoSessionId = getSessionDoubaoSessionId(store.getSession(sessionId)) || null;
+  let capturedAgySessionId = getSessionAgySessionId(store.getSession(sessionId)) || null;
+  let capturedAcpSessionId = getSessionAcpSessionId(store.getSession(sessionId)) || null;
+  const capturedAcpAgentId = activeRuntime === 'acp'
+    ? getSessionAcpAgentId(store.getSession(sessionId)) || resolveAcpRuntimeConfig(store.getSession(sessionId)).agentId || ''
+    : '';
   const outboundAttachments: OutboundAttachment[] = [];
   const outboundQuestions: OutboundQuestion[] = [];
   const outboundPlatformMessages: OutboundPlatformMessage[] = [];
@@ -529,6 +570,7 @@ async function consumeStream(
           }
           break;
 
+        case 'tool_use_update':
         case 'tool_use': {
           finalResponseText = '';
           if (expandToolCalls && currentText.trim()) {
@@ -537,7 +579,7 @@ async function consumeStream(
           }
           try {
             const toolData = JSON.parse(event.data);
-            if (expandToolCalls) {
+            if (expandToolCalls && event.type !== 'tool_use_update') {
               contentBlocks.push({
                 type: 'tool_use',
                 id: toolData.id,
@@ -545,13 +587,17 @@ async function consumeStream(
                 input: toolData.input,
               });
             }
+            if (event.type === 'tool_use_update') {
+              const block = contentBlocks.find(block => block.type === 'tool_use' && block.id === toolData.id);
+              if (block?.type === 'tool_use') block.input = toolData.input;
+            }
             toolPreview.set(toolData.id, { name: toolData.name, input: toolData.input });
             if (onToolEvent) {
               try {
                 onToolEvent(toolData.id, toolData.name, 'running', { input: toolData.input });
               } catch { /* non-critical */ }
             }
-            if (onPartialText && includeToolSnippets) {
+            if (onPartialText && includeToolSnippets && event.type !== 'tool_use_update') {
               const snippet = buildInlineToolBlock({ name: toolData.name, status: 'running', input: toolData.input });
               previewText = appendStreamPreviewChunk(previewText, snippet, true);
               separateNextPreviewText = false;
@@ -656,7 +702,35 @@ async function consumeStream(
           try {
             const statusData = JSON.parse(event.data);
             if (statusData.session_id) {
-              if (activeRuntime === 'doubao') {
+              if (activeRuntime === 'acp') {
+                capturedAcpSessionId = statusData.session_id;
+                const agentId = (typeof statusData.acp_agent_id === 'string' && statusData.acp_agent_id.trim()) || capturedAcpAgentId;
+                store.updateSession(sessionId, setSessionAcpIdentityUpdate(
+                  agentId,
+                  statusData.session_id,
+                  typeof statusData.cwd === 'string' ? statusData.cwd : undefined,
+                  typeof statusData.model === 'string' ? statusData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'acp',
+                  sessionId: statusData.session_id,
+                  ...(typeof statusData.cwd === 'string' ? { cwd: statusData.cwd } : {}),
+                  ...(typeof statusData.model === 'string' ? { model: statusData.model } : {}),
+                });
+              } else if (activeRuntime === 'agy') {
+                capturedAgySessionId = statusData.session_id;
+                store.updateSession(sessionId, setSessionAgyIdentityUpdate(
+                  statusData.session_id,
+                  typeof statusData.cwd === 'string' ? statusData.cwd : undefined,
+                  typeof statusData.model === 'string' ? statusData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'agy',
+                  sessionId: statusData.session_id,
+                  ...(typeof statusData.cwd === 'string' ? { cwd: statusData.cwd } : {}),
+                  ...(typeof statusData.model === 'string' ? { model: statusData.model } : {}),
+                });
+              } else if (activeRuntime === 'doubao') {
                 capturedDoubaoSessionId = statusData.session_id;
                 store.updateSession(sessionId, setSessionDoubaoIdentityUpdate(
                   statusData.session_id,
@@ -743,6 +817,26 @@ async function consumeStream(
               await options?.onRuntimeIdentity?.({
                 runtime: 'doubao',
                 sessionId: capturedDoubaoSessionId,
+                model: statusData.model,
+              });
+            }
+            if (typeof statusData.model === 'string' && activeRuntime === 'agy' && capturedAgySessionId) {
+              store.updateSession(sessionId, {
+                runtime: { activeRuntime: 'agy', agy: { model: statusData.model } },
+              });
+              await options?.onRuntimeIdentity?.({
+                runtime: 'agy',
+                sessionId: capturedAgySessionId,
+                model: statusData.model,
+              });
+            }
+            if (typeof statusData.model === 'string' && activeRuntime === 'acp' && capturedAcpSessionId) {
+              store.updateSession(sessionId, {
+                runtime: { activeRuntime: 'acp', acp: { model: statusData.model } },
+              });
+              await options?.onRuntimeIdentity?.({
+                runtime: 'acp',
+                sessionId: capturedAcpSessionId,
                 model: statusData.model,
               });
             }
@@ -846,6 +940,7 @@ async function consumeStream(
             const resultData = JSON.parse(event.data);
             if (typeof resultData.result === 'string') finalResponseText = resultData.result;
             if (resultData.detached === true) detached = true;
+            if (resultData.suppress_empty_cloud_replay === true) suppressEmptyCloudReplay = true;
             if (typeof resultData.hosted_turn_id === 'string' && resultData.hosted_turn_id) {
               hostedTurnId = resultData.hosted_turn_id;
             }
@@ -862,7 +957,35 @@ async function consumeStream(
             }
             if (resultData.is_error) hasError = true;
             if (resultData.session_id) {
-              if (activeRuntime === 'doubao') {
+              if (activeRuntime === 'acp') {
+                capturedAcpSessionId = resultData.session_id;
+                const agentId = (typeof resultData.acp_agent_id === 'string' && resultData.acp_agent_id.trim()) || capturedAcpAgentId;
+                store.updateSession(sessionId, setSessionAcpIdentityUpdate(
+                  agentId,
+                  resultData.session_id,
+                  typeof resultData.cwd === 'string' ? resultData.cwd : undefined,
+                  typeof resultData.model === 'string' ? resultData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'acp',
+                  sessionId: resultData.session_id,
+                  ...(typeof resultData.cwd === 'string' ? { cwd: resultData.cwd } : {}),
+                  ...(typeof resultData.model === 'string' ? { model: resultData.model } : {}),
+                });
+              } else if (activeRuntime === 'agy') {
+                capturedAgySessionId = resultData.session_id;
+                store.updateSession(sessionId, setSessionAgyIdentityUpdate(
+                  resultData.session_id,
+                  typeof resultData.cwd === 'string' ? resultData.cwd : undefined,
+                  typeof resultData.model === 'string' ? resultData.model : undefined,
+                ));
+                await options?.onRuntimeIdentity?.({
+                  runtime: 'agy',
+                  sessionId: resultData.session_id,
+                  ...(typeof resultData.cwd === 'string' ? { cwd: resultData.cwd } : {}),
+                  ...(typeof resultData.model === 'string' ? { model: resultData.model } : {}),
+                });
+              } else if (activeRuntime === 'doubao') {
                 capturedDoubaoSessionId = resultData.session_id;
                 store.updateSession(sessionId, setSessionDoubaoIdentityUpdate(
                   resultData.session_id,
@@ -1007,6 +1130,7 @@ async function consumeStream(
       hasError,
       ...(outcome ? { outcome } : {}),
       ...(hostedTurnId ? { hostedTurnId } : {}),
+      ...(suppressEmptyCloudReplay ? { suppressEmptyCloudReplay: true } : {}),
       errorMessage,
       permissionRequests,
       codexThreadId: capturedCodexThreadId,

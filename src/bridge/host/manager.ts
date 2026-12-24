@@ -63,16 +63,21 @@ import {
   kimiTmuxSessionName,
 } from '../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../runtime/cursor/tmux-provider.js';
-import { detachCursorAcpHostSessions } from '../../runtime/cursor/acp-provider.js';
+import { detachCursorAcpHostSessions, steerCursorAcpSession } from '../../runtime/cursor/acp-provider.js';
 import { cursorAcpCommandNotice, isCursorCompactPrompt, isCursorControlPrompt } from '../../runtime/cursor/acp-commands.js';
-import { closeDoubaoAcpSession, detachDoubaoAcpHostSessions } from '../../runtime/doubao/acp-provider.js';
+import { buildDoubaoHostSessionEnsureParams, closeDoubaoAcpSession, detachDoubaoAcpHostSessions, steerDoubaoAcpSession } from '../../runtime/doubao/acp-provider.js';
+import { closeAgyAcpSession, detachAgyAcpHostSessions, steerAgyAcpSession } from '../../runtime/agy/acp-provider.js';
+import { closeGenericAcpSession, detachAllGenericAcpHostSessions, steerGenericAcpSession } from '../../runtime/acp/generic-provider.js';
+import { getRegisteredAcpAgent } from '../../runtime/acp/registry.js';
 import {
   detachSharedAcpHostClient,
   peekSharedAcpHostClient,
+  getSharedAcpHostClient,
   tryConnectExistingAcpHost,
 } from '../../runtime/acp/host-client.js';
 import { isAcpTurnActiveStatus, type AcpCardCheckpoint } from '../../runtime/acp/host-protocol.js';
 import { archiveDoubaoSession } from '../../runtime/doubao/session-index.js';
+import { archiveAgySession } from '../../runtime/agy/session-index.js';
 import { zcodeTmuxSessionName } from '../../runtime/zcode/tmux-provider.js';
 import {
   sanitizeInput,
@@ -162,6 +167,7 @@ import {
   formatDisplayedModel,
   getCodexSessionByThreadIdSafe,
   resolveDisplayedModel,
+  resolveDoubaoRuntimeConfig,
   resolveEffectiveClaudeProvider,
   resolveEffectiveCodexProvider,
   resolveEffectiveRuntimeProvider,
@@ -191,6 +197,11 @@ import {
   getSessionZcodeSessionId,
   getSessionDoubaoCwd,
   getSessionDoubaoSessionId,
+  getSessionAgyCwd,
+  getSessionAgySessionId,
+  getSessionAcpAgentId,
+  getSessionAcpCwd,
+  getSessionAcpSessionId,
   getSessionActiveRuntime,
   getSessionSystemPrompt,
   getSessionWorkingDirectory,
@@ -220,12 +231,20 @@ import {
 } from '../../runtime/tmux/runtime.js';
 import type { TmuxAutoForwardRecoveryPayload } from '../command/codex-tui-selection.js';
 import { prepareCodexAppServerForBinding, codexAppServerTurnOptions, scheduleCodexAppServerView } from '../command/tmux.js';
-import { CodexWriterMigrationError, getCodexAppServerSession, closeCodexAppServerSessions, releaseCodexAppServerSession, getCodexAppServerServiceStatuses } from '../../runtime/codex/app-server-registry.js';
+import {
+  CodexWriterMigrationError,
+  getCodexAppServerSession,
+  closeCodexAppServerSessions,
+  releaseCodexAppServerSession,
+  getCodexAppServerServiceStatuses,
+  inspectCodexManagedBackendDrift,
+} from '../../runtime/codex/app-server-registry.js';
 import { isCodexThreadNotFoundError } from '../../runtime/codex/app-server-client.js';
 import { classifyCodexThreadKeyInput, CODEX_THREAD_UNSUPPORTED_KEYS } from '../command/tmux-args.js';
 import { requestCodexDesktopRestart } from '../command/codex-desktop-restart-confirmation.js';
+import { requestCodexBackendRestart } from '../command/codex-backend-restart-confirmation.js';
 import { readCodexBackendStatus, type BridgeRuntimeStatus } from '../session/display/codex-backend-status.js';
-import { stopRunningSession } from '../session/stop-running-session.js';
+import { clearAllSessionStopRequests, stopRunningSession } from '../session/stop-running-session.js';
 import {
   observeAppServerRequests, handleAppServerRequestCallback, answerAppServerQuestion,
   closeAppServerRequestObservers, releaseAppServerRequestObserver, hasAppServerQuestion,
@@ -265,7 +284,10 @@ import {
 import { runConditionMonitorTick } from '../automation/condition-monitor-runner.js';
 import {
   claimNextPendingThenTaskForSession,
+  consolidateLoopTasks,
+  finishLoopIteration,
   getThenTask,
+  isLoopDeadlineReached,
   listThenTasks,
   pauseThenTasksForSession,
   updateThenTask,
@@ -290,7 +312,7 @@ import { createTurnCoordinator } from '../turn/turn-coordinator.js';
 import type { BridgeTurnTerminalRecord } from '../turn/turn-types.js';
 import { consumeSseEvents } from '../../runtime/sse-stream-decoder.js';
 import { consumePendingClearConfirmation, isPendingClearConfirmationReply } from '../command/clear-confirmations.js';
-import { consumePendingTakeoverConfirmation } from '../command/takeover-confirmations.js';
+import { consumePendingTakeoverConfirmation, isPendingTakeoverConfirmationReply } from '../command/takeover-confirmations.js';
 import {
   consumePendingAttachmentConfirmation,
   isPendingAttachmentConfirmationReply,
@@ -312,7 +334,15 @@ import type {
   CreateConditionMonitorRequest,
   ManualInputRequest,
   PlatformMessageRequest,
+  PlatformMessageResult,
+  UrgentMessageRequest,
+  UrgentMessageResult,
 } from '../control/contracts.js';
+import {
+  UrgentRateLimiter,
+  urgentRateLimitStatePath,
+  type UrgentRateLimitSnapshot,
+} from '../control/urgent-rate-limiter.js';
 import { deliverManualInput } from '../control/service-discovery.js';
 import { claimAgentInputReceipt } from '../control/agent-input-receipts.js';
 import { notifyTurnCompleted, retryCompletionNotices } from '../turn/completion-notice.js';
@@ -354,6 +384,9 @@ const TMUX_PROVIDER_EXIT_NOTICE_COOLDOWN_MS = 60_000;
 const TMUX_SCREEN_STOP_CALLBACK_PREFIX = 'tmux-screen:stop:';
 const PTY_SCREEN_STOP_CALLBACK_PREFIX = 'pty-screen:stop:';
 const INBOUND_GET_REACTION = 'Get';
+const INBOUND_WAITING_REACTION = 'Typing';
+const queuedWaitingReactions = new Map<string, { adapter: BaseChannelAdapter; reactionPromise: Promise<string | null> }>();
+let cursorAcpSteerHandler: typeof steerCursorAcpSession = steerCursorAcpSession;
 // Timeout after the last Codex event before we flush a buffered mirror turn
 // without seeing task_complete. This is an internal mirror buffer guard, not an
 // IM idle reminder. Active streaming turns never use this fallback timeout.
@@ -371,6 +404,7 @@ const SESSION_CONFIG_BARRIER_COMMANDS = new Set([
   '/provider',
   '/runtime',
   '/codex-desktop-restart',
+  '/codex-backend-restart',
 ]);
 const SESSION_SERIAL_COMMANDS = new Set([
   '/tmux',
@@ -417,6 +451,39 @@ function acceptInputCard(adapter: BaseChannelAdapter, msg: InboundMessage, promp
   });
 }
 
+function addQueuedWaitingReaction(adapter: BaseChannelAdapter, msg: InboundMessage): void {
+  const raw = msg.raw as { manualIngress?: unknown } | undefined;
+  const syntheticManualIngress = raw?.manualIngress === true || msg.messageId?.startsWith('manual:');
+  if (syntheticManualIngress || !msg.messageId) return;
+  if (typeof adapter.addMessageReaction !== 'function') return;
+  if (queuedWaitingReactions.has(msg.messageId)) return;
+  const reactionPromise = Promise.resolve(adapter.addMessageReaction(msg.messageId, INBOUND_WAITING_REACTION))
+    .catch((error) => {
+      console.warn('[bridge-manager] Failed to add inbound Typing waiting reaction:', {
+        messageId: msg.messageId,
+        error: describeUnknownError(error),
+      });
+      return null;
+    });
+  queuedWaitingReactions.set(msg.messageId, { adapter, reactionPromise });
+}
+
+function clearQueuedWaitingReaction(messageId: string | undefined): void {
+  if (!messageId) return;
+  const pending = queuedWaitingReactions.get(messageId);
+  if (!pending) return;
+  queuedWaitingReactions.delete(messageId);
+  void pending.reactionPromise.then((reactionId) => {
+    if (!reactionId || typeof pending.adapter.removeMessageReaction !== 'function') return;
+    return pending.adapter.removeMessageReaction(messageId, reactionId, INBOUND_WAITING_REACTION);
+  }).catch((error) => {
+    console.warn('[bridge-manager] Failed to remove inbound Typing waiting reaction:', {
+      messageId,
+      error: describeUnknownError(error),
+    });
+  });
+}
+
 function addInboundGetReaction(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
@@ -426,6 +493,7 @@ function addInboundGetReaction(
   const raw = msg.raw as { manualIngress?: unknown } | undefined;
   const syntheticManualIngress = raw?.manualIngress === true || msg.messageId?.startsWith('manual:');
   if (syntheticManualIngress || !msg.messageId) return;
+  clearQueuedWaitingReaction(msg.messageId);
   if (reason === 'app_server_input_accepted' || reason === 'tmux_input_actions_completed' || reason === 'runtime_input_accepted') {
     const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
     const task = binding ? getState().activeTasks.get(binding.bridgeSessionId) : undefined;
@@ -511,6 +579,10 @@ async function probeTmuxProviderExitAfterAutoForward(params: {
           ? 'ZCode'
           : runtimeProvider.runtime === 'doubao'
             ? 'Doubao'
+            : runtimeProvider.runtime === 'agy'
+              ? 'Antigravity'
+              : runtimeProvider.runtime === 'acp'
+                ? 'ACP'
         : 'Codex';
   const elapsedMs = Math.max(0, nowMs - params.startedAtMs);
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(
@@ -802,7 +874,7 @@ function parseMirrorCodexSelectionSessionId(permissionRequestId: string): string
 function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') return false;
   if (activeRuntime === 'claude') return resolveEffectiveClaudeProvider(session) === 'tmux';
   return true;
 }
@@ -810,7 +882,7 @@ function sessionSupportsTmuxSelectionPromptProbe(session: BridgeSession): boolea
 function sessionSupportsCodexTuiRuntimeSignals(session: BridgeSession): boolean {
   if (session.runtime?.codex?.appServerEndpoint || getCodexAppServerSession(session.id)) return false;
   const activeRuntime = getSessionActiveRuntime(session);
-  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao') return false;
+  if (activeRuntime === 'kimi' || activeRuntime === 'claude' || activeRuntime === 'cursor' || activeRuntime === 'zcode' || activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp') return false;
   return true;
 }
 
@@ -929,6 +1001,7 @@ function parseTmuxAutoForwardRecovery(link: PermissionLinkRecord): TmuxAutoForwa
       version: 1,
       target: payload.target,
       actions: payload.actions,
+      ...(typeof payload.loopTaskId === 'string' ? { loopTaskId: payload.loopTaskId } : {}),
     };
   }
   return null;
@@ -995,10 +1068,17 @@ async function recoverTmuxProviderAutoForwardFromSelectionCallback(
     await sendRuntimeTmuxInput({
       runtime,
       sessionName,
-      send: () => tmuxCore.sendActions(recovery.target, recovery.actions, {
+      send: () => {
+        if (recovery.loopTaskId) {
+          const task = getThenTask(recovery.loopTaskId);
+          if (!task || task.bridgeSessionId !== claim.link.sessionId || task.status !== 'running' || isLoopDeadlineReached(task)) {
+            throw new Error('/loop 已到截止时间或本轮已结束，未恢复自动输入。');
+          }
+        }
+        return tmuxCore.sendActions(recovery.target, recovery.actions, {
         delayMs: 500,
         forcePasteLiterals: true,
-      }),
+      }); },
     });
     console.log('[bridge-manager] Recovered tmux provider auto-forward from TUI selection callback:', {
       permission_request_id: claim.permissionRequestId,
@@ -1442,7 +1522,7 @@ export async function receiveAgentInput(request: AgentInputRequest): Promise<voi
   });
 }
 
-export async function sendPlatformMessage(request: PlatformMessageRequest): Promise<void> {
+export async function sendPlatformMessage(request: PlatformMessageRequest): Promise<PlatformMessageResult> {
   const { store } = getBridgeContext();
   const binding = store.listChannelChats().find((candidate) => candidate.id === request.targetInternalChatId);
   if (!binding) throw new Error(`目标群聊不存在：${request.targetInternalChatId}`);
@@ -1466,6 +1546,112 @@ export async function sendPlatformMessage(request: PlatformMessageRequest): Prom
     dedupKey: idempotencyKey ? `platform-message:${idempotencyKey}` : undefined,
   });
   if (!result.ok) throw new Error(result.error || '平台消息发送失败');
+  return result.messageId ? { messageId: result.messageId } : {};
+}
+
+const urgentRateLimiters = new Map<string, UrgentRateLimiter>();
+
+function getUrgentRateLimiter(): UrgentRateLimiter {
+  const home = path.resolve(process.env.CODELARK_HOME || CODELARK_HOME);
+  let limiter = urgentRateLimiters.get(home);
+  if (!limiter) {
+    limiter = new UrgentRateLimiter({ stateFilePath: urgentRateLimitStatePath(home) });
+    urgentRateLimiters.set(home, limiter);
+  }
+  return limiter;
+}
+
+export function getUrgentRateLimitStatus(): UrgentRateLimitSnapshot {
+  return getUrgentRateLimiter().getSnapshot();
+}
+
+export async function sendUrgentMessage(request: UrgentMessageRequest): Promise<UrgentMessageResult> {
+  const { store } = getBridgeContext();
+  const binding = store.listChannelChats().find((candidate) => candidate.id === request.targetInternalChatId);
+  if (!binding) throw new Error(`目标群聊不存在：${request.targetInternalChatId}`);
+  const adapter = getState().adapters.get(binding.channelType);
+  if (!adapter?.isRunning()) throw new Error(`目标群聊通道未运行：${binding.channelType}`);
+  if (!adapter.urgentMessage) {
+    throw new Error(`当前通道不支持消息加急：${binding.channelType}`);
+  }
+  const session = store.getSession(binding.bridgeSessionId);
+  const address = channelAddressFromBinding({
+    ...binding,
+    chatDisplayName: session?.name,
+  });
+
+  const requestedUsers = Array.isArray(request.userIds)
+    ? Array.from(new Set(request.userIds.map((id) => id.trim()).filter(Boolean)))
+    : [];
+  let targetUserIds = requestedUsers;
+  if (targetUserIds.length === 0 && binding.chatUserId?.trim()) {
+    targetUserIds = [binding.chatUserId.trim()];
+  }
+  if (targetUserIds.length === 0 && adapter.resolveUrgentUserIds) {
+    targetUserIds = await adapter.resolveUrgentUserIds(binding.chatId);
+  }
+  if (targetUserIds.length === 0) {
+    throw new Error('无法自动确定加急接收人的飞书 open_id，请通过 --user-id <ou_...> 指定，或先在目标会话发送一条消息。');
+  }
+
+  const limiter = getUrgentRateLimiter();
+  const { value, rateLimit } = await limiter.runWithQuota({
+    idempotencyKey: request.idempotencyKey,
+    execute: async () => {
+      let targetMessageId = request.messageId?.trim() || '';
+      let sentMessage = false;
+
+      if (!targetMessageId && request.text?.trim()) {
+        const alertText = request.text.trim();
+        const delivered = await deliver(adapter, {
+          address,
+          text: alertText,
+          parseMode: 'Markdown',
+          replyToMessageId: request.replyToMessageId,
+          startNewThread: !request.replyToMessageId,
+          richCard: {
+            title: '⚠️ 需要您审批 / 确认',
+            template: 'orange',
+            sections: [{ markdown: alertText }],
+          },
+        }, {
+          sessionId: binding.bridgeSessionId,
+        });
+        if (!delivered.ok || !delivered.messageId) {
+          throw new Error(delivered.error || '发送加急提醒消息失败（未返回 message_id）');
+        }
+        targetMessageId = delivered.messageId;
+        sentMessage = true;
+      }
+
+      if (!targetMessageId) {
+        const pendingLinks = store.listPendingPermissionLinksByChat(binding.chatId);
+        targetMessageId = pendingLinks[pendingLinks.length - 1]?.messageId?.trim()
+          || adapter.getStructuredStreamingUiMessageId?.(binding.chatId)?.trim()
+          || adapter.getLatestOutboundMessageId?.(binding.chatId)?.trim()
+          || '';
+      }
+
+      if (!targetMessageId) {
+        throw new Error('当前会话暂无可加急的机器人消息，请传入 --message-id <om_...> 或 --text <提醒内容>。');
+      }
+
+      const urgentResult = await adapter.urgentMessage!(binding.chatId, targetMessageId, targetUserIds);
+      if (!urgentResult.ok) {
+        throw new Error(urgentResult.error || '飞书消息加急失败');
+      }
+      return {
+        messageId: urgentResult.messageId || targetMessageId,
+        userIds: targetUserIds,
+        sentMessage,
+      };
+    },
+  });
+
+  return {
+    ...value,
+    rateLimit,
+  };
 }
 
 export function createConditionMonitor(request: CreateConditionMonitorRequest): ConditionMonitorTask {
@@ -1721,6 +1907,7 @@ interface BridgeManagerState extends BridgeAdapterRuntimeState, BridgeInteractiv
   conditionMonitorRuntimes: Map<string, AbortController>;
   thenTaskTimers: Map<string, NodeJS.Timeout>;
   thenSessionQueues: Set<string>;
+  thenSessionWakeups: Map<string, NodeJS.Timeout>;
   autoStartChecked: boolean;
   dailyVersionUpdateRuntime: DailyVersionUpdateRuntime | null;
   modelCatalogScheduler: ModelCatalogRefreshScheduler | null;
@@ -1769,6 +1956,7 @@ function getState(): BridgeManagerState {
       conditionMonitorRuntimes: new Map(),
       thenTaskTimers: new Map(),
       thenSessionQueues: new Set(),
+      thenSessionWakeups: new Map(),
       queuedCounts: new Map(),
       sessionLocks: new Map(),
       autoStartChecked: false,
@@ -1827,6 +2015,9 @@ function getState(): BridgeManagerState {
   }
   if (!g[GLOBAL_KEY].thenSessionQueues) {
     g[GLOBAL_KEY].thenSessionQueues = new Set();
+  }
+  if (!g[GLOBAL_KEY].thenSessionWakeups) {
+    g[GLOBAL_KEY].thenSessionWakeups = new Map();
   }
   if (!Object.prototype.hasOwnProperty.call(g[GLOBAL_KEY], 'mirrorSyncInFlight')) {
     g[GLOBAL_KEY].mirrorSyncInFlight = false;
@@ -1931,6 +2122,7 @@ const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
   getStore: () => getBridgeContext().store,
   nowIso,
   getExternalThreadActivity: (session) => {
+    if (hasUnsettledHostedAcpTurn(session.id)) return peekSharedAcpHostClient() ? 'active' : 'unknown';
     if (session.runtime?.codex?.appServerEndpoint) {
       const handle = getCodexAppServerSession(session.id);
       // A configured endpoint is not a native thread. New/temporary chats have
@@ -1942,7 +2134,7 @@ const INTERACTIVE_RUNTIME = createInteractiveRuntime(getState, {
     }
     const state = getState();
     const runtime = getSessionActiveRuntime(session) || 'codex';
-    // ACP has one bridge-owned executor; it has no external TUI writer to probe.
+    // Hosted ACP activity is checked above; it has no external TUI writer to probe.
     if (runtime === 'cursor' && resolveEffectiveRuntimeProvider(session).provider === 'acp' && resolveCursorTransport(session) !== 'desktop') return 'idle';
     const subscriptions = runtime === 'claude' ? state.claudeMirrorSubscriptions
       : runtime === 'kimi' ? state.kimiMirrorSubscriptions
@@ -2028,6 +2220,7 @@ const SESSION_HEALTH_RUNTIME = createSessionHealthRuntime({
     return handle?.lifecycle.snapshot(handle.threadId);
   },
   probeThreadProcess: (threadId) => probeCodexThreadProcess(threadId),
+  onInteractiveEnd: (sessionId) => scheduleThenQueue(sessionId),
 });
 
 const MIRROR_SUPPRESSION_CONFIG: MirrorSuppressionConfig = {
@@ -2240,7 +2433,52 @@ const MIRROR_FEEDBACK = createMirrorFeedbackController({
   eventBatchLimit: MIRROR_EVENT_BATCH_LIMIT,
   deliverResponse,
   deliverManualInput: sendAgentMessageFromBinding,
+  onMirrorTurnError: async (subscription, turn) => {
+    const { store } = getBridgeContext();
+    const binding = store.getChannelChat(subscription.channelType, subscription.chatId);
+    const session = store.getSession(subscription.sessionId);
+    const adapter = getState().adapters.get(subscription.channelType);
+    if (!binding || !session || !adapter) return;
+    if (getSessionActiveRuntime(session) !== 'codex' && !getCodexAppServerSession(session.id)) return;
+    await maybeSendCodexBackendRestartNotice({
+      adapter,
+      address: { channelType: subscription.channelType, chatId: subscription.chatId },
+      binding,
+      session,
+      errorText: turn.errorText ?? undefined,
+      retryText: turn.userText ?? undefined,
+    });
+  },
 });
+
+async function maybeSendCodexBackendRestartNotice(options: {
+  adapter: BaseChannelAdapter;
+  address: ChannelAddress;
+  binding: ChannelChat;
+  session: BridgeSession;
+  errorText?: string;
+  retryText?: string;
+  retryContextText?: string;
+  replyToMessageId?: string;
+}): Promise<boolean> {
+  const drift = await inspectCodexManagedBackendDrift().catch(() => undefined);
+  if (!drift?.stale) return false;
+  const recovery = requestCodexBackendRestart({
+    binding: options.binding,
+    session: options.session,
+    drift,
+    errorText: options.errorText,
+    retryText: options.retryText,
+    retryContextText: options.retryContextText,
+  });
+  enqueueBridgeNotice(options.adapter, options.address, recovery.response, {
+    sessionId: options.session.id,
+    replyToMessageId: options.replyToMessageId,
+    audit: true,
+    richCard: recovery.richCard,
+  });
+  return true;
+}
 
 function refreshMirrorStreamingStatus(
   subscription: BridgeMirrorSubscription,
@@ -2753,6 +2991,7 @@ function resolveInboundCommandText(rawText: string): string {
 }
 
 function isHighPriorityControlCommandText(rawText: string): boolean {
+  if (!isBridgeCommandText(rawText)) return false;
   const resolvedCommand = resolveInboundCommandText(rawText);
   if (resolvedCommand === '/stop') return true;
   const args = rawText.trim().slice((rawText.trim().split(/\s+/)[0] || '').length).trim();
@@ -2783,6 +3022,7 @@ function isHighPriorityControlCallback(callbackData: string): boolean {
 }
 
 function isReadOnlyOrLongIoCommandText(rawText: string): boolean {
+  if (!isBridgeCommandText(rawText)) return false;
   const resolvedCommand = resolveInboundCommandText(rawText);
   return resolvedCommand === '/tmux-screen'
     || resolvedCommand === '/pty-screen'
@@ -2803,6 +3043,7 @@ function splitInboundCommandText(rawText: string): { resolvedCommand: string; ar
 }
 
 function sessionMutatingCommandLane(rawText: string): { jobKind: string; blocksConversation: boolean } | null {
+  if (!isBridgeCommandText(rawText)) return null;
   const { resolvedCommand, args } = splitInboundCommandText(rawText);
   if (SESSION_CONFIG_BARRIER_COMMANDS.has(resolvedCommand)) {
     // 无参数只查询当前选择，不等待正在执行或等待用户答复的轮次。
@@ -2862,7 +3103,7 @@ function shouldBypassSessionLock(msg: InboundMessage): boolean {
   return Boolean(cursorAcpInputSession(msg)) || Boolean(codexThreadControlForMessage(msg)) || isPendingClearConfirmationReply(msg.address, msg.text) || shouldRouteTerminalAppendInline(msg);
 }
 
-/** ACP input must reach cancellation before waiting on the active turn's lock. */
+/** ACP input can steer or explicitly cancel without waiting on the active turn's lock. */
 function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   if (msg.callbackData || msg.channelEvent || isBridgeCommandText(msg.text)
     || (!msg.text.trim() && !msg.attachments?.length)
@@ -2872,31 +3113,183 @@ function cursorAcpInputSession(msg: InboundMessage): string | undefined {
   const binding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
   const session = binding && store.getSession(binding.bridgeSessionId);
   const effective = resolveEffectiveRuntimeProvider(session, binding);
+  const acpAgentId = effective.runtime === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  const acpConcurrent = effective.runtime === 'acp' && effective.provider === 'acp'
+    && Boolean(acpAgentId && getRegisteredAcpAgent(acpAgentId)?.steerStrategy === 'concurrent_prompt');
   return binding && (
     (effective.runtime === 'cursor' && effective.provider === 'acp' && resolveCursorTransport(session) !== 'desktop')
     || (effective.runtime === 'doubao' && effective.provider === 'acp')
+    || (effective.runtime === 'agy' && effective.provider === 'acp')
+    || acpConcurrent
   ) ? binding.bridgeSessionId : undefined;
 }
 
-const pendingCursorAcpInputs = new Map<string, { messages: InboundMessage[]; inputs: InboundMessage[]; completion: Promise<void> }>();
+type PendingCursorAcpInputEntry = {
+  messages: InboundMessage[];
+  inputs: InboundMessage[];
+  interruptRequested: boolean;
+  steerDrain?: Promise<void>;
+  completion: Promise<void>;
+};
+
+const pendingCursorAcpInputs = new Map<string, PendingCursorAcpInputEntry>();
+
+// Serialize admission, not execution: a later control command must not overtake
+// an earlier message while its native steer acknowledgement is in flight.
+const cursorAcpInputAdmissions = new Map<string, Promise<void>>();
+
+function isOrdinaryCursorAcpInput(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): boolean {
+  const active = getSessionActiveRuntime(session);
+  return (active === 'cursor' || active === 'doubao' || active === 'agy' || active === 'acp')
+    && !(active === 'cursor' && isCursorControlPrompt(toModelPromptText(msg.text)))
+    && msg.text.trim().toLowerCase() !== '//clear'
+    && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
+}
+
+function buildCursorAcpSteerPrompt(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): string {
+  return prepareTextAttachmentPrompt({
+    prompt: sanitizeInput(appendModelContextText(toModelPromptText(msg.text), msg.contextText)).text,
+    files: msg.attachments,
+    workingDirectory: getSessionWorkingDirectory(session) || process.cwd(),
+  });
+}
 
 function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string): Promise<void> {
+  let completion: Promise<void> | undefined;
+  const admission = (cursorAcpInputAdmissions.get(sessionId) || Promise.resolve()).catch(() => {}).then(async () => {
+    const { store } = getBridgeContext();
+    if (store.getChannelChat(msg.address.channelType, msg.address.chatId)?.bridgeSessionId !== sessionId) {
+      enqueueBridgeNotice(adapter, msg.address, '排队期间聊天已切换会话，本条输入尚未提交。', { replyToMessageId: msg.messageId });
+      if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+      return;
+    }
+    const session = store.getSession(sessionId);
+    if (session?.pending_user_input) {
+      completion = handleMessage(adapter, msg, sessionId);
+      void completion.catch(() => {});
+      return;
+    }
+    const active = INTERACTIVE_RUNTIME.getActiveTask(sessionId);
+    const ordinaryCursorInput = isOrdinaryCursorAcpInput(session, msg);
+    const activeRuntime = getSessionActiveRuntime(session);
+    const steerHandler = activeRuntime === 'doubao'
+      ? steerDoubaoAcpSession
+      : activeRuntime === 'agy'
+        ? steerAgyAcpSession
+        : activeRuntime === 'acp'
+          ? (sid: string, prompt: string, messageId: string) => {
+              const agentId = getSessionAcpAgentId(session);
+              return agentId ? steerGenericAcpSession(agentId, sid, prompt, messageId) : Promise.resolve(false);
+            }
+          : cursorAcpSteerHandler;
+    // Native steer bypasses the turn lock without cancelling its owner. Keep
+    // queued control commands as barriers; an ambiguous delivery is never sent
+    // again through the interrupt-and-resume path.
+    if (ordinaryCursorInput && !active?.abortController.signal.aborted
+      && !pendingAcpRecoveries.has(sessionId) && (active || !hasUnsettledHostedAcpTurn(sessionId))) {
+      let drainErrored = false;
+      const pending = pendingCursorAcpInputs.get(sessionId);
+      const canDrainPendingOrdinary = Boolean(
+        pending
+        && !pending.interruptRequested
+        && pending.messages.length > 0
+        && pending.messages.every((queued) => isOrdinaryCursorAcpInput(session, queued)),
+      );
+      if (canDrainPendingOrdinary && pending) {
+        let finishDrain!: () => void;
+        const drainGate = new Promise<void>((resolve) => { finishDrain = resolve; });
+        pending.steerDrain = drainGate;
+        try {
+          while (pending.messages.length > 0) {
+            const queued = pending.messages[0]!;
+            const queuedPrompt = buildCursorAcpSteerPrompt(session, queued);
+            try {
+              if (await steerHandler(sessionId, queuedPrompt, queued.messageId)) {
+                pending.messages.shift();
+                addInboundGetReaction(adapter, queued, 'runtime_input_accepted');
+                if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
+                continue;
+              }
+              break;
+            } catch (error) {
+              // Ambiguous steer delivery must never be re-sent as a new prompt.
+              pending.messages.shift();
+              clearQueuedWaitingReaction(queued.messageId);
+              drainErrored = true;
+              enqueueBridgeNotice(adapter, queued.address, describeUnknownError(error), { replyToMessageId: queued.messageId });
+              if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
+              break;
+            }
+          }
+        } finally {
+          if (pending.steerDrain === drainGate) pending.steerDrain = undefined;
+          finishDrain();
+        }
+      }
+      if (!drainErrored && !pendingCursorAcpInputs.get(sessionId)?.messages.length) {
+        try {
+          const prompt = buildCursorAcpSteerPrompt(session, msg);
+          if (await steerHandler(sessionId, prompt, msg.messageId)) {
+            addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
+            if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+            return;
+          }
+        } catch (error) {
+          enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
+          if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
+          return;
+        }
+      }
+    }
+    completion = enqueueCursorAcpFallbackInput(adapter, msg, sessionId, !ordinaryCursorInput);
+    void completion.catch(() => {});
+  });
+  cursorAcpInputAdmissions.set(sessionId, admission);
+  const release = () => { if (cursorAcpInputAdmissions.get(sessionId) === admission) cursorAcpInputAdmissions.delete(sessionId); };
+  void admission.then(release, release);
+  return admission.then(() => completion);
+}
+
+function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: InboundMessage, sessionId: string, interrupt: boolean): Promise<void> {
   const pending = pendingCursorAcpInputs.get(sessionId);
+  const queuedBehindActive = Boolean(INTERACTIVE_RUNTIME.getActiveTask(sessionId))
+    || hasUnsettledHostedAcpTurn(sessionId);
   if (pending) {
     if (!pending.inputs.some(input => input.messageId === msg.messageId)) {
       pending.messages.push(msg);
       pending.inputs.push(msg);
-      INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+      pending.interruptRequested ||= interrupt;
+      if (queuedBehindActive) addQueuedWaitingReaction(adapter, msg);
+      if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
     }
     return pending.completion;
   }
-  const entry = { messages: [msg], inputs: [msg], completion: Promise.resolve() };
+  const entry: PendingCursorAcpInputEntry = {
+    messages: [msg],
+    inputs: [msg],
+    interruptRequested: interrupt,
+    completion: Promise.resolve(),
+  };
   pendingCursorAcpInputs.set(sessionId, entry);
-  INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
+  if (queuedBehindActive) addQueuedWaitingReaction(adapter, msg);
+  if (interrupt) INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.abortController.abort('codelark:cursor-acp-follow-up');
   entry.completion = INTERACTIVE_RUNTIME.processWithSessionLock(sessionId, async () => {
-    // Keep one queue owner through every command boundary. A new steer must
-    // cancel whichever batch is running, including a goal continuation/compact.
-    while (entry.messages.length) {
+    while (true) {
+      await entry.steerDrain?.catch(() => {});
+      if (!entry.messages.length) return;
+      if (hasUnsettledHostedAcpTurn(sessionId)) {
+        if (!entry.interruptRequested) throw new Error('ACP 原轮仍在恢复，本条追加尚未提交；未中断原轮，请恢复后重发。');
+        const host = peekSharedAcpHostClient() || await tryConnectExistingAcpHost();
+        if (!host) throw new Error('ACP 后台暂时无法连接，消息尚未提交。');
+        const sessionObj = getBridgeContext().store.getSession(sessionId);
+        const runtime = getSessionActiveRuntime(sessionObj);
+        const acpAgentId = runtime === 'acp' ? getSessionAcpAgentId(sessionObj) : undefined;
+        const sessionKey = runtime === 'acp' && acpAgentId ? `acp:${acpAgentId}:${sessionId}` : `${runtime}:${sessionId}`;
+        await host.cancelTurn({ sessionKey });
+        pendingAcpRecoveries.delete(sessionId);
+      }
+      // Ordinary ACP input waits for natural completion if native steer is unavailable.
+      // Never cancel and resubmit to imitate current-turn steering.
       const batch = [entry.messages.shift()!];
       if (!isCursorControlPrompt(toModelPromptText(batch[0]!.text))) {
         while (entry.messages.length && !isCursorControlPrompt(toModelPromptText(entry.messages[0]!.text))) {
@@ -2910,13 +3303,27 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
         contextText: undefined,
         attachments: batch.flatMap(input => input.attachments || []),
       };
-      await handleMessage(adapter, combined, sessionId, batch);
+      try {
+        await handleMessage(adapter, combined, sessionId, batch);
+      } finally {
+        for (const input of batch) clearQueuedWaitingReaction(input.messageId);
+      }
     }
   }, { jobKind: 'interactive-turn:cursor-acp' }).finally(() => {
+    for (const input of entry.inputs) clearQueuedWaitingReaction(input.messageId);
     if (pendingCursorAcpInputs.get(sessionId) === entry) pendingCursorAcpInputs.delete(sessionId);
     for (const input of entry.inputs) if (input.updateId != null) adapter.acknowledgeUpdate?.(input.updateId);
   });
   return entry.completion;
+}
+
+function cancelQueuedSessionMessages(sessionId: string): void {
+  const pending = pendingCursorAcpInputs.get(sessionId);
+  if (pending) {
+    for (const input of pending.messages) clearQueuedWaitingReaction(input.messageId);
+    pending.messages.length = 0;
+  }
+  INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
 }
 
 function codexThreadControlForMessage(msg: InboundMessage): 'interrupt' | 'unsupported' | undefined {
@@ -3281,10 +3688,13 @@ export async function stop(): Promise<void> {
   await closeCodexAppServerSessions();
   await detachCursorAcpHostSessions();
   await detachDoubaoAcpHostSessions();
+  await detachAgyAcpHostSessions();
+  await detachAllGenericAcpHostSessions();
   detachSharedAcpHostClient();
   closeAppServerRequestObservers();
   clearCursorQuestions();
   clearCursorAcpQuestions();
+  clearAllSessionStopRequests();
   for (const type of Array.from(state.adapters.keys())) {
     await ADAPTER_RUNTIME.stopAdapterInstance(type);
   }
@@ -3545,7 +3955,7 @@ async function deliverStartupNotifications(channelChatCheck: StartupChannelChatC
       await deliverBridgeNotice(
         adapter,
         target.address,
-        `CodeLark v${operation.version} 更新完成，Bridge 已重启并恢复在线。`,
+        `${richCard.title}，Bridge 已重启并恢复在线。`,
         {
           sessionId: target.binding?.bridgeSessionId || target.sessionId,
           audit: false,
@@ -3716,6 +4126,10 @@ function formatLifecycleArchiveDetail(result: Awaited<ReturnType<typeof archiveL
       return result.doubaoSessionId
         ? `archived Doubao session ${result.doubaoSessionId.slice(0, 8)}`
         : 'archived Doubao session';
+    case 'agy_archive':
+      return result.agySessionId
+        ? `archived Antigravity session ${result.agySessionId.slice(0, 8)}`
+        : 'archived Antigravity session';
     case 'bridge_delete':
       return 'deleted BridgeSession';
     case 'binding_delete':
@@ -3734,7 +4148,8 @@ function startPersistedEveryTasks(): void {
 }
 
 function startPersistedThenTasks(): void {
-  const tasks = listThenTasks({ statuses: ['pending'] });
+  consolidateLoopTasks();
+  const tasks = listThenTasks({ statuses: ['pending', 'running'] }).filter(task => task.status === 'pending' || task.loop);
   for (const task of tasks) {
     startThenTask(task.id);
   }
@@ -3788,14 +4203,14 @@ async function stopBridgeSessionTurn(sessionId: string, detail: string): Promise
   const store = getBridgeContext().store;
   const binding = store.listChannelChats().find((candidate) => candidate.bridgeSessionId === sessionId);
   if (!binding) {
-    INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
+    cancelQueuedSessionMessages(sessionId);
     if (store.getSession(sessionId)?.runtime?.codex?.appServerEndpoint) return false;
     return INTERACTIVE_RUNTIME.forceStopSession(sessionId, detail);
   }
   const result = await stopRunningSession({ store, binding, detail, deps: {
     getActiveTask: (id) => INTERACTIVE_RUNTIME.getActiveTask(id),
     forceStopSession: (id, reason) => INTERACTIVE_RUNTIME.forceStopSession(id, reason),
-    cancelQueuedSessionMessages: (id) => INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(id),
+    cancelQueuedSessionMessages,
     recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
   } });
   return result.stopped;
@@ -3823,7 +4238,7 @@ function stopAllEveryTasks(): void {
 
 function startThenTask(taskId: string): void {
   const task = getThenTask(taskId);
-  if (!task || task.status !== 'pending') return;
+  if (!task || (task.status !== 'pending' && !(task.loop && task.status === 'running'))) return;
   const session = getBridgeContext().store.getSession(task.bridgeSessionId);
   if (!session) {
     updateThenTask(task.id, {
@@ -3834,6 +4249,10 @@ function startThenTask(taskId: string): void {
     return;
   }
 
+  // An edit can shorten or extend a cutoff while a cooldown timer is armed.
+  if (task.loop) clearThenTaskTimer(task.id);
+  if (task.loop && task.status === 'pending' && isLoopDeadlineReached(task)) return;
+  if (task.loop) ensureThenTaskTimer(task.id, session.id);
   if (isThenSessionReadyForPrompt(session.id)) {
     void runThenTaskQueueForSession(session.id);
     return;
@@ -3845,15 +4264,16 @@ function stopThenTask(taskId: string): void {
   const task = getThenTask(taskId);
   if (!task) return;
   clearThenTaskTimer(taskId);
+  const label = task.loop ? '/loop 循环输入' : '/then 后续输入';
   updateThenTask(taskId, {
     status: 'cancelled',
     completedAt: nowIso(),
-    lastError: '/then 后续输入已取消。',
+    lastError: `${label}已取消。`,
   });
   if (task.status !== 'running') return;
   void stopBridgeSessionTurn(
     task.bridgeSessionId,
-    '/then 后续输入已取消，正在中止当前发送。',
+    `${label}已取消，正在中止当前发送。`,
   ).catch((error) => {
     console.error('[bridge-manager] Failed to stop /then interactive turn:', describeUnknownError(error));
   });
@@ -3862,16 +4282,24 @@ function stopThenTask(taskId: string): void {
 function ensureThenTaskTimer(taskId: string, sessionId: string): void {
   const state = getState();
   if (state.thenTaskTimers.has(taskId)) return;
-  const timer = setInterval(() => {
+  const initial = getThenTask(taskId);
+  if (!initial || (initial.status !== 'pending' && !(initial.loop && initial.status === 'running'))) return;
+  if (initial.status === 'pending' && isLoopDeadlineReached(initial)) return;
+  const cooldown = initial.loop?.pausedUntil ? Date.parse(initial.loop.pausedUntil) - Date.now() : 0;
+  const until = initial.loop?.deadline ? Date.parse(initial.loop.deadline.until) - Date.now() : Infinity;
+  const timer = setTimeout(() => {
+    state.thenTaskTimers.delete(taskId);
     const task = getThenTask(taskId);
-    if (!task || task.status !== 'pending') {
-      clearThenTaskTimer(taskId);
+    if (!task || (task.status !== 'pending' && !(task.loop && task.status === 'running'))) {
       return;
     }
-    if (!isThenSessionReadyForPrompt(sessionId)) return;
-    clearThenTaskTimer(taskId);
-    void runThenTaskQueueForSession(sessionId);
-  }, 1_000);
+    if (task.status === 'pending' && isLoopDeadlineReached(task)) return;
+    if (!isThenSessionReadyForPrompt(sessionId)) {
+      ensureThenTaskTimer(taskId, sessionId);
+      return;
+    }
+    void runThenTaskQueueForSession(sessionId).finally(() => ensureThenTaskTimer(taskId, sessionId));
+  }, Math.max(1_000, Math.min(cooldown, until)));
   timer.unref?.();
   state.thenTaskTimers.set(taskId, timer);
 }
@@ -3879,7 +4307,7 @@ function ensureThenTaskTimer(taskId: string, sessionId: string): void {
 function clearThenTaskTimer(taskId: string): void {
   const state = getState();
   const timer = state.thenTaskTimers.get(taskId);
-  if (timer) clearInterval(timer);
+  if (timer) clearTimeout(timer);
   state.thenTaskTimers.delete(taskId);
 }
 
@@ -3888,12 +4316,14 @@ function stopAllThenTasks(): void {
     clearThenTaskTimer(taskId);
   }
   getState().thenSessionQueues.clear();
+  for (const timer of getState().thenSessionWakeups.values()) clearTimeout(timer);
+  getState().thenSessionWakeups.clear();
 }
 
 function isThenSessionReadyForPrompt(sessionId: string): boolean {
   const session = getBridgeContext().store.getSession(sessionId);
   if (!session) return true;
-  if (session.pending_user_input) return false;
+  if (session.pending_user_input || hasUnsettledHostedAcpTurn(sessionId)) return false;
   if (session.runtime?.codex?.appServerEndpoint
     && (getSessionCodexThreadId(session) || getCodexAppServerSession(sessionId))) {
     const handle = getCodexAppServerSession(sessionId);
@@ -3903,7 +4333,6 @@ function isThenSessionReadyForPrompt(sessionId: string): boolean {
   if (INTERACTIVE_RUNTIME.getActiveTask(sessionId)) return false;
   if (INTERACTIVE_RUNTIME.getQueuedCount(sessionId) > 0) return false;
   if (session.runtime_status === 'running' || session.runtime_status === 'queued' || session.runtime_status === 'unknown') return false;
-  if (session.health_status === 'failed') return false;
   if (session.health_status === 'running_active' || session.health_status === 'waiting_tool') return false;
   return true;
 }
@@ -3920,12 +4349,20 @@ function recordInteractiveHealthEndAndScheduleThen(
     const snapshot = handle?.lifecycle.snapshot(handle.threadId);
     if (!snapshot || snapshot.connection !== 'ready' || snapshot.activity !== 'idle' || snapshot.submission) return;
   }
+  if (hasUnsettledHostedAcpTurn(sessionId)) return;
   SESSION_HEALTH_RUNTIME.recordInteractiveEnd(sessionId, outcome, detail);
-  if (outcome !== 'completed' && outcome !== 'aborted') return;
+}
+
+function scheduleThenQueue(sessionId: string): void {
+  const state = getState();
+  if (state.thenSessionWakeups.has(sessionId)) return;
+  if (!state.thenTaskTimers.size && !state.thenSessionQueues.has(sessionId)) return;
   const timer = setTimeout(() => {
+    state.thenSessionWakeups.delete(sessionId);
     void runThenTaskQueueForSession(sessionId);
   }, 0);
   timer.unref?.();
+  state.thenSessionWakeups.set(sessionId, timer);
 }
 
 async function runThenTaskQueueForSession(sessionId: string): Promise<void> {
@@ -3934,10 +4371,35 @@ async function runThenTaskQueueForSession(sessionId: string): Promise<void> {
   state.thenSessionQueues.add(sessionId);
   try {
     while (isThenSessionReadyForPrompt(sessionId)) {
+      const session = getBridgeContext().store.getSession(sessionId);
+      for (const task of listThenTasks({ bridgeSessionId: sessionId, statuses: ['running'] })) {
+        if (!task.loop) continue;
+        // Native/TUI input acceptance can precede completion. Require a fresh
+        // terminal outcome, including after restoring persisted loops.
+        if (!session || !['completed', 'failed', 'aborted'].includes(session.health_status || '')
+          || Date.parse(session.last_progress_at || '') < Date.parse(task.triggeredAt || '')
+          || !session.last_progress_at) {
+          ensureThenTaskTimer(task.id, sessionId);
+          return;
+        }
+        const settled = finishLoopIteration(task.id, session.health_status as 'completed' | 'failed' | 'aborted', session.health_reason,
+          Date.parse(session.last_progress_at));
+        if (settled?.loop?.pausedUntil && !isLoopDeadlineReached(settled)) {
+          void deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
+        }
+        clearThenTaskTimer(task.id);
+        ensureThenTaskTimer(task.id, sessionId);
+      }
       const task = claimNextPendingThenTaskForSession(sessionId);
       if (!task) return;
       clearThenTaskTimer(task.id);
       await runThenTaskPrompt(task);
+      if (task.loop) {
+        ensureThenTaskTimer(task.id, sessionId);
+        // Yield to incoming commands/stop requests; this is not a send interval.
+        scheduleThenQueue(sessionId);
+        return;
+      }
     }
   } finally {
     state.thenSessionQueues.delete(sessionId);
@@ -3967,14 +4429,20 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
 
   try {
     const result = await sendAgentMessageToSession({
-      source: 'then',
+      source: task.loop ? 'loop' : 'then',
       task,
       session,
       prompt,
-      messageId: `then:${task.id}`,
+      messageId: task.loop ? `loop:${task.id}:${task.loop.triggeredCount}` : `then:${task.id}`,
     });
     if (!result.ok) throw new Error(result.error);
-    if (getThenTask(task.id)?.status !== 'cancelled') {
+    if (task.loop && result.outcome) {
+      const settled = finishLoopIteration(task.id, result.outcome, result.detail);
+      if (settled?.loop?.pausedUntil && !isLoopDeadlineReached(settled)) {
+        await deliverThenTaskNotice(settled, `/loop 一分钟内失败三次，已暂停半小时，${settled.loop.pausedUntil} 自动恢复。`);
+      }
+    }
+    if (!task.loop && getThenTask(task.id)?.status !== 'cancelled') {
       updateThenTask(task.id, {
         status: 'completed',
         completedAt: nowIso(),
@@ -3983,7 +4451,16 @@ async function runThenTaskPrompt(task: ThenTask): Promise<void> {
     }
   } catch (error) {
     if (getThenTask(task.id)?.status === 'cancelled') return;
+    if (task.loop && error instanceof Error && error.name === 'AbortError') {
+      finishLoopIteration(task.id, 'aborted');
+      return;
+    }
     const detail = describeUnknownError(error);
+    if (task.loop) {
+      const settled = finishLoopIteration(task.id, 'failed', detail);
+      await deliverThenTaskNotice(task, `循环输入触发失败：\n\n${detail}${settled?.loop?.pausedUntil ? '\n\n一分钟内失败三次，已暂停半小时，到期自动恢复。' : ''}`);
+      return;
+    }
     updateThenTask(task.id, { status: 'failed', lastError: detail });
     await deliverThenTaskNotice(task, `后续输入触发失败：\n\n${detail}`);
   }
@@ -4123,16 +4600,27 @@ type AgentMessageTask = Pick<
 interface SendAgentMessageToSessionResult {
   ok: boolean;
   error?: string;
+  outcome?: 'completed' | 'failed' | 'aborted';
+  detail?: string;
 }
 
 async function sendAgentMessageToSession(options: {
-  source: 'every' | 'then';
+  source: 'every' | 'then' | 'loop';
   task: AgentMessageTask;
   session: BridgeSession;
   prompt: string;
   messageId: string;
   terminalAbortDetail?: string;
 }): Promise<SendAgentMessageToSessionResult> {
+  const inputAllowed = () => {
+    if (options.source !== 'loop') return true;
+    const current = getThenTask(options.task.id);
+    return Boolean(current?.status === 'running' && !isLoopDeadlineReached(current));
+  };
+  const beforeInputSubmission = () => {
+    if (!inputAllowed()) throw new DOMException('/loop 已到截止时间或已停止，不再提交输入。', 'AbortError');
+  };
+  if (!inputAllowed()) return { ok: true, outcome: 'aborted' };
   const adapter = getState().adapters.get(options.task.channelType);
   if (!adapter?.isRunning()) {
     return { ok: false, error: `通道未运行：${options.task.channelType}` };
@@ -4150,6 +4638,7 @@ async function sendAgentMessageToSession(options: {
   } catch (error) {
     return { ok: false, error: describeUnknownError(error) };
   }
+  if (!inputAllowed()) return { ok: true, outcome: 'aborted' };
   const msg: InboundMessage = {
     address,
     text: prompt,
@@ -4165,6 +4654,7 @@ async function sendAgentMessageToSession(options: {
       if (effectiveRuntimeProvider.provider === 'tmux') {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
+        beforeInputSubmission();
         await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: prompt }],
           codexAppServerTurnOptions(syntheticBinding, options.session),
           outputReplyToMessageId ? { channelType: address.channelType, chatId: address.chatId,
@@ -4178,6 +4668,7 @@ async function sendAgentMessageToSession(options: {
     await handleCommand(adapter, msg, `/tmux ${prompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
+      ...(options.source === 'loop' ? { loopTaskId: options.task.id, beforeInputSubmission } : {}),
       onTmuxProviderAutoForwarded: () => {
         if (outputReplyToMessageId && effectiveRuntimeProvider.runtime === 'cursor') {
           CURSOR_MIRROR_RUNTIME.updateDirectMirrorReplyTarget(options.session.id, {
@@ -4190,7 +4681,9 @@ async function sendAgentMessageToSession(options: {
   }
 
   const displayService = new ThreadDisplayService(getBridgeContext().store);
-  await runInteractiveMessage(adapter, msg, prompt, undefined, {
+  let terminal: Pick<SendAgentMessageToSessionResult, 'outcome' | 'detail'> = {};
+  const runInteractivePrompt = () => runInteractiveMessage(adapter, msg, prompt, undefined, {
+    beforeInputSubmission,
     registerInteractiveTask: (taskState) => INTERACTIVE_RUNTIME.registerInteractiveTask(taskState),
     registerBridgeTurn: (turn) => TURN_COORDINATOR.registerInteractiveTurn(turn),
     resetMirrorSessionForInteractiveRun,
@@ -4204,7 +4697,10 @@ async function sendAgentMessageToSession(options: {
     recordInteractiveStreamUiSnapshot: (sessionId, snapshot) => {
       SESSION_HEALTH_RUNTIME.recordStructuredStreamUi(sessionId, snapshot);
     },
-    recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
+    recordInteractiveHealthEnd: (sessionId, outcome, detail) => {
+      terminal = { outcome, detail };
+      recordInteractiveHealthEndAndScheduleThen(sessionId, outcome, detail);
+    },
     beginMirrorSuppression,
     claimDirectMirrorTurn,
     abortMirrorSuppression,
@@ -4247,14 +4743,19 @@ async function sendAgentMessageToSession(options: {
     listInteractiveTurnBindings: (channelType) => getBridgeContext().store.listChannelChats(channelType),
     codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
     onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+    onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
     onHostedAcpTurnAck: ackHostedAcpTurn,
     nowMs: () => Date.now(),
   });
+  await INTERACTIVE_RUNTIME.processWithSessionLock(options.session.id, () => {
+    if (!inputAllowed()) { terminal = { outcome: 'aborted' }; return Promise.resolve(); }
+    return runInteractivePrompt();
+  }, { jobKind: `interactive-turn:${options.source}` });
 
-  return { ok: true };
+  return { ok: true, ...terminal };
 }
 
-function buildAgentMessageTaskBinding(source: 'every' | 'then', task: AgentMessageTask, session: BridgeSession): ChannelChat {
+function buildAgentMessageTaskBinding(source: 'every' | 'then' | 'loop', task: AgentMessageTask, session: BridgeSession): ChannelChat {
   const timestamp = nowIso();
   const existingBinding = getBridgeContext().store.getChannelChat(task.channelType, task.chatId);
   return {
@@ -4441,6 +4942,10 @@ function createLifecycleSessionRegistry(store: BridgeStore): SessionRegistryServ
       getThread: () => null,
       archiveThread: (doubaoSessionId) => archiveDoubaoSession(doubaoSessionId),
     },
+    agyThreads: {
+      getThread: () => null,
+      archiveThread: (agySessionId) => archiveAgySession(agySessionId),
+    },
   });
 }
 
@@ -4448,7 +4953,7 @@ async function archiveLifecycleBindingSession(
   store: BridgeStore,
   binding: ChannelChat,
 ): Promise<{
-  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'doubao_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
+  action: 'codex_archive' | 'claude_archive' | 'kimi_archive' | 'cursor_archive' | 'zcode_archive' | 'doubao_archive' | 'agy_archive' | 'bridge_delete' | 'delete_after_archive_failure' | 'binding_delete';
   codexThreadId?: string;
   claudeSessionId?: string;
   claudeCwd?: string;
@@ -4460,6 +4965,8 @@ async function archiveLifecycleBindingSession(
   zcodeCwd?: string;
   doubaoSessionId?: string;
   doubaoCwd?: string;
+  agySessionId?: string;
+  agyCwd?: string;
   deletedBridgeSessionIds: string[];
   tmuxSessionNames: string[];
   tmuxCleanupCommands: string[];
@@ -4491,8 +4998,15 @@ async function archiveLifecycleBindingSession(
   const zcodeCwd = activeRuntime === 'zcode' ? getSessionZcodeCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
   const doubaoSessionId = activeRuntime === 'doubao' ? getSessionDoubaoSessionId(session) || undefined : undefined;
   const doubaoCwd = activeRuntime === 'doubao' ? getSessionDoubaoCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  const agySessionId = activeRuntime === 'agy' ? getSessionAgySessionId(session) || undefined : undefined;
+  const agyCwd = activeRuntime === 'agy' ? getSessionAgyCwd(session) || getSessionWorkingDirectory(session) || undefined : undefined;
+  const acpAgentId = activeRuntime === 'acp' ? getSessionAcpAgentId(session) || undefined : undefined;
   if (activeRuntime === 'doubao') {
     await closeDoubaoAcpSession(session.id).catch(() => {});
+  } else if (activeRuntime === 'agy') {
+    await closeAgyAcpSession(session.id).catch(() => {});
+  } else if (activeRuntime === 'acp' && acpAgentId) {
+    await closeGenericAcpSession(acpAgentId, session.id).catch(() => {});
   }
   const tmuxCleanup = await cleanupLifecycleTmuxSessions(store, session, {
     codexThreadId,
@@ -4506,6 +5020,8 @@ async function archiveLifecycleBindingSession(
     zcodeCwd,
     doubaoSessionId,
     doubaoCwd,
+    agySessionId,
+    agyCwd,
   });
   try {
     if (codexThreadId) {
@@ -4567,6 +5083,16 @@ async function archiveLifecycleBindingSession(
         ...tmuxCleanup,
       };
     }
+    if (agySessionId) {
+      const result = registry.archiveAgyThread(agySessionId, agyCwd || '');
+      return {
+        action: 'agy_archive',
+        agySessionId,
+        agyCwd,
+        deletedBridgeSessionIds: result.deletedBridgeSessionIds,
+        ...tmuxCleanup,
+      };
+    }
 
     const result = registry.deleteBridgeSession(session.id);
     return {
@@ -4590,6 +5116,8 @@ async function archiveLifecycleBindingSession(
       zcodeCwd,
       doubaoSessionId,
       doubaoCwd,
+      agySessionId,
+      agyCwd,
       deletedBridgeSessionIds: [session.id],
       ...tmuxCleanup,
       error,
@@ -4612,6 +5140,8 @@ async function cleanupLifecycleTmuxSessions(
     zcodeCwd?: string;
     doubaoSessionId?: string;
     doubaoCwd?: string;
+    agySessionId?: string;
+    agyCwd?: string;
   },
 ): Promise<{
   tmuxSessionNames: string[];
@@ -4647,6 +5177,10 @@ async function cleanupLifecycleTmuxSessions(
         return getSessionActiveRuntime(candidate) === 'doubao'
           && getSessionDoubaoSessionId(candidate) === identity.doubaoSessionId;
       }
+      if (identity.agySessionId) {
+        return getSessionActiveRuntime(candidate) === 'agy'
+          && getSessionAgySessionId(candidate) === identity.agySessionId;
+      }
       return candidate.id === session.id;
     });
   const targets = linkedSessions.length > 0 ? linkedSessions : [session];
@@ -4669,7 +5203,7 @@ async function cleanupLifecycleTmuxSessions(
     seen.add(tmuxSessionName);
     tmuxSessionNames.push(tmuxSessionName);
     const cleanup = await cleanupRuntimeTmuxSession({
-      runtime: activeRuntime === 'doubao' ? undefined : activeRuntime,
+      runtime: activeRuntime === 'doubao' || activeRuntime === 'agy' || activeRuntime === 'acp' ? undefined : activeRuntime,
       sessionName: tmuxSessionName,
       ignoreMissing: true,
     });
@@ -5249,6 +5783,20 @@ async function handleMessage(
     addInboundGetReaction(adapter, msg, 'command_received');
   }
 
+  if (isHighPriorityControlCommandText(rawText)) {
+    // Stop must not depend on provider selection, questions, or long-running probes.
+    try {
+      await handleCommand(adapter, msg, rawText);
+    } catch (error) {
+      console.error('[bridge-manager] Control command failed:', error);
+      enqueueBridgeNotice(adapter, msg.address, toUserVisibleCommandError(resolveInboundCommandText(rawText), error), {
+        replyToMessageId: msg.messageId,
+      });
+    }
+    ack();
+    return;
+  }
+
   if (controlAuthorized && rawText && !hasAttachments) {
     const attachmentConfirmation = consumePendingAttachmentConfirmation(msg.address, rawText);
     if (attachmentConfirmation.reply === 'confirm' && attachmentConfirmation.commandText) {
@@ -5442,7 +5990,18 @@ async function handleMessage(
               richCard: recovery.richCard,
             });
           } else {
-            enqueueBridgeNotice(adapter, msg.address, describeUnknownError(error), { replyToMessageId: msg.messageId });
+            const errorText = describeUnknownError(error);
+            enqueueBridgeNotice(adapter, msg.address, errorText, { replyToMessageId: msg.messageId });
+            await maybeSendCodexBackendRestartNotice({
+              adapter,
+              address: msg.address,
+              binding,
+              session,
+              errorText,
+              retryText: hasAttachments ? undefined : rawText,
+              retryContextText: hasAttachments ? undefined : msg.contextText,
+              replyToMessageId: msg.messageId,
+            });
           }
           ack();
           return;
@@ -5480,7 +6039,7 @@ async function handleMessage(
         || (tmuxProviderRuntime.runtime === 'kimi'
           ? kimiTmuxSessionName(tmuxProviderSession.id)
           : undefined);
-      if (activeTmuxSessionName && tmuxProviderRuntime.runtime !== 'doubao') {
+      if (activeTmuxSessionName && tmuxProviderRuntime.runtime !== 'doubao' && tmuxProviderRuntime.runtime !== 'agy' && tmuxProviderRuntime.runtime !== 'acp') {
         transitionRuntimeTmuxInputState(
           tmuxProviderRuntime.runtime,
           activeTmuxSessionName,
@@ -5802,6 +6361,7 @@ async function handleMessage(
       listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
       codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
       onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+      onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
       onHostedAcpTurnAck: ackHostedAcpTurn,
     });
   } finally {
@@ -5818,11 +6378,33 @@ async function syncHostedAcpCardCheckpoint(turnId: string, card: AcpCardCheckpoi
 async function ackHostedAcpTurn(turnId: string): Promise<void> {
   const host = peekSharedAcpHostClient() || (process.env.CODELARK_ACP_HOST_DISABLE !== '1' ? await tryConnectExistingAcpHost() : null);
   if (!host?.connected) return;
-  await host.ackTurn(turnId).catch(() => {});
+  const acknowledged = await host.ackTurn(turnId).catch(() => null);
+  if (acknowledged?.ok) {
+    pendingAcpAcknowledgements.delete(turnId);
+    reattachingAcpTurns.delete(turnId);
+  } else {
+    pendingAcpAcknowledgements.add(turnId);
+  }
 }
 
 let persistentAcpScan: Promise<void> | null = null;
 const reattachingAcpTurns = new Set<string>();
+const pendingAcpAcknowledgements = new Set<string>();
+// Survives a failed observer attempt. Cleared only by a native terminal result
+// (or confirmed cancellation), not by release of the local session executor.
+const pendingAcpRecoveries = new Map<string, string>();
+
+function hasUnsettledHostedAcpTurn(sessionId: string): boolean {
+  if (pendingAcpRecoveries.has(sessionId)) return true;
+  const host = peekSharedAcpHostClient();
+  if (!host) return false;
+  if (['cursor', 'doubao', 'agy'].some(runtime => Boolean(host.getCachedSession(`${runtime}:${sessionId}`)?.activeTurnId))) {
+    return true;
+  }
+  const session = getBridgeContext().store.getSession(sessionId);
+  const agentId = getSessionActiveRuntime(session) === 'acp' ? getSessionAcpAgentId(session) : undefined;
+  return Boolean(agentId && host.getCachedSession(`acp:${agentId}:${sessionId}`)?.activeTurnId);
+}
 
 function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<void> {
   if (persistentAcpScan) return persistentAcpScan;
@@ -5833,20 +6415,70 @@ function schedulePersistentAcpTurnReattachments(activeOnly = false): Promise<voi
 async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
   if (!getState().running) return;
   if (process.env.CODELARK_ACP_HOST_DISABLE === '1') return;
-  const host = await tryConnectExistingAcpHost();
+  const { store } = getBridgeContext();
+  const doubaoBindings = store.listChannelChats().filter(binding => {
+    const session = store.getSession(binding.bridgeSessionId);
+    return getSessionActiveRuntime(session) === 'doubao' && Boolean(getSessionDoubaoSessionId(session));
+  });
+  const host = await tryConnectExistingAcpHost() || (doubaoBindings.length ? await getSharedAcpHostClient() : null);
   if (!host?.connected) return;
-  const unackedTurns = await host.listUnackedTurns().catch(() => []);
-  if (unackedTurns.length === 0) return;
-
+  for (const turnId of pendingAcpAcknowledgements) {
+    const acknowledged = await host.ackTurn(turnId).catch(() => null);
+    if (acknowledged?.ok) {
+      pendingAcpAcknowledgements.delete(turnId);
+      reattachingAcpTurns.delete(turnId);
+    }
+  }
+  const hostedSessions = await host.listSessions();
+  // Restore cloud observation after a machine/host restart, without submitting
+  // a prompt. Bridge restarts leave existing native owners completely alone.
+  for (const binding of doubaoBindings) {
+    const sessionKey = `doubao:${binding.bridgeSessionId}`;
+    const existing = hostedSessions.find(item => item.sessionKey === sessionKey);
+    if (existing?.connected) continue;
+    const session = store.getSession(binding.bridgeSessionId)!;
+    const nativeId = getSessionDoubaoSessionId(session)!;
+    const cwd = getSessionWorkingDirectory(session) || getSessionDoubaoCwd(session) || process.cwd();
+    const config = resolveDoubaoRuntimeConfig(session, binding);
+    try {
+      await host.ensureSession(buildDoubaoHostSessionEnsureParams({
+        sessionId: session.id,
+        nativeSessionId: nativeId,
+        cwd,
+        model: config.model,
+        reasoningEffort: config.reasoningEffort,
+      }));
+    } catch (error) {
+      console.warn('[bridge-manager] Doubao cloud observer restore failed:', { sessionId: session.id, error: describeUnknownError(error) });
+    }
+  }
+  // A failed query is unknown, not an empty host. Keep recovery ownership.
+  const unackedTurns = await host.listUnackedTurns();
   const state = getState();
   if (!state.running) return;
-  const { store } = getBridgeContext();
+  for (const [sessionId, turnId] of pendingAcpRecoveries) {
+    if (reattachingAcpTurns.has(turnId) || state.activeTasks.has(sessionId)
+      || unackedTurns.some(turn => turn.turnId === turnId)) continue;
+    const turn = await host.getTurn(turnId);
+    if (turn && !turn.acked) {
+      unackedTurns.push(turn);
+      continue;
+    }
+    // A host restart can lose the old in-memory turn; confirmed absence must
+    // release the gate too. Transport errors above deliberately do not.
+    pendingAcpRecoveries.delete(sessionId);
+    recordInteractiveHealthEndAndScheduleThen(sessionId,
+      turn?.status === 'completed' ? 'completed' : turn?.status === 'aborted' ? 'aborted' : 'failed',
+      turn?.error || (!turn ? 'ACP 后台已不再保留上一轮执行记录。' : undefined));
+  }
+  if (unackedTurns.length === 0) return;
   const displayService = new ThreadDisplayService(store);
 
   for (const turn of unackedTurns) {
-    // Terminal delivery is adopted at startup only. Periodic recovery must not
-    // race a normal turn's pending final card delivery and acknowledgement.
-    if (activeOnly && !isAcpTurnActiveStatus(turn.status)) continue;
+    // Only adopt terminal turns periodically when an observer was lost. Normal
+    // final card delivery and acknowledgement still belong to their live runner.
+    if (activeOnly && !isAcpTurnActiveStatus(turn.status) && pendingAcpRecoveries.get(turn.bridgeSessionId) !== turn.turnId
+      && !((turn.runtime === 'doubao' || turn.runtime === 'agy' || turn.runtime.startsWith('acp:')) && !turn.meta.requestMessageId)) continue;
     if (reattachingAcpTurns.has(turn.turnId) || state.activeTasks.has(turn.bridgeSessionId)) continue;
     const binding = (turn.meta.channelType && turn.meta.chatId
       ? store.getChannelChat(turn.meta.channelType, turn.meta.chatId)
@@ -5888,6 +6520,7 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       lastSeq: turn.lastSeq,
     });
 
+    pendingAcpRecoveries.set(turn.bridgeSessionId, turn.turnId);
     reattachingAcpTurns.add(turn.turnId);
     const jobPromise = INTERACTIVE_RUNTIME.processWithSessionLock(
       binding.bridgeSessionId,
@@ -5906,7 +6539,11 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
           recordInteractiveStreamUiSnapshot: (sessionId, snapshot) => {
             SESSION_HEALTH_RUNTIME.recordStructuredStreamUi(sessionId, snapshot);
           },
-          recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
+          recordInteractiveHealthEnd: (sessionId, outcome, detail) => {
+            if (!host.connected || host.getCachedSession(turn.sessionKey)?.activeTurnId === turn.turnId) return;
+            if (pendingAcpRecoveries.get(sessionId) === turn.turnId) pendingAcpRecoveries.delete(sessionId);
+            recordInteractiveHealthEndAndScheduleThen(sessionId, outcome, detail);
+          },
           beginMirrorSuppression,
           claimDirectMirrorTurn,
           abortMirrorSuppression,
@@ -5943,6 +6580,7 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
           listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
           codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
           onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
+          onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
           onHostedAcpTurnAck: ackHostedAcpTurn,
           reattachAcpTurn: {
             turnId: turn.turnId,
@@ -5960,7 +6598,16 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
         bridgeSessionId: binding.bridgeSessionId,
         error: describeUnknownError(error),
       });
-    }).finally(() => { reattachingAcpTurns.delete(turn.turnId); });
+    }).finally(async () => {
+      // The runner can finish before its queued final card flush/ack. Keep the
+      // attachment claimed through that window; retry only the ack, not replay.
+      if (!reattachingAcpTurns.has(turn.turnId)) return;
+      const latest = await host.getTurn(turn.turnId).catch(() => null);
+      if (latest?.acked) reattachingAcpTurns.delete(turn.turnId);
+      else if (latest && isAcpTurnActiveStatus(latest.status) || pendingAcpRecoveries.get(turn.bridgeSessionId) === turn.turnId) {
+        reattachingAcpTurns.delete(turn.turnId);
+      }
+    });
   }
 }
 
@@ -5980,13 +6627,15 @@ async function handleCommand(
     selectedThenTaskId?: string | null;
     selectedThenTaskAction?: ThenTaskCardAction | null;
     tmuxProviderAutoForward?: boolean;
+    beforeInputSubmission?: () => void;
+    loopTaskId?: string;
     onTmuxProviderAutoForwarded?: () => Promise<void> | void;
   } = {},
 ): Promise<void> {
   await handleBridgeCommand(adapter, msg, text, {
     getActiveTask: (sessionId) => INTERACTIVE_RUNTIME.getActiveTask(sessionId),
     forceStopSession: (sessionId, detail) => INTERACTIVE_RUNTIME.forceStopSession(sessionId, detail),
-    cancelQueuedSessionMessages: (sessionId) => INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId),
+    cancelQueuedSessionMessages,
     recordInteractiveHealthEnd: recordInteractiveHealthEndAndScheduleThen,
     cancelRuntimeWaits: (sessionId) => {
       broker.cancelCodexTuiSelectionWaitersForSession(sessionId);
@@ -6002,6 +6651,8 @@ async function handleCommand(
     selectedThenTaskId: options.selectedThenTaskId,
     selectedThenTaskAction: options.selectedThenTaskAction,
     tmuxProviderAutoForward: options.tmuxProviderAutoForward,
+    beforeInputSubmission: options.beforeInputSubmission,
+    loopTaskId: options.loopTaskId,
     onTmuxProviderAutoForwarded: options.onTmuxProviderAutoForwarded,
     dispatchPostCommandMessage: (targetAdapter, postCommandMessage) => handleMessage(targetAdapter, postCommandMessage),
     startEveryTask,
@@ -6080,7 +6731,14 @@ function resetStateForTests(): void {
   ADAPTER_RUNTIME.clearWarningCache();
   state.loopAborts.clear();
   state.activeTasks.clear();
+  clearAllSessionStopRequests();
   pendingCursorAcpInputs.clear();
+  cursorAcpInputAdmissions.clear();
+  queuedWaitingReactions.clear();
+  cursorAcpSteerHandler = steerCursorAcpSession;
+  pendingAcpRecoveries.clear();
+  reattachingAcpTurns.clear();
+  pendingAcpAcknowledgements.clear();
   clearCursorAcpQuestions();
   stopAllEveryTasks();
   stopAllConditionMonitors();
@@ -6150,6 +6808,7 @@ function resetStateForTests(): void {
 // without wiring up the full adapter loop.
 /** @internal */
 export const _testOnly = {
+  processWithSessionLock: INTERACTIVE_RUNTIME.processWithSessionLock,
   schedulePersistentAcpTurnReattachments,
   handleMessage: async (adapter: BaseChannelAdapter, msg: InboundMessage): Promise<void> => {
     await handleMessage(adapter, msg);
@@ -6206,7 +6865,11 @@ export const _testOnly = {
   deliverStartupNotifications,
   waitForPendingTmuxSelectionPromptProbes,
   startConditionMonitor,
+  startPersistedThenTasks,
   startPersistedConditionMonitors,
   stopConditionMonitor,
+  setCursorAcpSteerHandlerForTests: (handler?: typeof steerCursorAcpSession) => {
+    cursorAcpSteerHandler = handler || steerCursorAcpSession;
+  },
   resetStateForTests,
 };

@@ -6,7 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CodexAppServerClient, isCodexActiveWriterError } from './app-server-client.js';
+import {
+  codexApiKeyAuthConfigOverride,
+  CodexAppServerClient,
+  hasActiveCodexServerTurns,
+  isCodexActiveWriterError,
+  isCodexServerDrainingError,
+  parseCodexCliVersion,
+  parseCodexServerVersion,
+} from './app-server-client.js';
+import { detectCodexCliVersionSync } from './cli-executable.js';
 
 const execFileAsync = promisify(execFile);
 function canonical(value: string): string {
@@ -73,6 +82,7 @@ export function localAppServerInvocation(executable: string, platform = process.
 
 interface OwnedBackend {
   child: ChildProcess;
+  executable: string;
   status: CodexLocalAppServerStatus;
   exited: Promise<void>;
   stop?: Promise<void>;
@@ -106,6 +116,7 @@ export function describeCodexAppServerError(error: unknown, phase = 'app-server 
   else if (code === 'EADDRINUSE' || code === 'ENOTSOCK' || /socket.*(?:已存在|已被占用)|地址已被/.test(message)) reason = '本机地址已被占用或不是 socket，未替换已有资源。';
   else if (code === 'EACCES' || code === 'EPERM' || /permission denied|access denied|不是当前用户的私有目录/i.test(message)) reason = '权限不足，请检查可执行文件及 socket 目录权限。';
   else if (isCodexActiveWriterError(error)) reason = '线程仍由另一 Codex 进程持有；未发送输入，也未回退旧执行路径。';
+  else if (isCodexServerDrainingError(error)) reason = 'Codex app-server 正在排空关闭（draining），已断开旧连接并等待服务恢复。';
   else if (code === -32601 || /unrecognized subcommand|不支持.*--listen|无法确认.*--listen|unknown variant/i.test(message)) reason = '当前 Codex CLI 或服务不支持所需 app-server 协议。';
   else if (code === 'ETIMEDOUT' || /timed?\s*out|timeout|超时/i.test(message)) reason = '连接或协议请求超时，请检查服务是否可用。';
   else if (/401|403|unauthori[sz]ed|authentication|login|认证|凭据/i.test(message)) reason = '认证失败，请检查此后端的 Codex 登录或 API key 配置。';
@@ -117,20 +128,37 @@ export function describeCodexAppServerError(error: unknown, phase = 'app-server 
   return `${phase}失败：${reason}`;
 }
 const preparing = new Map<string, { codexHome: string; promise: Promise<string | undefined> }>();
+const recovering = new Map<string, Promise<string | undefined>>();
 let generation = 0;
 
 function unavailable(error: unknown): boolean {
   return ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException)?.code || '');
 }
 
-async function probe(endpoint: string, codexHome: string): Promise<void> {
+async function probe(endpoint: string, codexHome: string): Promise<{ codexHome: string; userAgent?: string }> {
   const client = await CodexAppServerClient.connect(endpoint, { connectTimeoutMs: 2_000 });
   try {
     if (!client.serverInfo.codexHome || canonical(client.serverInfo.codexHome) !== canonical(codexHome)) {
       throw new Error('本地 app-server 地址已被另一份 CODEX_HOME 使用，未启动或接管后端。');
     }
     await client.request('thread/loaded/list');
+    return { codexHome: client.serverInfo.codexHome, userAgent: client.serverInfo.userAgent };
   } finally { client.close(); }
+}
+
+async function readCodexCliVersion(
+  invocation: { command: string; args: string[] },
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  try {
+    const result = await execFileAsync(invocation.command, [...invocation.args, '--version'], {
+      cwd, env, timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true,
+    });
+    return parseCodexCliVersion(result.stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 function privateSocketDirectory(endpoint: string): string | undefined {
@@ -147,6 +175,28 @@ function privateSocketDirectory(endpoint: string): string | undefined {
 function socketExists(socket: string): boolean {
   try { fs.lstatSync(socket); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
+
+/** The stable, uid-owned 0700 directory is the ownership boundary across restarts. */
+async function releaseStalePrivateSocket(socket: string, endpoint: string, codexHome: string): Promise<boolean> {
+  const before = fs.lstatSync(socket, { throwIfNoEntry: false });
+  if (!before || (process.getuid && before.uid !== process.getuid())) return false;
+  if (!before.isSocket()) {
+    if (!before.isSymbolicLink()) return false;
+    // Codex owns the destination; we may reclaim only our publication entry.
+    const target = fs.statSync(socket, { throwIfNoEntry: false });
+    if (target && (!target.isSocket() || (process.getuid && target.uid !== process.getuid()))) return false;
+    if (!target) {
+      const destination = fs.readlinkSync(socket);
+      const managedDirectory = `/tmp/codex-daemon-${process.getuid?.()}`;
+      if (path.dirname(destination) !== managedDirectory || !/^[a-f0-9]{64}$/.test(path.basename(destination))) return false;
+    }
+  }
+  try { await probe(endpoint, codexHome); return true; }
+  catch (error) { if (!unavailable(error)) throw error; }
+  const after = fs.lstatSync(socket, { throwIfNoEntry: false });
+  if (after && before.dev === after.dev && before.ino === after.ino) fs.unlinkSync(socket);
+  return false;
 }
 
 async function releaseOwnedSocket(backend: OwnedBackend, endpoint: string, codexHome: string): Promise<void> {
@@ -169,27 +219,185 @@ async function releaseOwnedSocket(backend: OwnedBackend, endpoint: string, codex
   if (unchanged()) fs.unlinkSync(identity.path);
 }
 
-function stopOwned(backend: OwnedBackend): Promise<void> {
+function stopOwned(backend: OwnedBackend, graceMs = 5_000): Promise<void> {
   if (backend.stop) return backend.stop;
   const running = () => backend.child.exitCode === null && backend.child.signalCode === null;
   if (running()) backend.child.kill('SIGTERM');
-  const timer = setTimeout(() => { if (running()) backend.child.kill('SIGKILL'); }, 5_000);
-  timer.unref();
+  // Keep the escalation timer ref'd until the child exits so a shutting-down
+  // Bridge cannot exit before SIGKILL terminates a draining private backend.
+  const timer = setTimeout(() => { if (running()) backend.child.kill('SIGKILL'); }, graceMs);
   backend.stop = backend.exited.finally(() => clearTimeout(timer));
   return backend.stop;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+function matchesPrivateAppServerArgs(args: string[], endpoint: string): boolean {
+  if (!args.includes('app-server')) return false;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--listen' && args[i + 1] === endpoint) return true;
+    if (args[i] === `--listen=${endpoint}`) return true;
+  }
+  return false;
+}
+
+async function findOrphanPrivateAppServerPids(endpoint: string): Promise<number[]> {
+  if (process.platform === 'win32') return [];
+  const uid = process.getuid?.();
+  if (process.platform === 'linux') {
+    const matched: number[] = [];
+    let entries: string[];
+    try { entries = fs.readdirSync('/proc'); } catch { return []; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+      try {
+        if (uid !== undefined) {
+          const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+          const uidLine = status.match(/^Uid:\s+(\d+)/m);
+          if (!uidLine || Number(uidLine[1]) !== uid) continue;
+        }
+        const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        const args = cmdline.split('\0').filter(Boolean);
+        if (matchesPrivateAppServerArgs(args, endpoint)) matched.push(pid);
+      } catch { /* Process exited or is inaccessible. */ }
+    }
+    return matched;
+  }
+  if (uid === undefined) return [];
+  try {
+    const { stdout } = await execFileAsync('ps', ['-u', String(uid), '-o', 'pid=,args='], {
+      timeout: 5_000, maxBuffer: 1024 * 1024,
+    });
+    const matched: number[] = [];
+    for (const line of stdout.split('\n')) {
+      const match = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+      const args = match[2]!.trim().split(/\s+/);
+      if (matchesPrivateAppServerArgs(args, endpoint)) matched.push(pid);
+    }
+    return matched;
+  } catch { return []; }
+}
+
+async function waitForPidsToExit(pids: number[], timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pids.every((pid) => !isProcessAlive(pid))) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return pids.every((pid) => !isProcessAlive(pid));
+}
+
+async function terminateOrphanPrivateAppServer(endpoint: string, graceMs: number): Promise<void> {
+  const pids = await findOrphanPrivateAppServerPids(endpoint);
+  if (!pids.length) return;
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* Already exited. */ }
+  }
+  if (await waitForPidsToExit(pids, graceMs)) return;
+  for (const pid of pids) {
+    if (isProcessAlive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+    }
+  }
+  await waitForPidsToExit(pids, 2_000);
+}
+
+/**
+ * Recover a private Bridge-owned app-server that is stuck draining (e.g. an
+ * orphaned server left behind after a previous Bridge shutdown). Never touches
+ * external or Desktop-managed endpoints.
+ */
+export function recoverDrainingCodexLocalAppServer(options: {
+  executable: string;
+  env: NodeJS.ProcessEnv;
+  codelarkHome?: string;
+  graceMs?: number;
+}): Promise<string | undefined> {
+  const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
+  const existing = recovering.get(endpoint);
+  if (existing) return existing;
+  const epoch = generation;
+  const graceMs = options.graceMs ?? 1_500;
+  const operation = (async () => {
+    const currentOwned = owned.get(endpoint);
+    if (currentOwned) {
+      await stopOwned(currentOwned, graceMs);
+    } else {
+      await terminateOrphanPrivateAppServer(endpoint, graceMs);
+    }
+    if (epoch !== generation) throw new Error('Bridge 已关闭，未继续恢复私有 app-server。');
+    return prepareCodexLocalAppServer(options);
+  })().finally(() => {
+    if (recovering.get(endpoint) === operation) recovering.delete(endpoint);
+  });
+  recovering.set(endpoint, operation);
+  return operation;
 }
 
 /** Close only children actually spawned by this Bridge, never a reused listener. */
 export function closeCodexLocalAppServers(): Promise<void> {
   generation++;
-  const closing = [...owned.values()].map(stopOwned);
-  return Promise.all([...closing, ...[...preparing.values()].map((entry) => entry.promise.catch(() => undefined))]).then(() => undefined);
+  const closing = [...owned.values()].map((backend) => stopOwned(backend));
+  return Promise.all([
+    ...closing,
+    ...[...preparing.values()].map((entry) => entry.promise.catch(() => undefined)),
+    ...[...recovering.values()].map((promise) => promise.catch(() => undefined)),
+  ]).then(() => undefined);
+}
+
+export interface CodexLocalAppServerDrift {
+  endpoint: string;
+  stale: boolean;
+  runningVersion?: string;
+  installedVersion?: string;
+  executableChanged: boolean;
+}
+
+export async function inspectCodexLocalAppServerDrift(options: {
+  executable: string;
+  env: NodeJS.ProcessEnv;
+  codelarkHome?: string;
+}): Promise<CodexLocalAppServerDrift | undefined> {
+  const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
+  const codexHome = canonical(options.env.CODEX_HOME || path.join(options.env.HOME || options.env.USERPROFILE || os.homedir(), '.codex'));
+  let probeResult: { codexHome: string; userAgent?: string };
+  try {
+    probeResult = await probe(endpoint, codexHome);
+  } catch {
+    return undefined;
+  }
+  const activeOwned = owned.get(endpoint);
+  const runningVersion = parseCodexServerVersion(probeResult.userAgent);
+  const installedVersion = await readCodexCliVersion(
+    localAppServerInvocation(options.executable),
+    stableServiceCwd(options.env),
+    options.env,
+  );
+  const executableChanged = Boolean(activeOwned && activeOwned.executable !== options.executable);
+  const staleVersion = Boolean(runningVersion && installedVersion && runningVersion !== installedVersion);
+  return {
+    endpoint,
+    stale: executableChanged || staleVersion,
+    ...(runningVersion ? { runningVersion } : {}),
+    ...(installedVersion ? { installedVersion } : {}),
+    executableChanged,
+  };
 }
 
 export function prepareCodexLocalAppServer(options: {
   executable: string;
   env: NodeJS.ProcessEnv;
   codelarkHome?: string;
+  syncPolicy?: 'preserve-running' | 'restart-stale';
+  restartEvenIfActive?: boolean;
 }): Promise<string | undefined> {
   const endpoint = codexLocalAppServerEndpoint(options.codelarkHome);
   const codexHome = canonical(options.env.CODEX_HOME || path.join(options.env.HOME || options.env.USERPROFILE || os.homedir(), '.codex'));
@@ -218,20 +426,50 @@ export function prepareCodexLocalAppServer(options: {
     if (previous?.stop || (previous && (previous.child.exitCode !== null || previous.child.signalCode !== null))) await previous.exited;
     assertCurrent();
     const socket = privateSocketDirectory(endpoint);
-    try { await probe(endpoint, codexHome); assertCurrent(); return reused(); }
-    catch (error) { if (!unavailable(error)) throw error; }
-    if (previous) {
+    let activeOwned = previous && !previous.stop && previous.child.exitCode === null && previous.child.signalCode === null
+      ? previous : undefined;
+    let installedVersion: string | undefined;
+    try {
+      const probeResult = await probe(endpoint, codexHome);
+      assertCurrent();
+      const runningVersion = parseCodexServerVersion(probeResult.userAgent);
+      const executableChanged = Boolean(activeOwned && activeOwned.executable !== options.executable);
+      let versionMismatch = false;
+      if (runningVersion) {
+        installedVersion = await readCodexCliVersion(localAppServerInvocation(options.executable), serviceCwd, options.env);
+        assertCurrent();
+        versionMismatch = Boolean(installedVersion && runningVersion !== installedVersion);
+      }
+      const shouldRestartStale = options.syncPolicy === 'restart-stale'
+        && (executableChanged || versionMismatch)
+        && (options.restartEvenIfActive || !await hasActiveCodexServerTurns(endpoint).catch(() => false));
+      if (shouldRestartStale) {
+        assertCurrent();
+        if (activeOwned) {
+          await stopOwned(activeOwned, 1_500);
+          activeOwned = undefined;
+        } else {
+          await terminateOrphanPrivateAppServer(endpoint, 1_500);
+        }
+        assertCurrent();
+      } else {
+        return reused();
+      }
+    } catch (error) { if (!unavailable(error)) throw error; }
+    if (activeOwned) {
       // Socket close can arrive before ChildProcess.exit. Wait for that known
       // child and its inode cleanup; never launch a second writer beside it.
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([previous.exited, new Promise<never>((_, reject) => {
+        await Promise.race([activeOwned.exited, new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('自有 app-server 不可连接且尚未退出，未启动第二个后端。')), 5_000);
         })]);
       } finally { clearTimeout(timer); }
     }
     assertCurrent();
-    // A refused connection does not authorize deleting a stale socket or another file.
+    // Recover this home's private endpoint even when the previous Bridge lost
+    // its in-memory ChildProcess record. Never touch an external endpoint/file.
+    if (socket && await releaseStalePrivateSocket(socket, endpoint, codexHome)) { assertCurrent(); return reused(); }
     if (socket && socketExists(socket)) throw new Error(`app-server socket 已存在但不可连接，未删除或替换：${socket}`);
     const invocation = localAppServerInvocation(options.executable);
     let help: string;
@@ -262,7 +500,10 @@ export function prepareCodexLocalAppServer(options: {
     if (env.CODELARK_CODEX_BASE_URL) args.push('-c', `openai_base_url=${JSON.stringify(env.CODELARK_CODEX_BASE_URL)}`);
     // app-server intentionally ignores environment login keys. Authenticate only
     // this owned process through the public API, with a memory-only auth store.
-    if (apiKey) args.push('-c', 'preferred_auth_method="apikey"', '-c', 'cli_auth_credentials_store="ephemeral"');
+    if (apiKey) {
+      const cliVersion = installedVersion ?? detectCodexCliVersionSync(options.executable);
+      args.push('-c', codexApiKeyAuthConfigOverride(cliVersion), '-c', 'cli_auth_credentials_store="ephemeral"');
+    }
     args.push('app-server', '--listen', endpoint);
     const child = spawn(invocation.command, args, {
       cwd: serviceCwd, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
@@ -275,7 +516,7 @@ export function prepareCodexLocalAppServer(options: {
     let failure: Error | undefined;
     let stderr = '';
     child.stderr!.on('data', (data: Buffer) => { stderr = (stderr + data.toString()).slice(-8_000); });
-    const backend: OwnedBackend = { child, status, exited: new Promise<void>((resolve) => {
+    const backend: OwnedBackend = { child, executable: options.executable, status, exited: new Promise<void>((resolve) => {
       child.once('exit', (code, signal) => {
         status.state = backend.stop || code === 0 ? 'stopped' : 'failed';
         status.updatedAt = new Date().toISOString();

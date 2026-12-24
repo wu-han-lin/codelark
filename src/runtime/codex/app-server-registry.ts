@@ -3,12 +3,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CODELARK_HOME } from '../../configuration/paths.js';
-import { CodexAppServerClient, appServerCliUrl, isCodexActiveWriterError } from './app-server-client.js';
+import { CodexAppServerClient, appServerCliUrl, isCodexActiveWriterError, isCodexServerDrainingError } from './app-server-client.js';
 import { CodexAppServerLifecycle, type AppServerSubmission, type AppServerThreadOptions } from './app-server-lifecycle.js';
-import { prepareCodexDesktopRemote, validateLocalEndpoint, type CodexDesktopRemote } from './desktop-remote.js';
+import {
+  codexDesktopRemoteEndpoint,
+  inspectCodexDesktopRemoteDrift,
+  isCodexDesktopRemoteInstalled,
+  prepareCodexDesktopRemote,
+  validateLocalEndpoint,
+  type CodexDesktopRemote,
+} from './desktop-remote.js';
 import { resolveCodexCliExecutable } from './cli-executable.js';
 import { buildCodexTuiEnv } from './tmux-provider.js';
-import { codexLocalAppServerEndpoint, prepareCodexLocalAppServer, closeCodexLocalAppServers, getCodexLocalAppServerStatuses, describeCodexAppServerError, type CodexLocalAppServerStatus } from './app-server-local.js';
+import {
+  codexLocalAppServerEndpoint,
+  inspectCodexLocalAppServerDrift,
+  prepareCodexLocalAppServer,
+  recoverDrainingCodexLocalAppServer,
+  closeCodexLocalAppServers,
+  getCodexLocalAppServerStatuses,
+  describeCodexAppServerError,
+  type CodexLocalAppServerStatus,
+} from './app-server-local.js';
 
 export interface CodexAppServerServiceStatus extends Omit<CodexLocalAppServerStatus, 'endpoint' | 'owner'> {
   id: string;
@@ -37,10 +53,14 @@ export interface CodexAppServerSession {
 }
 const sessions = new Map<string, CodexAppServerSession>();
 const backends = new Map<string, CodexAppServerLifecycle>();
+const localEndpoints = new Set<string>();
 const preparing = new Map<string, Promise<CodexAppServerSession | undefined>>();
 const sessionVersions = new Map<string, number>();
 const preparingTargets = new Map<symbol, string>();
 let generation = 0;
+let lastBackendSyncAt = 0;
+let syncInFlight: Promise<{ desktopRestarted: boolean; localRestarted: boolean }> | undefined;
+const SYNC_COOLDOWN_MS = 30_000;
 const root = path.join(CODELARK_HOME, 'codex-app-server');
 
 export class CodexWriterMigrationError extends Error {
@@ -135,11 +155,20 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
         endpoint = await prepareCodexLocalAppServer({ env, executable });
         local = !!endpoint;
       }
+    } else if (!options.endpoint && process.env.CODELARK_CODEX_APP_SERVER !== '0'
+      && process.platform === 'darwin'
+      && appServerCliUrl(endpoint) === codexDesktopRemoteEndpoint()) {
+      const env = buildCodexTuiEnv();
+      if (env.CODELARK_CODEX_DESKTOP_REMOTE !== '0' && !backends.get(appServerCliUrl(endpoint))?.hasActiveTurns()) {
+        const executable = resolveCodexCliExecutable({ env });
+        remote = await prepareCodexDesktopRemote({ env, executable });
+      }
     }
     assertCurrent();
     if (!endpoint) { request.state = 'unsupported'; request.updatedAt = new Date().toISOString(); return; }
     validateLocalEndpoint(endpoint);
     endpoint = appServerCliUrl(endpoint);
+    if (local) localEndpoints.add(endpoint);
     request.endpoint = endpoint;
     if (remote?.managed) backendOwners.set(endpoint, {
       owner: 'launchd', logPath: path.join(os.homedir(), '.codelark', 'codex-desktop', 'app-server.log'),
@@ -150,13 +179,25 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
     if (!lifecycle) {
       const backendKey = endpoint;
       const expectedHome = canonical(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+      let localDrainingPending = false;
+      const triggerLocalDrainingRecovery = async () => {
+        if (!local) return;
+        const env = buildCodexTuiEnv();
+        await recoverDrainingCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) });
+      };
       lifecycle = new CodexAppServerLifecycle(endpoint, {
         connect: async () => {
           // Restart only a previously selected private backend, at the same address.
           // External/Desktop listeners remain owned by their service manager.
           if (local) {
             const env = buildCodexTuiEnv();
-            if (!await prepareCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) })) {
+            const executable = resolveCodexCliExecutable({ env });
+            const shouldRecover = localDrainingPending;
+            localDrainingPending = false;
+            const prepared = shouldRecover
+              ? await recoverDrainingCodexLocalAppServer({ env, executable })
+              : await prepareCodexLocalAppServer({ env, executable });
+            if (!prepared) {
               throw new Error('此线程已绑定私有 app-server，但当前 CLI 不支持 --listen；未回退旧执行路径。');
             }
           }
@@ -167,6 +208,12 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
             return client;
           } catch (error) { client.close(); throw error; }
         },
+        onDraining: local ? () => {
+          localDrainingPending = true;
+          void triggerLocalDrainingRecovery().catch((recoveryError) => {
+            console.warn('[codex-app-server] 私有后端 draining 自动恢复失败:', recoveryError);
+          });
+        } : undefined,
         loadSubmission: (threadId) => read<AppServerSubmission>(`submission:${backendKey}:${threadId}`),
         saveSubmission: (threadId, submission) => save(`submission:${backendKey}:${threadId}`, submission),
         loadActiveTurn: (threadId) => read<string>(`active:${backendKey}:${threadId}`),
@@ -186,13 +233,25 @@ export async function prepareCodexAppServerSession(options: AppServerThreadOptio
     // ensureThread connects and authenticates first, then transfers ownership
     // immediately before resume. Two concurrent writers are rejected by Codex
     // and must never trigger fallback.
+    const ensureOptions = {
+      ...threadOptions,
+      threadId: options.threadId || pinned?.threadId,
+      config: { ...threadOptions.config, 'shell_environment_policy.set.CODELARK_HOME': CODELARK_HOME },
+    };
+    const beforeResume = options.threadId && !pinned && options.beforeResumeLegacyThread
+      ? async () => { await options.beforeResumeLegacyThread?.(); assertCurrent(); }
+      : undefined;
     let threadId: string;
     try {
-      threadId = await lifecycle.ensureThread({ ...threadOptions, threadId: options.threadId || pinned?.threadId,
-        config: { ...threadOptions.config, 'shell_environment_policy.set.CODELARK_HOME': CODELARK_HOME },
-      }, options.threadId && !pinned && options.beforeResumeLegacyThread
-        ? async () => { await options.beforeResumeLegacyThread?.(); assertCurrent(); }
-        : undefined);
+      try {
+        threadId = await lifecycle.ensureThread(ensureOptions, beforeResume);
+      } catch (error) {
+        if (!local || !isCodexServerDrainingError(error)) throw error;
+        const env = buildCodexTuiEnv();
+        await recoverDrainingCodexLocalAppServer({ env, executable: resolveCodexCliExecutable({ env }) });
+        assertCurrent();
+        threadId = await lifecycle.ensureThread(ensureOptions, beforeResume);
+      }
     } catch (error) {
       throw targetThread ? describeWriterMigrationFailure(error, targetThread, remote) : error;
     }
@@ -306,10 +365,162 @@ async function releaseBinding(sessionId: string): Promise<void> {
   if (session && ![...sessions.values()].some((s) => s.threadId === session.threadId && s.endpoint === session.endpoint)
     && ![...preparingTargets.values()].includes(`${session.endpoint}:${session.threadId}`)) await session.lifecycle.detach(session.threadId);
 }
+export interface CodexManagedBackendDrift {
+  kind: 'desktop' | 'local';
+  endpoint: string;
+  stale: boolean;
+  runningVersion?: string;
+  installedVersion?: string;
+  executableChanged: boolean;
+}
+
+export async function inspectCodexManagedBackendDrift(options: {
+  env?: NodeJS.ProcessEnv;
+  inspectDesktopRemote?: typeof inspectCodexDesktopRemoteDrift;
+  inspectLocalAppServer?: typeof inspectCodexLocalAppServerDrift;
+  resolveExecutable?: typeof resolveCodexCliExecutable;
+  desktopInstalled?: () => boolean;
+} = {}): Promise<CodexManagedBackendDrift | undefined> {
+  const env = options.env || buildCodexTuiEnv();
+  if (env.CODELARK_CODEX_APP_SERVER === '0') return undefined;
+  let executable: string;
+  try {
+    executable = (options.resolveExecutable || resolveCodexCliExecutable)({ env });
+  } catch {
+    return undefined;
+  }
+  const desktopEndpoint = process.platform === 'darwin' ? codexDesktopRemoteEndpoint() : undefined;
+  const desktopActive = Boolean(
+    desktopEndpoint
+    && env.CODELARK_CODEX_DESKTOP_REMOTE !== '0'
+    && ((options.desktopInstalled || isCodexDesktopRemoteInstalled)()
+      || backendOwners.get(desktopEndpoint)?.owner === 'launchd'),
+  );
+  const configuredOverride = env.CODELARK_CODEX_APP_SERVER_URL?.trim();
+  const overrideBlocksDesktop = Boolean(
+    configuredOverride && desktopEndpoint && appServerCliUrl(configuredOverride) !== desktopEndpoint,
+  );
+  if (desktopActive && desktopEndpoint && !overrideBlocksDesktop) {
+    const drift = await (options.inspectDesktopRemote || inspectCodexDesktopRemoteDrift)({ env, executable }).catch(() => undefined);
+    if (drift?.stale) {
+      return { kind: 'desktop', ...drift };
+    }
+  }
+  const localEndpoint = codexLocalAppServerEndpoint();
+  const localKnown = localEndpoints.has(localEndpoint)
+    || getCodexLocalAppServerStatuses().some((s) => s.endpoint === localEndpoint && s.owner === 'bridge' && s.state === 'running');
+  if (localKnown) {
+    const drift = await (options.inspectLocalAppServer || inspectCodexLocalAppServerDrift)({ env, executable }).catch(() => undefined);
+    if (drift?.stale) {
+      return { kind: 'local', ...drift };
+    }
+  }
+  return undefined;
+}
+
+export async function syncCodexManagedBackends(options: {
+  force?: boolean;
+  restartEvenIfActive?: boolean;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  prepareDesktopRemote?: typeof prepareCodexDesktopRemote;
+  prepareLocalAppServer?: typeof prepareCodexLocalAppServer;
+  resolveExecutable?: typeof resolveCodexCliExecutable;
+  desktopInstalled?: () => boolean;
+} = {}): Promise<{ desktopRestarted: boolean; localRestarted: boolean }> {
+  if (syncInFlight) return syncInFlight;
+  const now = options.now?.() ?? Date.now();
+  if (!options.force && lastBackendSyncAt > 0 && now - lastBackendSyncAt < SYNC_COOLDOWN_MS) {
+    return { desktopRestarted: false, localRestarted: false };
+  }
+  const epoch = generation;
+  const operation = (async () => {
+    lastBackendSyncAt = now;
+    const env = options.env || buildCodexTuiEnv();
+    if (env.CODELARK_CODEX_APP_SERVER === '0') {
+      return { desktopRestarted: false, localRestarted: false };
+    }
+    let executable: string;
+    try {
+      executable = (options.resolveExecutable || resolveCodexCliExecutable)({ env });
+    } catch {
+      return { desktopRestarted: false, localRestarted: false };
+    }
+    let desktopRestarted = false;
+    let localRestarted = false;
+    const restartEvenIfActive = options.restartEvenIfActive === true;
+
+    const desktopEndpoint = process.platform === 'darwin' ? codexDesktopRemoteEndpoint() : undefined;
+    const desktopActive = Boolean(
+      desktopEndpoint
+      && env.CODELARK_CODEX_DESKTOP_REMOTE !== '0'
+      && ((options.desktopInstalled || isCodexDesktopRemoteInstalled)()
+        || backendOwners.get(desktopEndpoint)?.owner === 'launchd'),
+    );
+    const configuredOverride = env.CODELARK_CODEX_APP_SERVER_URL?.trim();
+    const overrideBlocksDesktop = Boolean(
+      configuredOverride && desktopEndpoint && appServerCliUrl(configuredOverride) !== desktopEndpoint,
+    );
+    if (desktopActive && desktopEndpoint && !overrideBlocksDesktop
+      && (restartEvenIfActive || !backends.get(desktopEndpoint)?.hasActiveTurns())) {
+      const remote = await (options.prepareDesktopRemote || prepareCodexDesktopRemote)({
+        env,
+        executable,
+        syncPolicy: 'restart-stale',
+        restartEvenIfActive,
+      });
+      if (remote?.serverRestarted) {
+        desktopRestarted = true;
+        if (epoch === generation) {
+          void backends.get(desktopEndpoint)?.connect().catch(() => {});
+        }
+      }
+    }
+
+    const localEndpoint = codexLocalAppServerEndpoint();
+    const localKnown = localEndpoints.has(localEndpoint)
+      || getCodexLocalAppServerStatuses().some((s) => s.endpoint === localEndpoint && s.owner === 'bridge' && s.state === 'running');
+    if (localKnown && (restartEvenIfActive || !backends.get(localEndpoint)?.hasActiveTurns())) {
+      const beforePid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === localEndpoint)?.pid;
+      await (options.prepareLocalAppServer || prepareCodexLocalAppServer)({
+        env,
+        executable,
+        syncPolicy: 'restart-stale',
+        restartEvenIfActive,
+      });
+      const afterPid = getCodexLocalAppServerStatuses().find((s) => s.endpoint === localEndpoint)?.pid;
+      if (beforePid && afterPid && beforePid !== afterPid) {
+        localRestarted = true;
+        if (epoch === generation) {
+          void backends.get(localEndpoint)?.connect().catch(() => {});
+        }
+      }
+    }
+
+    return { desktopRestarted, localRestarted };
+  })().finally(() => {
+    if (syncInFlight === operation) syncInFlight = undefined;
+  });
+  syncInFlight = operation;
+  return operation;
+}
+
+export function restartCodexManagedBackends(options: {
+  env?: NodeJS.ProcessEnv;
+  prepareDesktopRemote?: typeof prepareCodexDesktopRemote;
+  prepareLocalAppServer?: typeof prepareCodexLocalAppServer;
+  resolveExecutable?: typeof resolveCodexCliExecutable;
+  desktopInstalled?: () => boolean;
+} = {}): Promise<{ desktopRestarted: boolean; localRestarted: boolean }> {
+  return syncCodexManagedBackends({ ...options, force: true, restartEvenIfActive: true });
+}
+
 export function closeCodexAppServerSessions(): Promise<void> {
   generation += 1;
+  lastBackendSyncAt = 0;
+  syncInFlight = undefined;
   for (const lifecycle of backends.values()) lifecycle.close();
-  sessions.clear(); backends.clear(); preparing.clear(); preparingTargets.clear(); sessionVersions.clear();
+  sessions.clear(); backends.clear(); localEndpoints.clear(); preparing.clear(); preparingTargets.clear(); sessionVersions.clear();
   serviceRequests.clear(); backendOwners.clear();
   // Persistent bindings and uncertain submissions intentionally survive Bridge shutdown.
   return closeCodexLocalAppServers();

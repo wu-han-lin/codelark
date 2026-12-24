@@ -1231,7 +1231,7 @@ describe('bridge command e2e', () => {
           log.includes('<codelark_automated_input source="every">\ntmux prompt\n</codelark_automated_input>')
           && log.includes(`send-keys -t ${tmuxSessionName} Enter`)
         );
-      }, 2500);
+      }, 6000);
 
       assert.equal(calls.length, 0);
       const tmuxLog = fs.readFileSync(fakeTmux.logPath, 'utf-8');

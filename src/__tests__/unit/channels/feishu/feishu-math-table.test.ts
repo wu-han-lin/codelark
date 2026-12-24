@@ -40,14 +40,22 @@ it('renders a table as one bounded preview image, caches concurrent requests and
   assert.equal(children(a)[2].content, '\n后文');
 });
 
-it('leaves ordinary tables unchanged and uses whole-table images for simple math too', async () => {
+it('keeps ordinary and simple-math tables as copyable Markdown without rendering or uploading', async () => {
   let uploads = 0;
   const math = new FeishuCardMath(async () => { uploads++; return 'img_table'; });
   const ordinary = { tag: 'markdown', content: '| a | b |\n|---|---|\n|1|`$x$`|' };
   assert.equal(await math.element(ordinary), ordinary);
   const simple = { tag: 'markdown', content: '| a | b |\n|---|---|\n|$x^2$|2|' };
-  assert.equal(children(await math.element(simple))[0].tag, 'img');
-  assert.equal(uploads, 1);
+  const result = await math.element(simple);
+  assert.equal(result.tag, 'markdown');
+  assert.match(String(result.content), /x²/);
+  const unicode = await math.element({ tag: 'markdown', content: '| 中文 | 数值 |\n|---|---|\n| **排序** | $\\tau=0.42$ |\n| 代码 `a\\|b` | $x_i$ |' });
+  const html = new MarkdownIt().render(String(unicode.content));
+  assert.match(html, /τ=0.42/);
+  assert.match(html, /<strong>排序<\/strong>/);
+  assert.match(html, /<code>a\|b<\/code>/);
+  assert.match(html, /xᵢ/);
+  assert.equal(uploads, 0);
 });
 
 it('falls back to one readable table on upload failure, preserving pipes without fenced code', async () => {
@@ -109,15 +117,38 @@ it('keeps code pipes inside their cells, including bold code, header code and mu
   }
 });
 
-it('retains every column and bold span when a table containing code pipes falls back to Markdown', async () => {
+it('retains every column and bold span in a native simple-math table containing code pipes', async () => {
   const source = '| 实验 | 结果 | 结论 |\n|---|---|---|\n| $q=0.01$ | **能力未丢失（`Acc|Box = 90.9%`！）** | **第三列不能丢失** |\n';
   const math = new FeishuCardMath(async () => { throw new Error('offline'); });
-  const rendered = children(await math.element({ tag: 'markdown', content: source }))[0];
+  const rendered = await math.element({ tag: 'markdown', content: source });
   assert.equal(rendered.tag, 'markdown');
-  const tokens = new MarkdownIt().parse(rendered.content, {});
+  assert.equal(typeof rendered.content, 'string');
+  const content = String(rendered.content);
+  const tokens = new MarkdownIt().parse(content, {});
   const cells = tokens.filter(t => t.type === 'inline').map(t => t.content);
   assert.deepEqual(cells.slice(3), ['q=0&#46;01', '**能力未丢失（`Acc|Box = 90.9%`！）**', '**第三列不能丢失**']);
-  const html = new MarkdownIt().render(rendered.content);
+  const html = new MarkdownIt().render(content);
   assert.match(html, /<strong>能力未丢失（<code>Acc\|Box = 90.9%<\/code>！）<\/strong>/);
   assert.match(html, /<td><strong>第三列不能丢失<\/strong><\/td>/);
+});
+
+it('renders formula tables asynchronously off the main thread without blocking event-loop timers', async () => {
+  const dense = '| 方法 | 公式 | 说明 | 备注 |\n|---|---|---|---|\n'
+    + '| **对比组** | $\\frac{a_i+b_i}{2}$ | 中文说明文字与公式 $x_i^2$ 混合排版 | 结果稳定 |\n'.repeat(6);
+  let uploadedPng: Buffer | null = null;
+  const math = new FeishuCardMath(async (png) => {
+    uploadedPng = png;
+    return 'img_worker_table';
+  });
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 5);
+  try {
+    const output = children(await math.element({ tag: 'markdown', content: dense }));
+    assert.equal(output[0].tag, 'img');
+    assert.equal(output[0].img_key, 'img_worker_table');
+    assert.ok(uploadedPng && (uploadedPng as Buffer).subarray(1, 4).toString() === 'PNG');
+    assert.ok(ticks >= 1, 'main-thread timers must keep firing while the worker renders the formula table');
+  } finally {
+    clearInterval(timer);
+  }
 });

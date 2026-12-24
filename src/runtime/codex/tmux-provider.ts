@@ -23,7 +23,8 @@ import {
   ensureShellSnapshot,
   quoteCommandLineArg,
 } from './shell-snapshot.js';
-import { resolveCodexCliExecutable } from './cli-executable.js';
+import { codexApiKeyAuthConfigOverride, compareCodexVersions } from './app-server-client.js';
+import { detectCodexCliVersionSync, resolveCodexCliExecutable } from './cli-executable.js';
 import {
   tmuxCore,
   type TmuxCore,
@@ -894,6 +895,10 @@ export function buildCodexTuiEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Re
   for (const [key, value] of Object.entries(buildStandardLarkCliEnv(sourceEnv))) {
     if (value !== undefined) env[key] = value;
   }
+  // Never propagate TERM=dumb into a tmux pane; let tmux keep its interactive TERM.
+  if (env.TERM?.trim().toLowerCase() === 'dumb') {
+    delete env.TERM;
+  }
   // Codex's background plugin sync must not compete with the TUI for /dev/tty.
   // Existing credential helpers can still authenticate without a terminal.
   env.GIT_TERMINAL_PROMPT = '0';
@@ -944,7 +949,11 @@ function shouldSkipGitRepoCheck(params: StreamChatParams): boolean {
   return params.skipGitRepoCheck === true;
 }
 
-export function buildCodexTuiArgs(params: StreamChatParams, imagePaths: string[]): string[] {
+export function buildCodexTuiArgs(
+  params: StreamChatParams,
+  imagePaths: string[],
+  options?: { codexVersion?: string },
+): string[] {
   const args: string[] = [];
   const yoloMode = isYoloMode(params);
   const sandboxMode = yoloMode ? 'danger-full-access' : normalizeSandboxMode(params.sandboxMode) as CodexSandboxMode;
@@ -957,7 +966,10 @@ export function buildCodexTuiArgs(params: StreamChatParams, imagePaths: string[]
     args.push('--sandbox', sandboxMode);
   }
   if (params.workingDirectory) args.push('--cd', params.workingDirectory);
-  if (shouldSkipGitRepoCheck(params)) {
+  if (
+    shouldSkipGitRepoCheck(params)
+    && !(options?.codexVersion && compareCodexVersions(options.codexVersion, '0.177.0') >= 0)
+  ) {
     args.push('--config', 'skip_git_repo_check=true');
   }
   if (!yoloMode) {
@@ -974,7 +986,7 @@ export function buildCodexTuiArgs(params: StreamChatParams, imagePaths: string[]
     args.push('--config', `openai_base_url="${process.env.CODELARK_CODEX_BASE_URL}"`);
   }
   if (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY) {
-    args.push('--config', 'preferred_auth_method="apikey"');
+    args.push('--config', codexApiKeyAuthConfigOverride(options?.codexVersion));
   }
   for (const imagePath of imagePaths) {
     args.push('--image', imagePath);
@@ -1289,8 +1301,9 @@ async function launchTmuxCodexSession(
   imagePaths: string[],
 ): Promise<void> {
   const env = buildCodexTuiEnv();
-  const codexArgs = buildCodexTuiArgs(params, imagePaths);
   const executable = resolveCodexCliExecutable({ env });
+  const codexVersion = detectCodexCliVersionSync(executable);
+  const codexArgs = buildCodexTuiArgs(params, imagePaths, { codexVersion });
   const command = buildCodexTuiTmuxCommand(executable, codexArgs, env);
 
   console.log('[codex-tmux] Codex TUI start:', {

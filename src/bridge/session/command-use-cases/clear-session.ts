@@ -1,6 +1,7 @@
 import type { BaseChannelAdapter } from '../../../channels/contracts.js';
 import type { BridgeStore, ChannelChat, InboundMessage } from '../../../domain/index.js';
 import {
+  getSessionAcpAgentId,
   getSessionActiveRuntime,
   getSessionCodexThreadId,
   getSessionRuntimeTmuxSessionName,
@@ -19,6 +20,8 @@ import { kimiTmuxSessionName } from '../../../runtime/kimi/tmux-provider.js';
 import { cursorTmuxSessionName } from '../../../runtime/cursor/tmux-provider.js';
 import { zcodeTmuxSessionName } from '../../../runtime/zcode/tmux-provider.js';
 import { closeDoubaoAcpSession } from '../../../runtime/doubao/acp-provider.js';
+import { closeAgyAcpSession } from '../../../runtime/agy/acp-provider.js';
+import { closeGenericAcpSession } from '../../../runtime/acp/generic-provider.js';
 import { getSessionDisplayName } from '../display/session-title.js';
 import {
   buildCommandFields,
@@ -119,7 +122,10 @@ export async function handleClearSessionCommand(options: {
     const detail = '用户确认 /clear，终止当前任务并新建 BridgeSession。';
     if (usesProtocol) {
       try {
-        await stopRunningSession({ store: options.store, binding: previousBinding, deps: options.deps, detail });
+        const stopResult = await stopRunningSession({ store: options.store, binding: previousBinding, deps: options.deps, detail });
+        if (stopResult.method === 'forced_local_stop') {
+          cleanupNotes.push(`旧任务未能停止，请在 Codex 中查看：${stopResult.detail}`);
+        }
       } catch (error) {
         cleanupNotes.push(`旧任务未能停止，请在 Codex 中查看：${error instanceof Error ? error.message : String(error)}`);
       }
@@ -148,6 +154,13 @@ export async function handleClearSessionCommand(options: {
   }
   if (previousRuntime === 'doubao' && previousSession) {
     await closeDoubaoAcpSession(previousSession.id).catch(() => {});
+  } else if (previousRuntime === 'agy' && previousSession) {
+    await closeAgyAcpSession(previousSession.id).catch(() => {});
+  } else if (previousRuntime === 'acp' && previousSession) {
+    const agentId = getSessionAcpAgentId(previousSession);
+    if (agentId) {
+      await closeGenericAcpSession(agentId, previousSession.id).catch(() => {});
+    }
   }
   if (usesProtocol && previousSession) {
     // Confirmation authorizes a new context. Old execution state is not an eligibility check.
@@ -160,7 +173,7 @@ export async function handleClearSessionCommand(options: {
     if (options.store.getChannelChat(options.msg.address.channelType, options.msg.address.chatId)?.bridgeSessionId !== previousSession.id) {
       return { response: '处理期间当前聊天已切换会话，未覆盖新的绑定。' };
     }
-  } else if (previousRuntimeTmuxSessionName && previousRuntime !== 'doubao') {
+  } else if (previousRuntimeTmuxSessionName && previousRuntime !== 'doubao' && previousRuntime !== 'agy' && previousRuntime !== 'acp') {
     const cleanup = await cleanupRuntimeTmuxSession({
       runtime: previousRuntime,
       sessionName: previousRuntimeTmuxSessionName,

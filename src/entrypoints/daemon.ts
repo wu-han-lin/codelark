@@ -22,6 +22,7 @@ import { PendingPermissions } from '../runtime/permission-gateway.js';
 import { setupLogger } from '../shared/logger.js';
 import { startEventLoopMonitor } from '../shared/event-loop-monitor.js';
 import { applyStandardLarkCliEnv } from '../shared/lark-cli-env.js';
+import { clearCursorParentSessionEnv } from '../runtime/cursor/environment.js';
 import { releaseBridgeInstanceLock, tryAcquireBridgeInstanceLock } from '../local-service/instance-lock.js';
 import { refreshBundledCodeLarkSkills } from '../local-service/manager.js';
 import { runStartupStorageMigrations } from '../storage/migrations.js';
@@ -107,6 +108,7 @@ async function main(): Promise<void> {
   // Supervisors may launch daemon.mjs directly and bypass manager.buildDaemonEnv().
   // Sanitize again at the authoritative process boundary before any runtime starts.
   applyStandardLarkCliEnv();
+  clearCursorParentSessionEnv(process.env);
   const lockState = tryAcquireBridgeInstanceLock();
   if (!lockState.acquired) {
     const holderPid = lockState.holderPid;
@@ -194,6 +196,7 @@ async function main(): Promise<void> {
   });
 
   await bridgeManager.start();
+
   const controlService = await startBridgeControlService({
     codelarkHome: CODELARK_HOME,
     runId,
@@ -203,6 +206,8 @@ async function main(): Promise<void> {
       receiveInput: bridgeManager.receiveManualInput,
       sendAgentInput: bridgeManager.receiveAgentInput,
       sendPlatformMessage: bridgeManager.sendPlatformMessage,
+      urgentMessage: bridgeManager.sendUrgentMessage,
+      urgentStatus: bridgeManager.getUrgentRateLimitStatus,
       conditionMonitors: {
         create: bridgeManager.createConditionMonitor,
         list: bridgeManager.listConditionMonitors,

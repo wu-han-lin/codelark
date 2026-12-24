@@ -6,8 +6,12 @@ import { AcpClient, AcpRpcError, type AcpClientOptions, type AcpConnection, type
 import { cursorCliModel } from '../cursor/acp-commands.js';
 import { withCursorCompaction } from '../cursor/compact-client.js';
 import { withCursorGoalContinuation } from '../cursor/goal-continuation.js';
+import { cursorAcpSteeringOptions } from '../cursor/acp-steering-patch.js';
+import { clearCursorParentSessionEnv } from '../cursor/environment.js';
+import { doubaoAcpSteeringOptions } from '../doubao/acp-steering-patch.js';
 import {
   ACP_HOST_PROTOCOL_VERSION,
+  hasAcpSessionCapability,
   isAcpTurnActiveStatus,
   type AcpHostHelloResult,
   type AcpHostPushEnvelope,
@@ -44,6 +48,7 @@ function record(value: unknown): Record<string, unknown> {
 interface ManagedAcpSession {
   sessionKey: string;
   runtime: AcpRuntimeKind;
+  hostProfile: string;
   bridgeSessionId: string;
   nativeSessionId?: string;
   cwd: string;
@@ -55,6 +60,10 @@ interface ManagedAcpSession {
   modes?: Record<string, unknown>;
   activeTurnId?: string;
   disposalError?: string;
+  supportsSteer?: boolean;
+  agentInfo?: Record<string, unknown>;
+  agentCapabilities?: Record<string, unknown>;
+  authMethods?: Array<Record<string, unknown>>;
   ready: Promise<void>;
   unsubscribeMessages?: () => void;
   unsubscribeDisconnect?: () => void;
@@ -120,11 +129,30 @@ function sanitizeEnv(env?: Record<string, string | undefined>): NodeJS.ProcessEn
   return merged;
 }
 
+function resolveHostProfile(runtime: AcpRuntimeKind, explicit?: string): string {
+  const trimmed = explicit?.trim();
+  if (trimmed) return trimmed;
+  if (runtime === 'cursor' || runtime === 'doubao') return runtime;
+  return 'generic';
+}
+
+function shouldAutoAllowPermission(session: ManagedAcpSession, turn: ManagedAcpTurn): boolean {
+  if (turn.meta.approvalPolicy !== undefined) return turn.meta.approvalPolicy === 'auto_allow';
+  if (session.hostProfile === 'doubao') {
+    return (turn.meta.doubaoMode ?? session.modes?.currentModeId) === 'bypass_permissions';
+  }
+  if (session.hostProfile === 'cursor') {
+    return turn.meta.cursorForce === true;
+  }
+  return false;
+}
+
 /**
  * Persistent, bridge-independent ACP host server.
  *
- * Owns live `cursor-agent acp` / `doubao acp serve` child processes, maintains an
- * exact state machine for every session and turn, journals all ACP turn events with
+ * Owns live ACP child processes (`cursor-agent acp`, `doubao acp serve`,
+ * `agy acp`, and any registered generic ACP server), maintains an exact state
+ * machine for every session and turn, journals all ACP turn events with
  * monotonic sequence numbers, and holds pending permission/question requests open
  * across bridge restarts so a new bridge can seamlessly re-attach.
  */
@@ -152,6 +180,10 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     configOptions: session.configOptions,
     modes: session.modes,
     disposalError: session.disposalError,
+    supportsSteer: session.supportsSteer,
+    ...(session.agentInfo ? { agentInfo: session.agentInfo } : {}),
+    ...(session.agentCapabilities ? { agentCapabilities: session.agentCapabilities } : {}),
+    ...(session.authMethods ? { authMethods: session.authMethods } : {}),
   });
 
   const turnSnapshot = (turn: ManagedAcpTurn): AcpTurnSnapshot => ({
@@ -277,7 +309,31 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     const client = session.client;
     if (!client) return;
     session.unsubscribeMessages = client.onMessage((message: AcpMessage) => {
-      const activeTurn = session.activeTurnId ? turns.get(session.activeTurnId) : undefined;
+      let activeTurn = session.activeTurnId ? turns.get(session.activeTurnId) : undefined;
+      if (session.hostProfile === 'doubao' && message.method === 'session/update') {
+        const payload = record(message.params);
+        const update = record(payload.update);
+        if (update.sessionUpdate === 'codelark_remote_start' && (!activeTurn || !isAcpTurnActiveStatus(activeTurn.status))) {
+          const turnId = randomUUID();
+          let resolveDone!: () => void;
+          const done = new Promise<void>(resolve => { resolveDone = resolve; });
+          activeTurn = { turnId, sessionKey: session.sessionKey, runtime: session.runtime,
+            bridgeSessionId: session.bridgeSessionId, nativeSessionId: session.nativeSessionId,
+            status: 'running', startedAt: Date.now(), updatedAt: Date.now(), nextSeq: 1, acked: false,
+            meta: { runtime: session.runtime, bridgeSessionId: session.bridgeSessionId, cwd: session.cwd },
+            events: [], pendingRequests: new Map(), subscribers: new Set(), done, resolveDone };
+          turns.set(turnId, activeTurn);
+          session.activeTurnId = turnId;
+          session.state = 'running';
+          broadcastSessionState(session);
+        }
+        if (update.sessionUpdate === 'codelark_remote_start') return;
+        if (update.sessionUpdate === 'codelark_remote_end' && activeTurn && isAcpTurnActiveStatus(activeTurn.status)) {
+          finishTurn(session, activeTurn, update.status === 'failed' ? 'failed' : update.status === 'interrupted' ? 'aborted' : 'completed',
+            { stopReason: update.status === 'interrupted' ? 'cancelled' : 'end_turn' });
+          return;
+        }
+      }
       if (!activeTurn || !isAcpTurnActiveStatus(activeTurn.status)) {
         if (message.id !== undefined && message.method) {
           client.reject(message.id, -32601, 'No active turn on ACP session');
@@ -289,13 +345,15 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         const update = record(params.update);
         if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
           session.configOptions = update.configOptions as Array<Record<string, unknown>>;
+        } else if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') {
+          session.modes = { ...(session.modes || {}), currentModeId: update.currentModeId };
         }
         appendTurnEvent(activeTurn, { kind: 'session_update', params });
         return;
       }
       if (message.id !== undefined && message.method) {
         const params = record(message.params);
-        if (message.method === 'cursor/update_todos') {
+        if (session.hostProfile === 'cursor' && message.method === 'cursor/update_todos') {
           // Todo updates are non-blocking notifications modeled as RPC requests by Cursor ACP;
           // ack immediately in host so Cursor never stalls during a bridge restart, while
           // still journaling the event so re-attaching bridges reconstruct the exact todo list.
@@ -315,8 +373,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         }
         if (
           message.method === 'session/request_permission'
-          && session.runtime === 'doubao'
-          && (session.modes?.currentModeId === 'bypass_permissions' || activeTurn.meta.doubaoMode === 'bypass_permissions')
+          && shouldAutoAllowPermission(session, activeTurn)
         ) {
           const choices = Array.isArray(params.options) ? params.options as Array<Record<string, unknown>> : [];
           const autoAllow = choices.find((choice) => choice.kind === 'allow_always')
@@ -373,7 +430,8 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
           throw new Error(`${params.label} 上一轮尚未确认结束，请等待中断确认后再提交。`);
         }
       }
-      if (existing.fingerprint === params.fingerprint && existing.client?.connected && existing.state === 'ready') {
+      if (existing.fingerprint === params.fingerprint && existing.client?.connected && existing.state === 'ready'
+        && (!params.nativeSessionId || existing.nativeSessionId === params.nativeSessionId)) {
         return { reused: true, session: sessionSnapshot(existing) };
       }
       await disposeManagedSession(existing);
@@ -388,9 +446,11 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
       }
     }
 
+    const hostProfile = resolveHostProfile(params.runtime, params.hostProfile);
     const session: ManagedAcpSession = {
       sessionKey: params.sessionKey,
       runtime: params.runtime,
+      hostProfile,
       bridgeSessionId: params.bridgeSessionId,
       nativeSessionId: params.nativeSessionId,
       cwd: params.cwd,
@@ -404,18 +464,34 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     broadcastSessionState(session);
 
     session.ready = (async () => {
-      const start = () => clientFactory({
+      const sanitizedEnv = sanitizeEnv(params.env);
+      if (hostProfile === 'cursor' || params.authenticateParams?.methodId === 'cursor_login') {
+        clearCursorParentSessionEnv(sanitizedEnv, params.env);
+        if (sanitizedEnv.NO_OPEN_BROWSER === undefined) {
+          sanitizedEnv.NO_OPEN_BROWSER = '1';
+        }
+      }
+      const startOptions: AcpClientOptions = {
         executable: params.executable,
         args: params.args,
         cwd: params.cwd,
-        env: sanitizeEnv(params.env),
+        env: sanitizedEnv,
         requestTimeoutMs: params.requestTimeoutMs ?? 30_000,
         label: params.label,
         stdinPipe: params.stdinPipe,
-      });
+      };
+      const start = () => {
+        const profileOptions = hostProfile === 'cursor'
+          ? cursorAcpSteeringOptions(startOptions)
+          : hostProfile === 'doubao'
+            ? doubaoAcpSteeringOptions(startOptions)
+            : startOptions;
+        return clientFactory(profileOptions);
+      };
       const connection = await start();
-      const client = params.runtime === 'cursor'
-        ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizeEnv(params.env), model: cursorCliModel(params.args) }), sanitizeEnv(params.env)) : connection;
+      const client = hostProfile === 'cursor'
+        ? withCursorGoalContinuation(withCursorCompaction(connection, start, { executable: params.executable, cwd: params.cwd, env: sanitizedEnv, model: cursorCliModel(params.args) }), sanitizedEnv)
+        : connection;
       session.client = client;
 
       const loadingRejector = client.onMessage((message: AcpMessage) => {
@@ -426,8 +502,15 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
 
       try {
         const initialized = await client.request<Record<string, unknown>>('initialize', params.initializeParams);
+        const caps = record(initialized.agentCapabilities);
+        session.agentCapabilities = caps;
+        session.agentInfo = record(initialized.agentInfo);
+        session.authMethods = Array.isArray(initialized.authMethods)
+          ? initialized.authMethods.filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+          : [];
+        session.supportsSteer = record(caps._meta).codelarkSteer === true;
         if (params.nativeSessionId && params.requireLoadCapability !== false) {
-          if (record(initialized.agentCapabilities).loadSession !== true) {
+          if (!hasAcpSessionCapability(caps, 'load')) {
             throw new Error(params.loadUnsupportedMessage || `当前 ${params.label} 版本不支持恢复会话，未创建替代会话或重发输入。`);
           }
         }
@@ -700,7 +783,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
       if (!turn.acked) unackedTurnCount += 1;
     }
     return {
-      capabilities: { cursorCommands: true },
+      capabilities: { cursorCommands: true, genericAcp: true },
       pid: process.pid,
       protocolVersion: ACP_HOST_PROTOCOL_VERSION,
       codeHash,

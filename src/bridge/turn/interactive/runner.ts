@@ -53,6 +53,8 @@ import {
   getSessionCursorSessionId,
   getSessionZcodeSessionId,
   getSessionDoubaoSessionId,
+  getSessionAgySessionId,
+  getSessionAcpSessionId,
   getSessionRuntimeTmuxSessionName,
   getSessionWorkingDirectory,
 } from '../../../domain/session-runtime.js';
@@ -64,6 +66,8 @@ import {
   resolveCursorRuntimeConfig,
   resolveZcodeRuntimeConfig,
   resolveDoubaoRuntimeConfig,
+  resolveAgyRuntimeConfig,
+  resolveAcpRuntimeConfig,
   resolveRuntimeMetadataConfig,
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
@@ -73,6 +77,7 @@ import { syncGroupActivityName } from '../group-activity-name.js';
 import { humanInputMessageId, readInputReceipt, withInputReceipt } from '../../../shared/accepted-input.js';
 import { observeCompletionGoal, recordCompletionInput } from '../completion-notification-state.js';
 import type { CompletionNoticeContext } from '../completion-notice.js';
+import { formatUserPromptForDisplay } from '../../../shared/user-prompt-display.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
 function generateDraftId(): number {
@@ -202,6 +207,8 @@ export type BuildStopCallbackData = (sessionId: string) => string;
 export interface RunInteractiveMessageDeps {
   onTurnSettled?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
   onTurnCompleted?(binding: ChannelChat, streamKey: string, messageId?: string, context?: CompletionNoticeContext): Promise<void>;
+  /** Recheck scheduled input after preparation, immediately before submission. */
+  beforeInputSubmission?: () => void;
   registerInteractiveTask(task: InteractiveTaskState): void;
   registerBridgeTurn?(turn: ActiveBridgeTurn): void;
   resetMirrorSessionForInteractiveRun(sessionId: string): void;
@@ -255,6 +262,7 @@ export interface RunInteractiveMessageDeps {
     streamKey?: string;
   };
   onHostedAcpCardCheckpoint?: (turnId: string, card: AcpCardCheckpoint) => Promise<void> | void;
+  onHostedAcpTurnDetached?: (sessionId: string, turnId: string) => void;
   onHostedAcpTurnAck?: (turnId: string) => Promise<void> | void;
 }
 
@@ -286,7 +294,11 @@ export async function runInteractiveMessage(
     if (targetBinding.id === binding.id && initialSession) {
       const displayRuntime = getSessionActiveRuntime(initialSession) || 'codex';
       const metadata = resolveRuntimeMetadataConfig(initialSession, displayRuntime, binding);
-      const threadId = displayRuntime === 'doubao'
+      const threadId = displayRuntime === 'acp'
+        ? getSessionAcpSessionId(initialSession) || ''
+        : displayRuntime === 'agy'
+        ? getSessionAgySessionId(initialSession) || ''
+        : displayRuntime === 'doubao'
         ? getSessionDoubaoSessionId(initialSession) || ''
         : displayRuntime === 'zcode'
         ? getSessionZcodeSessionId(initialSession) || ''
@@ -297,7 +309,11 @@ export async function runInteractiveMessage(
         : displayRuntime === 'claude'
           ? getSessionClaudeSessionId(initialSession) || ''
           : getSessionCodexThreadId(initialSession) || '';
-      const executionProvider = displayRuntime === 'doubao'
+      const executionProvider = displayRuntime === 'acp'
+        ? resolveAcpRuntimeConfig(initialSession, binding).provider
+        : displayRuntime === 'agy'
+        ? resolveAgyRuntimeConfig(initialSession, binding).provider
+        : displayRuntime === 'doubao'
         ? resolveDoubaoRuntimeConfig(initialSession, binding).provider
         : displayRuntime === 'zcode'
         ? resolveZcodeRuntimeConfig(initialSession, binding).provider
@@ -334,6 +350,9 @@ export async function runInteractiveMessage(
   const isKimiMirrorTurn = activeRuntime === 'kimi';
   const isCursorAcpTurn = activeRuntime === 'cursor' && resolveCursorRuntimeConfig(initialSession, binding).provider === 'acp';
   const isDoubaoAcpTurn = activeRuntime === 'doubao';
+  const isAgyAcpTurn = activeRuntime === 'agy';
+  const isGenericAcpTurn = activeRuntime === 'acp';
+  const isAnyAcpTurn = isCursorAcpTurn || isDoubaoAcpTurn || isAgyAcpTurn || isGenericAcpTurn;
   const isCursorTranscriptTurn = activeRuntime === 'cursor' && !isCursorAcpTurn;
   const isZcodeTranscriptTurn = activeRuntime === 'zcode';
   const isRuntimeMirrorTurn = isClaudeMirrorTurn || isCodexMirrorTurn || isKimiMirrorTurn;
@@ -365,7 +384,8 @@ export async function runInteractiveMessage(
   let cursorInputAccepted = false;
   const streamState = createStreamState(taskStartedAt);
   if (useInteractiveStreamUi && (msg.text.trim() || attachments?.length)) {
-    applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(msg.text || DEFAULT_ATTACHMENT_PROMPT, msg), msg.contextText);
+    const displayInput = formatUserPromptForDisplay(msg.text || DEFAULT_ATTACHMENT_PROMPT, msg.contextText);
+    applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(displayInput, msg), msg.contextText);
   }
   const externalTerminal = createExternalTerminalFinalizationController({
     abortSignal: taskAbort.signal,
@@ -436,6 +456,10 @@ export async function runInteractiveMessage(
           ? getSessionZcodeSessionId(initialSession)
           : activeRuntime === 'doubao'
             ? getSessionDoubaoSessionId(initialSession)
+          : activeRuntime === 'agy'
+            ? getSessionAgySessionId(initialSession)
+          : activeRuntime === 'acp'
+            ? getSessionAcpSessionId(initialSession)
         : turnClassification.codexThreadId,
     requestMessageId,
     streamKey,
@@ -532,6 +556,7 @@ export async function runInteractiveMessage(
       heartbeatMs: streamStatusHeartbeatMs,
     },
     stopCallbackData: deps.buildStopCallbackData?.(binding.bridgeSessionId),
+    deferUntilContent: isDoubaoAcpTurn && Boolean(deps.reattachAcpTurn) && !deps.reattachAcpTurn?.card,
     nowMs,
     setIntervalFn,
     clearIntervalFn,
@@ -607,6 +632,7 @@ export async function runInteractiveMessage(
   };
 
   let finalDeliveryCompletion: Promise<boolean> | null = null;
+  let suppressEmptyCloudReplay = false;
   const enqueueFinalUiWork = (
     status: 'completed' | 'interrupted' | 'error',
     responseText: string,
@@ -672,7 +698,7 @@ export async function runInteractiveMessage(
   let runtimeMirrorActivated = false;
   let preparedPromptText: string | null = null;
   let activeHostedTurnId: string | undefined = deps.reattachAcpTurn?.turnId;
-  let detachedForBridgeShutdown = false;
+  let detachedFromHostedTurn = false;
   let lastSyncedCardSig = '';
   let cardCheckpointTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -695,7 +721,7 @@ export async function runInteractiveMessage(
     }
   };
 
-  if (deps.onHostedAcpCardCheckpoint && (isCursorAcpTurn || isDoubaoAcpTurn)) {
+  if (deps.onHostedAcpCardCheckpoint && isAnyAcpTurn) {
     cardCheckpointTimer = setInterval(() => {
       void syncHostedCardCheckpoint(false);
     }, 2_000);
@@ -727,6 +753,10 @@ export async function runInteractiveMessage(
   try {
     const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
     if (useInteractiveStreamUi && !isCursorTranscriptTurn && msg.text.trim()) {
+      if (streamState.historyItems.length === 0) {
+        const displayInput = formatUserPromptForDisplay(msg.text, msg.contextText);
+        applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(displayInput, msg), msg.contextText);
+      }
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 
@@ -756,6 +786,7 @@ export async function runInteractiveMessage(
       useInteractiveStreamUi ? sdkStreamEvents.onTaskEvent : undefined,
       useStatusStreamUi ? sdkStreamEvents.onStatusNote : undefined,
       (preparedPrompt) => {
+        deps.beforeInputSubmission?.();
         preparedPromptText = preparedPrompt;
         if (!isProtocolTurn && (isCodexMirrorTurn || turnClassification.kind === 'im_codex_reuse')) {
           externalTerminal.expectCodexTerminalFinal();
@@ -771,7 +802,7 @@ export async function runInteractiveMessage(
           channelType: msg.address.channelType,
           chatId: msg.address.chatId,
           requestMessageId,
-          userText: msg.text,
+          userText: formatUserPromptForDisplay(msg.text, msg.contextText),
         },
         reattachAcpTurnId: deps.reattachAcpTurn?.turnId,
         onHostedAcpTurn: (turnId) => {
@@ -795,7 +826,7 @@ export async function runInteractiveMessage(
             const tags = (metadata.tags || []).filter((tag) => !tag.toLowerCase().startsWith('model:'));
             streamUi.pushMetadata({ ...metadata, tags: [...tags, `model:${identity.model}`] });
           }
-          if (isCursorAcpTurn || isDoubaoAcpTurn) return;
+          if (isAnyAcpTurn) return;
           if (identity.runtime === 'claude' || identity.runtime === 'kimi' || identity.runtime === 'cursor' || identity.runtime === 'zcode') {
             ensureMirrorSuppression(preparedPromptText);
             runtimeMirrorActivated = true;
@@ -883,9 +914,19 @@ export async function runInteractiveMessage(
       activeHostedTurnId = result.hostedTurnId;
     }
     if (result.detached || (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId)) {
-      detachedForBridgeShutdown = true;
+      detachedFromHostedTurn = true;
+      if (activeHostedTurnId) deps.onHostedAcpTurnDetached?.(binding.bridgeSessionId, activeHostedTurnId);
       await syncHostedCardCheckpoint(true);
       shouldRecordHealthEnd = false;
+      return;
+    }
+    if (result.suppressEmptyCloudReplay) {
+      suppressEmptyCloudReplay = true;
+      finalOutcome = result.outcome || 'completed';
+      externalTerminal.markProcessSettled();
+      await streamingArtifacts?.close();
+      streamUi.stopStatusUpdates();
+      endMessageUiOnce();
       return;
     }
     await streamingArtifacts?.close();
@@ -971,7 +1012,8 @@ export async function runInteractiveMessage(
       : undefined);
   } catch (error) {
     if (taskAbort.signal.reason === BRIDGE_SHUTDOWN_REASON && activeHostedTurnId) {
-      detachedForBridgeShutdown = true;
+      detachedFromHostedTurn = true;
+      if (activeHostedTurnId) deps.onHostedAcpTurnDetached?.(binding.bridgeSessionId, activeHostedTurnId);
       await syncHostedCardCheckpoint(true);
       shouldRecordHealthEnd = false;
       return;
@@ -1022,11 +1064,11 @@ export async function runInteractiveMessage(
       cardCheckpointTimer = null;
     }
     await streamingArtifacts?.close();
-    if (detachedForBridgeShutdown) {
-      // Leave the Feishu streaming card untouched so the restarted bridge can adopt it seamlessly.
+    if (detachedFromHostedTurn) {
+      // Leave the streaming card available for reconnection or restart adoption.
       endMessageUiOnce();
       externalTerminal.settleCompletion(false);
-    } else if (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery())) {
+    } else if (!suppressEmptyCloudReplay && (useInteractiveStreamUi || (isRuntimeMirrorTurn && streamUi.shouldSkipTextDelivery()))) {
       void enqueueFinalUiWork(
         taskAbort.signal.aborted || finalOutcome === 'aborted'
           ? 'interrupted'
@@ -1037,7 +1079,7 @@ export async function runInteractiveMessage(
       );
     }
 
-    if (!detachedForBridgeShutdown && activeHostedTurnId && deps.onHostedAcpTurnAck) {
+    if (!detachedFromHostedTurn && activeHostedTurnId && deps.onHostedAcpTurnAck) {
       const ackTurnId = activeHostedTurnId;
       const ackFn = deps.onHostedAcpTurnAck;
       const pendingDelivery = finalDeliveryCompletion as Promise<boolean> | null;

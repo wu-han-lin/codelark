@@ -4,7 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { WebSocketServer } from 'ws';
-import { prepareCodexAppServerSession, getCodexAppServerSession, closeCodexAppServerSessions, releaseCodexAppServerSession, getCodexAppServerServiceStatuses } from '../../../../runtime/codex/app-server-registry.js';
+import {
+  prepareCodexAppServerSession,
+  getCodexAppServerSession,
+  closeCodexAppServerSessions,
+  releaseCodexAppServerSession,
+  getCodexAppServerServiceStatuses,
+  inspectCodexManagedBackendDrift,
+  restartCodexManagedBackends,
+  syncCodexManagedBackends,
+} from '../../../../runtime/codex/app-server-registry.js';
+import { codexDesktopRemoteEndpoint } from '../../../../runtime/codex/desktop-remote.js';
 import { streamCodexAppServer } from '../../../../runtime/codex/app-server-provider.js';
 import type { LLMProvider } from '../../../../runtime/contracts.js';
 
@@ -361,4 +371,86 @@ test('missing thread rollout rejects passive restore but auto-recovers interacti
   assert.equal(recovered.threadId, 'recovered-thread-1');
   assert.deepEqual(recoveredNotice, ['dead-missing-rollout-id', 'recovered-thread-1']);
   assert.equal(store.getSession(binding.bridgeSessionId)?.runtime?.codex?.threadId, 'recovered-thread-1');
+});
+
+test('syncCodexManagedBackends respects cooldown, force, and active turn guards on Desktop backend', { skip: process.platform !== 'darwin' }, async (t) => {
+  await closeCodexAppServerSessions();
+  t.after(async () => { await closeCodexAppServerSessions(); });
+  let prepareCalls = 0;
+  let nowMs = 1_000_000;
+  const endpoint = codexDesktopRemoteEndpoint();
+  const env = { ...process.env, CODELARK_CODEX_DESKTOP_REMOTE: '1', CODELARK_CODEX_APP_SERVER: '1' };
+  const deps = {
+    env,
+    now: () => nowMs,
+    desktopInstalled: () => true,
+    resolveExecutable: () => '/usr/local/bin/codex',
+    prepareDesktopRemote: async () => {
+      prepareCalls += 1;
+      return { endpoint, managed: true, desktopEnvironmentChanged: false, serverRestarted: prepareCalls === 1 };
+    },
+  };
+
+  const first = await syncCodexManagedBackends(deps);
+  assert.equal(first.desktopRestarted, true);
+  assert.equal(prepareCalls, 1);
+
+  // Within 30s cooldown, non-forced sync is a no-op.
+  nowMs += 5_000;
+  const throttled = await syncCodexManagedBackends(deps);
+  assert.equal(throttled.desktopRestarted, false);
+  assert.equal(prepareCalls, 1);
+
+  // Forced sync bypasses cooldown.
+  const forced = await syncCodexManagedBackends({ ...deps, force: true });
+  assert.equal(forced.desktopRestarted, false);
+  assert.equal(prepareCalls, 2);
+
+  // After cooldown expires, sync runs again.
+  nowMs += 31_000;
+  await syncCodexManagedBackends(deps);
+  assert.equal(prepareCalls, 3);
+});
+
+test('inspectCodexManagedBackendDrift detects stale Desktop backend without restarting, and restartCodexManagedBackends forces restart', { skip: process.platform !== 'darwin' }, async (t) => {
+  await closeCodexAppServerSessions();
+  t.after(async () => { await closeCodexAppServerSessions(); });
+  const endpoint = codexDesktopRemoteEndpoint();
+  const env = { ...process.env, CODELARK_CODEX_DESKTOP_REMOTE: '1', CODELARK_CODEX_APP_SERVER: '1' };
+  const drift = await inspectCodexManagedBackendDrift({
+    env,
+    desktopInstalled: () => true,
+    resolveExecutable: () => '/usr/local/bin/codex',
+    inspectDesktopRemote: async () => ({
+      endpoint,
+      stale: true,
+      runningVersion: '0.163.0',
+      installedVersion: '0.177.4',
+      executableChanged: false,
+    }),
+  });
+  assert.deepEqual(drift, {
+    kind: 'desktop',
+    endpoint,
+    stale: true,
+    runningVersion: '0.163.0',
+    installedVersion: '0.177.4',
+    executableChanged: false,
+  });
+
+  let receivedPolicy: string | undefined;
+  let receivedForceActive: boolean | undefined;
+  const restarted = await restartCodexManagedBackends({
+    env,
+    desktopInstalled: () => true,
+    resolveExecutable: () => '/usr/local/bin/codex',
+    prepareDesktopRemote: async (opts) => {
+      receivedPolicy = opts.syncPolicy;
+      receivedForceActive = opts.restartEvenIfActive;
+      return { endpoint, managed: true, desktopEnvironmentChanged: false, serverRestarted: true };
+    },
+  });
+  assert.equal(receivedPolicy, 'restart-stale');
+  assert.equal(receivedForceActive, true);
+  assert.equal(restarted.desktopRestarted, true);
 });

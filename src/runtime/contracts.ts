@@ -1,6 +1,10 @@
 import type { FileAttachment } from '../domain/message.js';
 import type { ContextUsageInfo, TaskProgressInfo, ToolCallDetail } from '../domain/progress.js';
 import type {
+  AcpDynamicMode,
+  AcpDynamicReasoningEffort,
+  AgyMode,
+  AgyReasoningEffort,
   BridgeSessionClaudeRuntimeState,
   ClaudeExecutable,
   ClaudeProviderChoice,
@@ -33,6 +37,7 @@ export type SSEEventType =
   | 'history_replay_complete'
   | 'native_turn'
   | 'tool_use'
+  | 'tool_use_update'
   | 'tool_result'
   | 'tool_output'
   | 'tool_timeout'
@@ -70,7 +75,7 @@ export interface BridgeApiProvider {
 export interface StreamChatParams {
   prompt: string;
   sessionId: string;
-  runtime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao';
+  runtime?: 'codex' | 'claude' | 'kimi' | 'cursor' | 'zcode' | 'doubao' | 'agy' | 'acp';
   codexThreadId?: string;
   codexAppServerEndpoint?: string;
   claudeSessionId?: string;
@@ -90,6 +95,17 @@ export interface StreamChatParams {
   doubaoProvider?: 'acp';
   doubaoMode?: DoubaoMode;
   doubaoReasoningEffort?: DoubaoReasoningEffort;
+  doubaoDeliveredCloudMessages?: { nativeSessionId: string; messages: Record<string, { turnId: string; text?: string; terminal?: boolean }> };
+  onDoubaoCloudMessageDelivered?: (nativeSessionId: string, messageId: string, delivery: { turnId: string; text?: string; terminal?: boolean }) => void;
+  agySessionId?: string;
+  agyProvider?: 'acp';
+  agyMode?: AgyMode;
+  agyReasoningEffort?: AgyReasoningEffort;
+  acpAgentId?: string;
+  acpSessionId?: string;
+  acpProvider?: 'acp';
+  acpMode?: AcpDynamicMode;
+  acpReasoningEffort?: AcpDynamicReasoningEffort;
   claudeExecutable?: ClaudeExecutable;
   claudeProvider?: ClaudeProviderChoice;
   model?: string;

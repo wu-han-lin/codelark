@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import type { CodexReasoningEffort, CodexSandboxMode } from '../options.js';
+import { codexApiKeyAuthConfigOverride, parseCodexServerVersion } from './app-server-client.js';
 import { resolveCodexCliExecutable } from './cli-executable.js';
 import { quoteCommandLineArg } from './shell-snapshot.js';
 import { buildCodexTuiEnv, findSessionFileByThreadId } from './tmux-provider.js';
 
 const LOCAL_BOOTSTRAP_BASE_URL = 'http://127.0.0.1:9/v1';
 const LOCAL_BOOTSTRAP_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_THREAD_VISIBILITY_TIMEOUT_MS = 2_000;
 const BOOTSTRAP_THREAD_VISIBILITY_POLL_MS = 50;
 const LOCAL_BOOTSTRAP_PROMPT = 'CodeLark local thread bootstrap. This request is expected to fail before reaching a model.';
 
@@ -39,7 +39,11 @@ function commandPreview(command: string, args: string[]): string {
   return [command, ...args].map(shellQuote).join(' ');
 }
 
-function buildLocalBootstrapArgs(options: LocalCodexThreadBootstrapOptions, modelProvider = 'openai'): string[] {
+function buildLocalBootstrapArgs(
+  options: LocalCodexThreadBootstrapOptions,
+  modelProvider = 'openai',
+  codexVersion?: string,
+): string[] {
   const args = ['exec', '--json'];
   if (options.model) args.push('--model', options.model);
   if (options.mode === 'yolo') {
@@ -56,7 +60,7 @@ function buildLocalBootstrapArgs(options: LocalCodexThreadBootstrapOptions, mode
   if (typeof options.networkAccessEnabled === 'boolean') {
     args.push('--config', `sandbox_workspace_write.network_access=${options.networkAccessEnabled}`);
   }
-  args.push('--config', 'preferred_auth_method="apikey"');
+  args.push('--config', codexApiKeyAuthConfigOverride(codexVersion));
   // Codex persists provider identity and newer TUIs reject a resume under a
   // different provider. Keep the effective provider, redirect only this exec's
   // endpoint, and never send the synthetic prompt to the configured model.
@@ -119,9 +123,12 @@ function readThreadIdFromCodexExecLine(line: string): string | null {
   }
 }
 
-async function waitForSessionFileByThreadId(threadId: string): Promise<string | null> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < BOOTSTRAP_THREAD_VISIBILITY_TIMEOUT_MS) {
+async function waitForSessionFileByThreadId(
+  threadId: string,
+  deadline = Date.now() + LOCAL_BOOTSTRAP_TIMEOUT_MS,
+  isCancelled = () => false,
+): Promise<string | null> {
+  while (!isCancelled() && Date.now() < deadline) {
     const filePath = findSessionFileByThreadId(threadId);
     if (filePath && isBootstrapSessionFileReady(filePath, threadId)) return filePath;
     await delay(BOOTSTRAP_THREAD_VISIBILITY_POLL_MS);
@@ -259,11 +266,15 @@ async function stopBootstrapProcess(
   }
 }
 
-async function readBootstrapModelProvider(executable: string, env: NodeJS.ProcessEnv, cwd?: string): Promise<string> {
+async function readBootstrapModelProvider(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  cwd?: string,
+): Promise<{ modelProvider: string; codexVersion?: string }> {
   // Let Codex resolve user/project configuration and profiles itself. Guessing
   // from one config.toml misses overrides and can stamp the wrong provider.
   const invocation = buildLocalBootstrapInvocation(executable, ['app-server'], env);
-  return new Promise<string>((resolve, reject) => {
+  return new Promise<{ modelProvider: string; codexVersion?: string }>((resolve, reject) => {
     const child = spawn(invocation.command, invocation.args, {
       env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: process.platform === 'win32',
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -272,8 +283,9 @@ async function readBootstrapModelProvider(executable: string, env: NodeJS.Proces
     let childClosed = false;
     let pending = '';
     let stderr = '';
+    let codexVersion: string | undefined;
     const closed = new Promise<void>((done) => child.once('close', () => { childClosed = true; done(); }));
-    const finish = (result: string | Error) => {
+    const finish = (result: { modelProvider: string; codexVersion?: string } | Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
@@ -297,6 +309,7 @@ async function readBootstrapModelProvider(executable: string, env: NodeJS.Proces
           if (message.id !== 1 && message.id !== 2) continue;
           if (message.error) throw new Error(`读取 Codex bootstrap provider 失败：${message.error.message}`);
           if (message.id === 1) {
+            codexVersion = parseCodexServerVersion(message.result?.userAgent);
             send({ method: 'initialized' });
             send({ id: 2, method: 'config/read', params: { includeLayers: false, ...(cwd ? { cwd } : {}) } });
           } else {
@@ -304,7 +317,7 @@ async function readBootstrapModelProvider(executable: string, env: NodeJS.Proces
             if (!config || (config.model_provider != null && (typeof config.model_provider !== 'string' || !config.model_provider.trim()))) {
               throw new Error('Codex config/read 未返回有效的 model_provider 配置。');
             }
-            finish(config.model_provider || 'openai');
+            finish({ modelProvider: config.model_provider || 'openai', codexVersion });
           }
         } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
       }
@@ -314,21 +327,20 @@ async function readBootstrapModelProvider(executable: string, env: NodeJS.Proces
   });
 }
 
-export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstrapOptions): Promise<string> {
-  const env = buildLocalBootstrapEnv();
-  const executable = resolveCodexCliExecutable({ env: env as Record<string, string> });
-  const modelProvider = await readBootstrapModelProvider(executable, env, options.workingDirectory).catch((error) => {
-    throw new Error(`本地 Codex thread bootstrap 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-  });
-  const args = buildLocalBootstrapArgs(options, modelProvider);
+async function runLocalBootstrapExec(
+  executable: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  bridgeSessionId?: string,
+): Promise<{ threadId: string; sessionFile: string }> {
   console.log('[codex-thread-bootstrap] Local Codex thread bootstrap start:', {
-    bridge_session_id: options.bridgeSessionId,
+    bridge_session_id: bridgeSessionId,
     command: commandPreview(executable, args),
     base_url: LOCAL_BOOTSTRAP_BASE_URL,
   });
   const invocation = buildLocalBootstrapInvocation(executable, args, env);
 
-  const { threadId, sessionFile } = await new Promise<{ threadId: string; sessionFile: string }>((resolve, reject) => {
+  return new Promise<{ threadId: string; sessionFile: string }>((resolve, reject) => {
     const child = spawn(invocation.command, invocation.args, {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -338,7 +350,8 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
     let pending = '';
     let stderr = '';
     let settled = false;
-    let resolvingThread = false;
+    let resolvingThread: string | null = null;
+    const deadline = Date.now() + LOCAL_BOOTSTRAP_TIMEOUT_MS;
     let childClosed = false;
     const closed = new Promise<void>((resolveClose) => {
       child.once('close', () => { childClosed = true; resolveClose(); });
@@ -356,8 +369,10 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
     };
     const resolveAfterSessionFile = (foundThreadId: string) => {
       if (settled || resolvingThread) return;
-      resolvingThread = true;
-      void waitForSessionFileByThreadId(foundThreadId).then((foundSessionFile) => {
+      resolvingThread = foundThreadId;
+      // thread.started can precede the rollout writer. File readiness shares
+      // the existing bootstrap deadline rather than introducing an earlier one.
+      void waitForSessionFileByThreadId(foundThreadId, deadline, () => settled).then((foundSessionFile) => {
         if (!foundSessionFile) {
           finish(new Error(`本地 Codex thread bootstrap 已创建 thread ${foundThreadId}，但未找到可用 session JSONL。`));
           return;
@@ -366,8 +381,10 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
       }, (error: Error) => finish(error));
     };
     const timeout = setTimeout(() => {
-      finish(new Error(`本地 Codex thread bootstrap 超时：未收到 thread.started。${stderr.trim() ? `\n${stderr.trim()}` : ''}`));
-    }, LOCAL_BOOTSTRAP_TIMEOUT_MS);
+      finish(new Error(resolvingThread
+        ? `本地 Codex thread bootstrap 超时：已创建 thread ${resolvingThread}，但未找到可用 session JSONL。`
+        : `本地 Codex thread bootstrap 超时：未收到 thread.started。${stderr.trim() ? `\n${stderr.trim()}` : ''}`));
+    }, Math.max(0, deadline - Date.now()));
     timeout.unref?.();
 
     child.stdout?.on('data', (chunk) => {
@@ -400,6 +417,28 @@ export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstr
       finish(new Error(`本地 Codex thread bootstrap 失败：codex exec exited with ${code ?? 'unknown'}。${stderr.trim() ? `\n${stderr.trim()}` : ''}`));
     });
   });
+}
+
+export async function bootstrapLocalCodexThread(options: LocalCodexThreadBootstrapOptions): Promise<string> {
+  const env = buildLocalBootstrapEnv();
+  const executable = resolveCodexCliExecutable({ env: env as Record<string, string> });
+  const { modelProvider, codexVersion } = await readBootstrapModelProvider(executable, env, options.workingDirectory).catch((error) => {
+    throw new Error(`本地 Codex thread bootstrap 失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  });
+  let args = buildLocalBootstrapArgs(options, modelProvider, codexVersion);
+  let execResult: { threadId: string; sessionFile: string };
+  try {
+    execResult = await runLocalBootstrapExec(executable, args, env, options.bridgeSessionId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!codexVersion && message.includes('unknown configuration field `preferred_auth_method`')) {
+      args = buildLocalBootstrapArgs(options, modelProvider, '0.177.0');
+      execResult = await runLocalBootstrapExec(executable, args, env, options.bridgeSessionId);
+    } else {
+      throw error;
+    }
+  }
+  const { threadId, sessionFile } = execResult;
   trimLocalBootstrapSessionToContextPrefix(sessionFile, threadId);
   console.log('[codex-thread-bootstrap] Local Codex thread bootstrap complete:', {
     bridge_session_id: options.bridgeSessionId,

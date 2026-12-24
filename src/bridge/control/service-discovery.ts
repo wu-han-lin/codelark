@@ -16,7 +16,11 @@ import type {
   DiscoveredBridgeSession,
   ManualInputRequest,
   PlatformMessageRequest,
+  PlatformMessageResult,
+  UrgentMessageRequest,
+  UrgentMessageResult,
 } from './contracts.js';
+import { UrgentRateLimitError, type UrgentRateLimitSnapshot } from './urgent-rate-limiter.js';
 
 export interface BridgeServiceDescriptor {
   version: 1;
@@ -39,7 +43,9 @@ export interface BridgeControlHandlers {
   runtimeStatus?(): BridgeRuntimeStatus;
   receiveInput(request: ManualInputRequest): Promise<boolean | void> | boolean | void;
   sendAgentInput?(request: AgentInputRequest): Promise<void> | void;
-  sendPlatformMessage?(request: PlatformMessageRequest): Promise<void> | void;
+  sendPlatformMessage?(request: PlatformMessageRequest): Promise<PlatformMessageResult | void> | PlatformMessageResult | void;
+  urgentMessage?(request: UrgentMessageRequest): Promise<UrgentMessageResult> | UrgentMessageResult;
+  urgentStatus?(): UrgentRateLimitSnapshot;
   conditionMonitors?: ConditionMonitorControlHandlers;
 }
 
@@ -54,8 +60,17 @@ function canonicalHome(codelarkHome: string): string {
   return process.platform === 'win32' ? resolved.toLocaleLowerCase() : resolved;
 }
 
-export function getBridgeDiscoveryDirectory(tempDirectory = os.tmpdir()): string {
+export function getLegacyTmpBridgeDiscoveryDirectory(tempDirectory = os.tmpdir()): string {
   return path.join(tempDirectory, `codelark-bridge-discovery-${userKey()}`, 'v1');
+}
+
+export function getBridgeDiscoveryDirectory(tempDirectory?: string): string {
+  if (tempDirectory !== undefined) {
+    return path.join(tempDirectory, `codelark-bridge-discovery-${userKey()}`, 'v1');
+  }
+  const envDir = process.env.CODELARK_BRIDGE_DISCOVERY_DIR?.trim();
+  if (envDir) return path.resolve(envDir);
+  return path.join(os.homedir(), '.codelark-bridge-discovery', 'v1');
 }
 
 function descriptorPath(codelarkHome: string, directory: string): string {
@@ -158,6 +173,22 @@ function isPlatformMessageRequest(value: unknown): value is PlatformMessageReque
     && (request.idempotencyKey === undefined || typeof request.idempotencyKey === 'string');
 }
 
+function isUrgentMessageRequest(value: unknown): value is UrgentMessageRequest {
+  if (!value || typeof value !== 'object') return false;
+  const request = value as Partial<UrgentMessageRequest>;
+  if (typeof request.targetInternalChatId !== 'string' || !request.targetInternalChatId.trim()) {
+    return false;
+  }
+  if (request.messageId !== undefined && typeof request.messageId !== 'string') return false;
+  if (request.text !== undefined && typeof request.text !== 'string') return false;
+  if (request.replyToMessageId !== undefined && typeof request.replyToMessageId !== 'string') return false;
+  if (request.idempotencyKey !== undefined && typeof request.idempotencyKey !== 'string') return false;
+  if (request.userIds !== undefined && (!Array.isArray(request.userIds) || request.userIds.some((id) => typeof id !== 'string'))) {
+    return false;
+  }
+  return true;
+}
+
 function isCreateConditionMonitorRequest(value: unknown): value is CreateConditionMonitorRequest {
   if (!value || typeof value !== 'object') return false;
   const request = value as Partial<CreateConditionMonitorRequest>;
@@ -180,6 +211,7 @@ export async function startBridgeControlService(options: {
   runId: string;
   handlers: BridgeControlHandlers;
   discoveryDirectory?: string;
+  descriptorMaintenanceIntervalMs?: number;
 }): Promise<BridgeControlService> {
   const token = crypto.randomBytes(32).toString('base64url');
   const server = http.createServer(async (request, response) => {
@@ -239,8 +271,50 @@ export async function startBridgeControlService(options: {
           respond(response, 400, { ok: false, error: 'invalid platform message request' });
           return;
         }
-        await options.handlers.sendPlatformMessage(body);
-        respond(response, 200, { ok: true, sent: true });
+        const delivered = await options.handlers.sendPlatformMessage(body);
+        const messageId = delivered && typeof delivered === 'object' ? delivered.messageId : undefined;
+        respond(response, 200, { ok: true, sent: true, ...(messageId ? { messageId } : {}) });
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/urgent') {
+        if (!options.handlers.urgentMessage) {
+          respond(response, 404, { ok: false, error: 'urgent message delivery is unavailable' });
+          return;
+        }
+        const body = await readJsonBody(request);
+        if (!isUrgentMessageRequest(body)) {
+          respond(response, 400, { ok: false, error: 'invalid urgent message request' });
+          return;
+        }
+        try {
+          const result = await options.handlers.urgentMessage(body);
+          respond(response, 200, { ok: true, ...result });
+        } catch (error) {
+          if (error instanceof UrgentRateLimitError) {
+            respond(response, 429, {
+              ok: false,
+              error: error.message,
+              code: error.code,
+              reason: error.reason,
+              retryAfterMs: error.retryAfterMs,
+              retryAfterSeconds: error.retryAfterSeconds,
+              minuteUsed: error.minuteUsed,
+              minuteLimit: error.minuteLimit,
+              hourUsed: error.hourUsed,
+              hourLimit: error.hourLimit,
+            });
+            return;
+          }
+          throw error;
+        }
+        return;
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/urgent/status') {
+        if (!options.handlers.urgentStatus) {
+          respond(response, 404, { ok: false, error: 'urgent status is unavailable' });
+          return;
+        }
+        respond(response, 200, { ok: true, rateLimit: options.handlers.urgentStatus() });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/condition-monitors') {
@@ -304,10 +378,35 @@ export async function startBridgeControlService(options: {
   const discoveryDirectory = options.discoveryDirectory || getBridgeDiscoveryDirectory();
   const filePath = descriptorPath(descriptor.codelarkHome, discoveryDirectory);
   writeDescriptor(filePath, descriptor);
+
+  // Periodically ensure our descriptor still exists on disk (e.g. if an external
+  // cleanup job removed it while the daemon stayed alive).
+  let closed = false;
+  const maintenanceMs = options.descriptorMaintenanceIntervalMs ?? 5 * 60_000;
+  const maintenanceTimer = maintenanceMs > 0
+    ? setInterval(() => {
+      if (closed) return;
+      try {
+        if (!fs.existsSync(filePath)) {
+          writeDescriptor(filePath, descriptor);
+          return;
+        }
+        const current = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<BridgeServiceDescriptor>;
+        if (current.runId === descriptor.runId) return;
+        // Another live instance replaced our file; leave it untouched.
+      } catch {
+        try { writeDescriptor(filePath, descriptor); } catch { /* ignore transient fs errors */ }
+      }
+    }, maintenanceMs)
+    : undefined;
+  maintenanceTimer?.unref();
+
   return {
     descriptor,
     discoveryDirectory,
     close: async () => {
+      closed = true;
+      if (maintenanceTimer) clearInterval(maintenanceTimer);
       await new Promise<void>((resolve) => server.close(() => resolve()));
       try {
         const current = JSON.parse(fs.readFileSync(filePath, 'utf8')) as BridgeServiceDescriptor;
@@ -317,7 +416,7 @@ export async function startBridgeControlService(options: {
   };
 }
 
-export function readBridgeServiceDescriptors(directory = getBridgeDiscoveryDirectory()): BridgeServiceDescriptor[] {
+function readDescriptorsFromDirectory(directory: string): BridgeServiceDescriptor[] {
   let names: string[];
   try { names = fs.readdirSync(directory).filter((name) => name.endsWith('.json')); }
   catch { return []; }
@@ -327,6 +426,23 @@ export function readBridgeServiceDescriptors(directory = getBridgeDiscoveryDirec
       return descriptor.version === 1 && descriptor.endpoint.startsWith('http://127.0.0.1:') ? [descriptor] : [];
     } catch { return []; }
   });
+}
+
+export function readBridgeServiceDescriptors(directory?: string): BridgeServiceDescriptor[] {
+  if (directory !== undefined) {
+    return readDescriptorsFromDirectory(directory);
+  }
+  const primaryDir = getBridgeDiscoveryDirectory();
+  const legacyDir = getLegacyTmpBridgeDiscoveryDirectory();
+  const dirs = primaryDir === legacyDir ? [primaryDir] : [primaryDir, legacyDir];
+  const byHome = new Map<string, BridgeServiceDescriptor>();
+  for (const dir of dirs) {
+    for (const descriptor of readDescriptorsFromDirectory(dir)) {
+      const key = canonicalHome(descriptor.codelarkHome);
+      if (!byHome.has(key)) byHome.set(key, descriptor);
+    }
+  }
+  return Array.from(byHome.values());
 }
 
 async function requestDescriptor<T>(
@@ -340,8 +456,23 @@ async function requestDescriptor<T>(
     headers: { ...init?.headers, authorization: `Bearer ${descriptor.token}` },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const payload = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || `bridge control request failed (${response.status})`);
+  const payload = await response.json() as T & {
+    error?: string;
+    code?: string;
+    reason?: string;
+    retryAfterMs?: number;
+    retryAfterSeconds?: number;
+  };
+  if (!response.ok) {
+    const err = new Error(payload.error || `bridge control request failed (${response.status})`);
+    if (payload.code) (err as Error & { code?: string }).code = payload.code;
+    if (payload.reason) (err as Error & { reason?: string }).reason = payload.reason;
+    if (typeof payload.retryAfterMs === 'number') (err as Error & { retryAfterMs?: number }).retryAfterMs = payload.retryAfterMs;
+    if (typeof payload.retryAfterSeconds === 'number') {
+      (err as Error & { retryAfterSeconds?: number }).retryAfterSeconds = payload.retryAfterSeconds;
+    }
+    throw err;
+  }
   return payload;
 }
 
@@ -357,7 +488,7 @@ export async function readBridgeRuntimeStatus(options: {
   if (!descriptor) return undefined;
   try {
     const payload = await requestDescriptor<{ ok: boolean; runtimeStatus?: BridgeRuntimeStatus }>(
-      descriptor, '/v1/runtime-status', undefined, options.timeoutMs ?? 500,
+      descriptor, '/v1/runtime-status', undefined, options.timeoutMs ?? 1_500,
     );
     const status = payload.runtimeStatus;
     if (!payload.ok || !status || !['app-server-auto', 'legacy'].includes(status.codexDefault)
@@ -401,7 +532,7 @@ async function discoverBridgeSessionsDetailed(options: {
   const results = await Promise.all(descriptors.map(async (descriptor) => {
     try {
       const query = options.query ? `?query=${encodeURIComponent(options.query)}` : '';
-      const payload = await requestDescriptor<{ sessions: DiscoveredBridgeSession[] }>(descriptor, `/v1/sessions${query}`, undefined, 500);
+      const payload = await requestDescriptor<{ sessions: DiscoveredBridgeSession[] }>(descriptor, `/v1/sessions${query}`, undefined, 3_000);
       return { sessions: payload.sessions, failure: null };
     } catch (error) {
       // A caller can run in a PID and network namespace that cannot observe
@@ -586,14 +717,14 @@ export async function deliverPlatformMessageToSession(options: {
   callerTmuxSession?: string;
   separateMessage?: boolean;
   replyToMessageId?: string;
-}): Promise<DiscoveredBridgeSession> {
+}): Promise<DiscoveredBridgeSession & { messageId?: string }> {
   const target = await resolveBridgeSessionTarget(options);
   if (!options.separateMessage && ['text', 'post'].includes(options.platformMessage.msgType)
     && options.callerTmuxSession === `clk-cursor-${target.bridgeSessionId}`) {
     throw new Error('当前群的普通回答已由 CodeLark 自动同步到对话卡片，请直接回复正文，不要调用 send message 补发。仅当用户明确要求独立消息时才使用 --separate-message；读取群历史失败不代表卡片发送失败。');
   }
   const descriptor = descriptorForSession(target, options.discoveryDirectory);
-  await requestDescriptor(descriptor, '/v1/platform-message', {
+  const payload = await requestDescriptor<{ ok: boolean; sent: boolean; messageId?: string }>(descriptor, '/v1/platform-message', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -603,7 +734,58 @@ export async function deliverPlatformMessageToSession(options: {
       idempotencyKey: options.idempotencyKey,
     }),
   }, 15_000);
-  return target;
+  return payload.messageId ? { ...target, messageId: payload.messageId } : target;
+}
+
+export async function deliverUrgentMessageToSession(options: {
+  target: string | ManualInputTargetSelector;
+  codelarkHome?: string;
+  messageId?: string;
+  userIds?: string[];
+  text?: string;
+  replyToMessageId?: string;
+  idempotencyKey?: string;
+  discoveryDirectory?: string;
+}): Promise<{ target: DiscoveredBridgeSession; result: UrgentMessageResult }> {
+  const target = await resolveBridgeSessionTarget({
+    target: options.target,
+    codelarkHome: options.codelarkHome,
+    discoveryDirectory: options.discoveryDirectory,
+  });
+  const descriptor = descriptorForSession(target, options.discoveryDirectory);
+  const payload = await requestDescriptor<{ ok: boolean } & UrgentMessageResult>(descriptor, '/v1/urgent', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      targetInternalChatId: target.internalChatId,
+      ...(options.messageId ? { messageId: options.messageId } : {}),
+      ...(options.userIds?.length ? { userIds: options.userIds } : {}),
+      ...(options.text ? { text: options.text } : {}),
+      ...(options.replyToMessageId ? { replyToMessageId: options.replyToMessageId } : {}),
+      ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
+  }, 15_000);
+  return {
+    target,
+    result: {
+      messageId: payload.messageId,
+      userIds: payload.userIds,
+      sentMessage: payload.sentMessage,
+      rateLimit: payload.rateLimit,
+    },
+  };
+}
+
+export async function readBridgeUrgentStatus(options: {
+  codelarkHome?: string;
+  discoveryDirectory?: string;
+} = {}): Promise<UrgentRateLimitSnapshot> {
+  const descriptor = descriptorForHome(options.codelarkHome, options.discoveryDirectory);
+  const payload = await requestDescriptor<{ ok: boolean; rateLimit: UrgentRateLimitSnapshot }>(
+    descriptor,
+    '/v1/urgent/status',
+  );
+  return payload.rateLimit;
 }
 
 export async function createRemoteConditionMonitor(options: {
