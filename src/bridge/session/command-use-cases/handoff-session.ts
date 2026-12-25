@@ -25,7 +25,7 @@ import {
   getSessionActiveRuntime,
   getSessionWorkingDirectory,
 } from '../../../domain/session-runtime.js';
-import { getRegisteredAcpAgent, listRegisteredAcpAgents } from '../../../runtime/acp/registry.js';
+import { listRegisteredAcpAgents } from '../../../runtime/acp/registry.js';
 import { readCardForkCheckpoint } from '../../../storage/card-fork-checkpoints.js';
 import { buildCommandCallbackData } from '../../command/callbacks.js';
 import { buildCommandFields } from '../../command/presentation.js';
@@ -42,23 +42,18 @@ import {
   DEFAULT_HANDOFF_INLINE_MESSAGES,
   extractSessionHandoffTranscriptAsync,
   formatRuntimeDisplayName,
-  MAX_HANDOFF_INLINE_MESSAGES,
-  MIN_HANDOFF_INLINE_MESSAGES,
   prepareCrossRuntimeHandoff,
   probeSessionHandoffSource,
   readPendingCrossRuntimeHandoff,
 } from '../cross-runtime-handoff.js';
 import type { SessionCommandDeps, SessionCommandResult } from './types.js';
-
-const BUILTIN_RUNTIMES: readonly Exclude<RuntimeAgent, 'acp'>[] = [
-  'codex',
-  'claude',
-  'agy',
-  'cursor',
-  'doubao',
-  'kimi',
-  'zcode',
-];
+import { forkSessionWithTranscript } from './fork-session.js';
+import {
+  BUILTIN_HANDOFF_RUNTIMES,
+  consumeNextWord,
+  parseHandoffInlineLimit,
+  resolveHandoffTarget,
+} from './runtime-target-args.js';
 
 export type ParsedHandoffCommand =
   | { kind: 'picker' }
@@ -75,103 +70,9 @@ export type ParsedHandoffCommand =
       maxInlineMessages?: number;
       initialPrompt?: string;
       force?: boolean;
+      /** 内部参数：从本群记住的另一个 Runtime 会话提取历史（/runtime 切换后的一键带上下文入口）。 */
+      sourceSessionId?: string;
     };
-
-function isBuiltinRuntime(token: string): token is Exclude<RuntimeAgent, 'acp'> {
-  return (BUILTIN_RUNTIMES as readonly string[]).includes(token);
-}
-
-/**
- * 解析命令行 token，保留双引号/单引号内的空格，并支持 -- 后保留原样多行首条指令。
- */
-function consumeNextWord(input: string): { token: string; quoted: boolean; rest: string } | null {
-  const trimmedStart = input.replace(/^[ \t]+/u, "");
-  if (!trimmedStart) return null;
-  const first = trimmedStart[0]!;
-  if (first === '"' || first === "'") {
-    let end = 1;
-    while (end < trimmedStart.length && trimmedStart[end] !== first) {
-      end += 1;
-    }
-    if (end >= trimmedStart.length) {
-      return { token: trimmedStart.slice(1), quoted: true, rest: "" };
-    }
-    return {
-      token: trimmedStart.slice(1, end),
-      quoted: true,
-      rest: trimmedStart.slice(end + 1),
-    };
-  }
-  const match = /^([^\s]+)/u.exec(trimmedStart);
-  if (!match) return null;
-  return {
-    token: match[1]!,
-    quoted: false,
-    rest: trimmedStart.slice(match[1]!.length),
-  };
-}
-
-function resolveHandoffTarget(
-  firstToken: string,
-  restAfterFirst: string,
-): {
-  ok: true;
-  targetRuntime: RuntimeAgent;
-  targetAcpAgentId?: string;
-  targetAcpAgentName?: string;
-  rest: string;
-} | { ok: false; message: string } {
-  const lower = firstToken.toLowerCase();
-  if (isBuiltinRuntime(lower)) {
-    return { ok: true, targetRuntime: lower, rest: restAfterFirst };
-  }
-  if (lower === 'acp') {
-    const next = consumeNextWord(restAfterFirst);
-    if (!next || next.token.startsWith('--')) {
-      const enabled = listRegisteredAcpAgents({ includeDisabled: false });
-      if (enabled.length === 1) {
-        return {
-          ok: true,
-          targetRuntime: 'acp',
-          targetAcpAgentId: enabled[0]!.id,
-          targetAcpAgentName: enabled[0]!.name,
-          rest: restAfterFirst,
-        };
-      }
-      return {
-        ok: false,
-        message: enabled.length > 0
-          ? "请指定目标 ACP 框架 ID：" + enabled.map((a) => "`" + a.id + "`").join(" / ")
-          : "尚未注册任何 ACP 框架，请先用 `/acp` 注册后再续接。",
-      };
-    }
-    const agent = getRegisteredAcpAgent(next.token);
-    if (!agent || agent.enabled === false) {
-      return { ok: false, message: "未找到已启用的 ACP 框架：`" + next.token + "`。" };
-    }
-    return {
-      ok: true,
-      targetRuntime: 'acp',
-      targetAcpAgentId: agent.id,
-      targetAcpAgentName: agent.name,
-      rest: next.rest,
-    };
-  }
-  const registered = getRegisteredAcpAgent(firstToken) || getRegisteredAcpAgent(lower);
-  if (registered && registered.enabled !== false) {
-    return {
-      ok: true,
-      targetRuntime: 'acp',
-      targetAcpAgentId: registered.id,
-      targetAcpAgentName: registered.name,
-      rest: restAfterFirst,
-    };
-  }
-  return {
-    ok: false,
-    message: "不支持的目标 Runtime：`" + firstToken + "`。可选：codex、claude、agy、cursor、doubao、kimi、zcode 或已注册的 ACP ID。",
-  };
-}
 
 export function parseHandoffCommandArgs(rawArgs: string): ParsedHandoffCommand {
   const trimmed = rawArgs.trim();
@@ -193,6 +94,7 @@ export function parseHandoffCommandArgs(rawArgs: string): ParsedHandoffCommand {
   let newGroupName: string | undefined;
   let maxInlineMessages: number | undefined;
   let force = false;
+  let sourceSessionId: string | undefined;
 
   while (true) {
     const next = consumeNextWord(cursor);
@@ -223,29 +125,21 @@ export function parseHandoffCommandArgs(rawArgs: string): ParsedHandoffCommand {
       cursor = next.rest;
       continue;
     }
-    if (!next.quoted && (next.token === '--limit' || next.token === '-n')) {
-      const valTok = consumeNextWord(next.rest);
-      const parsed = valTok ? Number(valTok.token) : Number.NaN;
-      if (!Number.isSafeInteger(parsed) || parsed < MIN_HANDOFF_INLINE_MESSAGES || parsed > MAX_HANDOFF_INLINE_MESSAGES) {
-        return {
-          kind: 'invalid',
-          message: "`--limit` 需为 " + String(MIN_HANDOFF_INLINE_MESSAGES) + " 到 " + String(MAX_HANDOFF_INLINE_MESSAGES) + " 之间的整数。",
-        };
-      }
-      maxInlineMessages = parsed;
+    if (!next.quoted && (next.token === '--limit' || next.token === '-n' || next.token.startsWith('--limit='))) {
+      const valTok = next.token.startsWith('--limit=')
+        ? { token: next.token.slice('--limit='.length), rest: next.rest }
+        : consumeNextWord(next.rest);
+      const limit = parseHandoffInlineLimit(valTok?.token);
+      if (!limit.ok) return { kind: 'invalid', message: limit.message };
+      maxInlineMessages = limit.value;
       cursor = valTok!.rest;
       continue;
     }
-    if (!next.quoted && /^--limit=(.+)$/u.test(next.token)) {
-      const parsed = Number(next.token.slice("--limit=".length));
-      if (!Number.isSafeInteger(parsed) || parsed < MIN_HANDOFF_INLINE_MESSAGES || parsed > MAX_HANDOFF_INLINE_MESSAGES) {
-        return {
-          kind: 'invalid',
-          message: "`--limit` 需为 " + String(MIN_HANDOFF_INLINE_MESSAGES) + " 到 " + String(MAX_HANDOFF_INLINE_MESSAGES) + " 之间的整数。",
-        };
-      }
-      maxInlineMessages = parsed;
-      cursor = next.rest;
+    if (!next.quoted && next.token === '--from') {
+      const valTok = consumeNextWord(next.rest);
+      if (!valTok || !valTok.token.trim()) return { kind: 'invalid', message: '`--from` 后需要源 BridgeSession ID。' };
+      sourceSessionId = valTok.token.trim();
+      cursor = valTok.rest;
       continue;
     }
     if (!next.quoted && (next.token === '--resume' || next.token === '--carry' || next.token === '--handoff')) {
@@ -271,6 +165,7 @@ export function parseHandoffCommandArgs(rawArgs: string): ParsedHandoffCommand {
     ...(maxInlineMessages !== undefined ? { maxInlineMessages } : {}),
     ...(cursor.trim() ? { initialPrompt: cursor.trim() } : {}),
     ...(force ? { force: true } : {}),
+    ...(sourceSessionId ? { sourceSessionId } : {}),
   };
 }
 
@@ -301,7 +196,7 @@ function buildHandoffPickerCard(options: {
   const canCreateGroup = Boolean(options.adapter.provider === 'feishu' && options.adapter.createGroupChat && !options.msg.address.cloudDocument);
 
   const targets: Array<{ id: string; label: string; cmd: string }> = [];
-  for (const rt of BUILTIN_RUNTIMES) {
+  for (const rt of BUILTIN_HANDOFF_RUNTIMES) {
     if (rt === currentRuntime) continue;
     targets.push({ id: rt, label: formatRuntimeDisplayName(rt), cmd: rt });
   }
@@ -322,10 +217,14 @@ function buildHandoffPickerCard(options: {
     callbackData: buildCommandCallbackData("/handoff " + t.cmd, scopeId),
   }));
 
+  // 新群分叉与 /fork 共用同一实现；携带分叉锚点，以便回调时转发分叉点之前的飞书消息。
+  const forkAnchorArgs = options.msg.replyToMessageId
+    ? " --at " + options.msg.replyToMessageId
+    : !options.msg.callbackData && options.msg.messageId ? " --before " + options.msg.messageId : "";
   const newGroupButtons: OutboundCardActionButton[] = canCreateGroup
-    ? targets.slice(0, 6).map((t) => ({
+    ? targets.map((t) => ({
         text: "新群 → " + t.label,
-        callbackData: buildCommandCallbackData("/handoff " + t.cmd + " --new", scopeId),
+        callbackData: buildCommandCallbackData("/fork -r " + t.cmd + forkAnchorArgs, scopeId),
       }))
     : [];
 
@@ -349,7 +248,7 @@ function buildHandoffPickerCard(options: {
   });
   if (newGroupButtons.length > 0) {
     sections.push({
-      title: '新群分叉续接（原群保持不动）',
+      title: '新群分叉续接（等同 `/fork <runtime>`，原群保持不动）',
       actions: chunkButtons(newGroupButtons, 3),
     });
   }
@@ -403,8 +302,8 @@ export async function handleHandoffSessionCommand(options: {
 }): Promise<SessionCommandResult> {
   const { adapter, msg, store, deps, markdown } = options;
   const binding = options.commandBinding || router.resolve(msg.address);
-  const sourceSession = store.getSession(binding.bridgeSessionId);
-  if (!sourceSession) {
+  const boundSession = store.getSession(binding.bridgeSessionId);
+  if (!boundSession) {
     return { response: '当前聊天尚未绑定会话，无法执行跨 Runtime 续接。' };
   }
 
@@ -417,7 +316,7 @@ export async function handleHandoffSessionCommand(options: {
     return { response: parsed.message };
   }
   if (parsed.kind === 'status') {
-    const pending = readPendingCrossRuntimeHandoff(sourceSession.id);
+    const pending = readPendingCrossRuntimeHandoff(boundSession.id);
     if (!pending) {
       return {
         response: buildCommandFields(
@@ -443,12 +342,28 @@ export async function handleHandoffSessionCommand(options: {
     };
   }
   if (parsed.kind === 'cancel') {
-    const cleared = clearPendingCrossRuntimeHandoff(sourceSession.id);
+    const cleared = clearPendingCrossRuntimeHandoff(boundSession.id);
     return {
       response: cleared
         ? '已取消当前会话的待注入跨 Runtime 上下文；后续消息将作为普通新对话发送。'
         : '当前会话没有待注入的跨 Runtime 上下文。',
     };
+  }
+
+  // --from：从本群记住的另一个 Runtime 会话提取历史（/runtime 切换到空白会话后的一键带上下文入口）。
+  let sourceSession = boundSession;
+  if (parsed.sourceSessionId && parsed.sourceSessionId !== boundSession.id) {
+    const mappedIds = new Set<string>([
+      ...Object.entries(binding.runtimeBridgeSessionIds || {})
+        .filter(([key, value]) => key !== 'acpAgents' && typeof value === 'string')
+        .map(([, value]) => value as string),
+      ...Object.values(binding.runtimeBridgeSessionIds?.acpAgents || {}),
+    ]);
+    const fromSession = mappedIds.has(parsed.sourceSessionId) ? store.getSession(parsed.sourceSessionId) : null;
+    if (!fromSession) {
+      return { response: '指定的源会话不属于本群记住的 Runtime 会话或已不存在，未执行续接。' };
+    }
+    sourceSession = fromSession;
   }
 
   const sourceRuntime = getSessionActiveRuntime(sourceSession) || 'codex';
@@ -457,7 +372,7 @@ export async function handleHandoffSessionCommand(options: {
     && (parsed.targetRuntime !== 'acp' || parsed.targetAcpAgentId === sourceAcpAgentId);
   if (sameTarget && !parsed.createNewGroup) {
     return {
-      response: "当前会话已经处于 " + formatRuntimeDisplayName(sourceRuntime, sourceAcpAgentId) + "。如需新开分支群请加 `--new`，如需清空重开请用 `/clear`。",
+      response: "当前会话已经处于 " + formatRuntimeDisplayName(sourceRuntime, sourceAcpAgentId) + "。如需新开分支群请用 `/fork`，如需清空重开请用 `/clear`。",
     };
   }
 
@@ -465,13 +380,42 @@ export async function handleHandoffSessionCommand(options: {
     ? "acp " + parsed.targetAcpAgentId
     : parsed.targetRuntime;
 
-  if (!parsed.createNewGroup && !parsed.force && sessionHasActiveRuntimeTurn(deps, sourceSession)) {
+  if (parsed.createNewGroup) {
+    // `/handoff <target> --new` 与 `/fork <target>` 共用同一套新群分叉实现。
+    if (!msg.address.userId) {
+      return { response: '无法确定当前操作者，未创建跨 Runtime 续接群。' };
+    }
+    const forked = await forkSessionWithTranscript({
+      adapter,
+      msg,
+      store,
+      deps,
+      operatorUserId: msg.address.userId,
+      sourceSession,
+      sourceBinding: sourceSession.id === binding.bridgeSessionId ? binding : null,
+      extractionBinding: binding,
+      source: { runtime: sourceRuntime, ...(sourceAcpAgentId ? { acpAgentId: sourceAcpAgentId } : {}) },
+      target: {
+        runtime: parsed.targetRuntime,
+        ...(parsed.targetAcpAgentId ? { acpAgentId: parsed.targetAcpAgentId } : {}),
+        ...(parsed.targetAcpAgentName ? { acpAgentName: parsed.targetAcpAgentName } : {}),
+      },
+      ...(parsed.newGroupName ? { groupName: parsed.newGroupName } : {}),
+      ...(msg.replyToMessageId ? { atMessageId: msg.replyToMessageId } : {}),
+      ...(!msg.callbackData && msg.messageId ? { beforeMessageId: msg.messageId } : {}),
+      ...(parsed.maxInlineMessages !== undefined ? { maxInlineMessages: parsed.maxInlineMessages } : {}),
+      ...(parsed.initialPrompt ? { initialPrompt: parsed.initialPrompt } : {}),
+    });
+    return forked.result;
+  }
+
+  if (!parsed.force && sessionHasActiveRuntimeTurn(deps, boundSession)) {
     let blockedCard: OutboundRichCard | undefined;
     const response = buildRuntimeSwitchWhileRunningResponse({
-      sessionId: sourceSession.id,
+      sessionId: boundSession.id,
       richCard: (card) => { blockedCard = card; },
       commandLabel: "`/handoff " + targetCmdToken + "`",
-      runtime: sourceRuntime,
+      runtime: getSessionActiveRuntime(boundSession) || 'codex',
       markdown,
     });
     return { response, ...(blockedCard ? { richCard: blockedCard } : {}) };
@@ -508,108 +452,14 @@ export async function handleHandoffSessionCommand(options: {
   const targetLabel = formatRuntimeDisplayName(parsed.targetRuntime, parsed.targetAcpAgentId || parsed.targetAcpAgentName);
   const workDir = getSessionWorkingDirectory(sourceSession) || process.cwd();
 
-  if (parsed.createNewGroup) {
-    if (adapter.provider !== 'feishu' || !adapter.createGroupChat || msg.address.cloudDocument) {
-      return { response: '当前通道不支持 `--new` 新建群聊续接；请去掉 `--new` 在当前聊天直接续接。' };
-    }
-    if (!msg.address.userId) {
-      return { response: '无法确定当前操作者，未创建跨 Runtime 续接群。' };
-    }
-    const baseName = (sourceSession.name || transcript.sourceRuntimeLabel)
-      .replace(/\s+\((?:Claude Code|Kimi Code|Cursor Agent|ZCode|Doubao|Antigravity|ACP[^)]*|Codex)\)$/u, "");
-    const desiredName = parsed.newGroupName || (baseName + " → " + targetLabel);
-    const validated = validateNewSessionName(desiredName);
-    if (!validated.ok) return { response: validated.message };
-
-    let group: Awaited<ReturnType<NonNullable<BaseChannelAdapter['createGroupChat']>>>;
-    try {
-      group = await adapter.createGroupChat({
-        name: validated.name,
-        ownerUserId: msg.address.userId,
-        userIds: [msg.address.userId],
-      });
-    } catch (error) {
-      return {
-        response: "创建跨 Runtime 续接群失败：" + (error instanceof Error ? error.message : String(error)) + "。原会话未改变。",
-      };
-    }
-
-    const newAddress = {
-      ...msg.address,
-      chatId: group.chatId,
-      chatKind: 'group' as const,
-      displayName: group.name || validated.name,
-      feishuTopic: undefined,
-      cloudDocument: undefined,
-    };
-    const targetSession = createRuntimeSessionForChat({
-      store,
-      runtime: parsed.targetRuntime,
-      baseSession: sourceSession,
-      chatId: group.chatId,
-      binding,
-      acpAgentId: parsed.targetAcpAgentId,
-      acpAgentName: parsed.targetAcpAgentName,
-    });
-    store.updateSession(targetSession.id, { name: group.name || validated.name }, { touch: false });
-    const newBinding = store.upsertChannelChat({
-      ...newAddress,
-      bridgeSessionId: targetSession.id,
-      runtimeBridgeSessionIds: parsed.targetRuntime === 'acp' && parsed.targetAcpAgentId
-        ? { acpAgents: { [parsed.targetAcpAgentId]: targetSession.id } }
-        : { [parsed.targetRuntime]: targetSession.id },
-    });
-    const handoff = prepareCrossRuntimeHandoff({
-      transcript,
-      targetSessionId: targetSession.id,
-      targetRuntime: parsed.targetRuntime,
-      targetAcpAgentId: parsed.targetAcpAgentId,
-      maxInlineMessages: parsed.maxInlineMessages ?? DEFAULT_HANDOFF_INLINE_MESSAGES,
-    });
-    if (deps) scheduleMirrorSubscriptionsBestEffort(deps, "handoff new-group " + parsed.targetRuntime);
-
-    const link = adapter.buildChatOpenLink?.(group.chatId)
-      || ("https://applink.feishu.cn/client/chat/open?openChatId=" + encodeURIComponent(group.chatId));
-    const postDeliveryUserMessages = parsed.initialPrompt
-      ? [{
-          address: newAddress,
-          text: parsed.initialPrompt,
-          messageId: "manual:handoff:" + handoff.id,
-        }]
-      : undefined;
-
-    return {
-      response: [
-        "已创建跨 Runtime 续接群「" + (group.name || validated.name) + "」：[打开群聊](" + link + ")",
-        '',
-        "- 交接方向：" + transcript.sourceRuntimeLabel + " → " + targetLabel,
-        "- 携带历史：共 " + String(handoff.totalMessageCount) + " 条（内联 " + String(handoff.includedMessageCount) + " 条，来源：" + transcript.sourceLabel + "）",
-        "- 工作目录：`" + workDir + "`",
-        parsed.initialPrompt
-          ? '- 已自动在新群投递首条指令并附带接力上下文，原群会话保持不变。'
-          : '- 原群会话保持不变。进入新群发送第一条消息时会自动附带上下文（发消息前可先用 `/model`、`/reasoning` 或 `/mode` 调整参数）。',
-      ].join('\n'),
-      afterDelivery: async () => {
-        const notice = await deliverBridgeNotice(
-          adapter,
-          newAddress,
-          [
-            "已从「" + (sourceSession.name || transcript.sourceRuntimeLabel) + "」跨 Runtime 续接到 " + targetLabel + "。",
-            "- 历史上下文：共 " + String(handoff.totalMessageCount) + " 条（首轮消息自动附带最近 " + String(handoff.includedMessageCount) + " 条，完整归档在 `" + handoff.archivePath + "`）。",
-            parsed.initialPrompt
-              ? '- 正在使用首条指令启动接力对话…'
-              : '- 直接发送你的下一条需求即可无缝继续；如需调整模型或思考级别，可先发送 `/model` 或 `/current`。',
-          ].join('\n'),
-          { sessionId: newBinding.bridgeSessionId },
-        );
-        if (!notice.ok) throw new Error(notice.error || '跨 Runtime 续接群通知发送失败');
-        await adapter.notifyGroupChatCreated?.(newAddress, group);
-      },
-      ...(postDeliveryUserMessages ? { postDeliveryUserMessages } : {}),
-    };
-  }
-
-  const nextSession = createRuntimeSessionForChat({
+  // 当前绑定已经是刚由 /runtime 创建的目标 Runtime 空白会话时，直接复用它承接上下文，避免遗留孤儿会话。
+  const boundRuntime = getSessionActiveRuntime(boundSession) || 'codex';
+  const boundIsEmptyTarget = boundSession.id !== sourceSession.id
+    && boundRuntime === parsed.targetRuntime
+    && (parsed.targetRuntime !== 'acp' || getSessionAcpAgentId(boundSession) === parsed.targetAcpAgentId)
+    && !probeSessionHandoffSource({ session: boundSession, binding, store }).hasHistory
+    && store.getMessages(boundSession.id).messages.length === 0;
+  const nextSession = boundIsEmptyTarget ? boundSession : createRuntimeSessionForChat({
     store,
     runtime: parsed.targetRuntime,
     baseSession: sourceSession,

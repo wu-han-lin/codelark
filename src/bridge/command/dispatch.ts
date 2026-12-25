@@ -897,9 +897,16 @@ export async function handleBridgeCommand(
     }
 
     case '/fork': {
-      const result = await handleForkSessionCommand({ adapter, msg, args, commandBinding, store });
+      const result = await handleForkSessionCommand({ adapter, msg, args, commandBinding, store, deps });
       response = result.response;
+      responseRichCard = result.richCard;
       afterDelivery = result.afterDelivery;
+      postDeliveryUserMessages = (result.postDeliveryUserMessages || []).map((postDeliveryUserMessage) => ({
+        address: postDeliveryUserMessage.address,
+        text: postDeliveryUserMessage.text,
+        messageId: postDeliveryUserMessage.messageId,
+        timestamp: Date.now(),
+      }));
       break;
     }
 

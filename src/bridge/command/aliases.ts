@@ -134,6 +134,7 @@ const MULTILINE_ARG_COMMANDS = new Set([
   '/loop',
   '/loop-until',
   '/handoff',
+  '/fork',
   '/shell',
   '/tmux',
   '/tmux-key',

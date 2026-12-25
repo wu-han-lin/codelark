@@ -56,6 +56,8 @@ import {
 import { getRegisteredAcpAgent, listRegisteredAcpAgents } from '../../runtime/acp/registry.js';
 import { findAcpConfigOption } from '../../runtime/acp/plugin.js';
 import { switchChatToAcpAgent } from './acp.js';
+import { buildCommandCallbackData } from './callbacks.js';
+import { formatRuntimeDisplayName, probeSessionHandoffSource } from '../session/cross-runtime-handoff.js';
 import { parseMode } from '../../shared/security/validators.js';
 import {
   getSessionActiveRuntime,
@@ -1233,15 +1235,39 @@ export function handleRuntimeCommand(options: {
   });
   scheduleMirrorSubscriptionsBestEffort(options.deps || {}, `runtime ${requested} switch`);
   const targetLabel = requested === 'claude' ? 'Claude Code' : requested === 'kimi' ? 'Kimi Code' : requested === 'cursor' ? 'Cursor Agent' : requested === 'zcode' ? 'ZCode' : requested === 'doubao' ? 'Doubao' : requested === 'agy' ? 'Antigravity (agy)' : 'Codex';
+  const fields: Array<[string, string]> = [
+    ['Runtime', requested],
+    ['原 BridgeSession', session.id],
+    ['新 BridgeSession', nextSession.id],
+    ['目录', getSessionWorkingDirectory(nextSession) || '-'],
+  ];
+  const notes = [`当前聊天已切到独立 ${targetLabel} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode|doubao|agy\` 会切回本聊天记住的对应 BridgeSession。`];
+  // 新建的目标会话是空白上下文；原会话有历史时提供一键带上下文入口（复用当前空白会话承接，零 Token）。
+  const sourceHasHistory = createdNewSession
+    && (probeSessionHandoffSource({ session, binding, store: options.store }).hasHistory
+      || options.store.getMessages(session.id).messages.length > 0);
+  if (sourceHasHistory) {
+    const carryCommand = `/handoff ${targetRuntime} --from ${session.id}`;
+    const sourceLabel = formatRuntimeDisplayName(currentRuntime, currentAcpAgentId);
+    notes.push(`新会话未携带原 ${sourceLabel} 会话的对话历史。如需带上下文继续，点击「携带原会话上下文」或发送 \`${carryCommand}\`；如需在新群分叉，可在切回原会话后发送 \`/fork ${targetRuntime}\`。`);
+    options.richCard?.({
+      title: '已创建并切换 Runtime',
+      subtitle: `新 ${targetLabel} 会话为空白上下文`,
+      template: 'blue',
+      sections: [
+        { fields },
+        { markdown: notes.join('\n') },
+      ],
+      actions: [[
+        { text: '携带原会话上下文', type: 'primary', callbackData: buildCommandCallbackData(carryCommand, nextSession.id) },
+        { text: `切回 ${sourceLabel}`, callbackData: buildCommandCallbackData(currentRuntime === 'acp' && currentAcpAgentId ? `/runtime acp ${currentAcpAgentId}` : `/runtime ${currentRuntime}`, nextSession.id) },
+      ]],
+    });
+  }
   return buildCommandFields(
     createdNewSession ? '已创建并切换 Runtime' : '已切换 Runtime',
-    [
-      ['Runtime', requested],
-      ['原 BridgeSession', session.id],
-      ['新 BridgeSession', nextSession.id],
-      ['目录', getSessionWorkingDirectory(nextSession) || '-'],
-    ],
-    [`当前聊天已切到独立 ${targetLabel} BridgeSession；其它 runtime 会话不会参与后续 turn。再次使用 \`/runtime codex|claude|kimi|cursor|zcode|doubao|agy\` 会切回本聊天记住的对应 BridgeSession。`],
+    fields,
+    notes,
     options.markdown,
   );
 }

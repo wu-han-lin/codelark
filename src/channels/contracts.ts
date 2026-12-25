@@ -106,6 +106,8 @@ export abstract class BaseChannelAdapter {
   /** Chronological, inclusive boundary; excludes system and deleted messages. */
   listChatMessageIdsThrough?(_chatId: string, _messageId: string, _precedingLimit: number): Promise<string[]>;
   forwardChatMessage?(_messageId: string, _targetChatId: string): Promise<string>;
+  /** User (non-bot) member IDs of a group chat, using the same ID type as createGroupChat userIds. */
+  listChatMemberUserIds?(_chatId: string): Promise<string[]>;
   notifyGroupChatCreated?(_address: ChannelAddress, _group: CreatedGroupChat): Promise<void>;
   renameGroupChat?(_chatId: string, _name: string, _options?: { exact?: boolean }): Promise<GroupChatInfo>;
   getGroupChatInfo?(_chatId: string): Promise<GroupChatInfo | null>;

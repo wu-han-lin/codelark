@@ -257,7 +257,7 @@ describe('cross-runtime session handoff', () => {
     const sentBeforeNewGroup = adapter.sent.length;
     await sendCmd('/handoff claude --new "独立续接群"');
     const newGroupMsgs = adapter.sent.slice(sentBeforeNewGroup);
-    assert.ok(newGroupMsgs.some((m) => m.address.chatId === address.chatId && /已创建跨 Runtime 续接群/.test(m.text)));
+    assert.ok(newGroupMsgs.some((m) => m.address.chatId === address.chatId && /已创建分支群/.test(m.text) && /Claude Code → Claude Code|→ Claude Code/.test(m.text)));
     assert.ok(newGroupMsgs.some((m) => m.address.chatId === createdGroups[0] && /跨 Runtime 续接到 Claude Code/.test(m.text)));
     assert.equal(createdGroups.length, 1);
     const newGroupBinding = store.getChannelChat('feishu', createdGroups[0]!);

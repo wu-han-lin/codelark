@@ -133,14 +133,14 @@ for (const reply of [true, false]) it(`limits Feishu copies but preserves the na
   assert.equal(readCardForkCheckpoint('feishu', group.chatId, 'forwarded-message-0'), null);
 });
 
-it('rejects an effectively non-Codex session even when it has an old Codex checkpoint', async () => {
+it('routes an effectively non-Codex session to the transcript fork instead of the native Codex fork', async () => {
   const options = setup();
   omitPersistedActiveRuntime(options.commandBinding.bridgeSessionId);
   createConfigService({ migrate: false }).set({ kind: 'session', sessionId: options.commandBinding.bridgeSessionId }, {
     runtime: { agent: 'claude' },
   });
   const result = await handleForkSessionCommand({ ...options, forkThread: async () => assert.fail('must not fork') });
-  assert.match(result.response, /不是 Codex/);
+  assert.match(result.response, /Claude Code 会话还没有可提取的对话历史，未创建分支/);
   assert.equal(options.adapter.createdGroups.length, 0);
 });
 
