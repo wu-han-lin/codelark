@@ -1,5 +1,12 @@
 # 开发进度
 
+## 后台 `schedule` 定时等待自动封卡标 DONE 并触发 @ 提醒（2026-12-26）
+
+- **进入定时等待自动结卡**：`sdk-stream-events-controller.ts` 检测到仅剩 `schedule` / `Run schedule` 处于 `running`、且模型输出完正文静默 4 秒（若调用 `schedule` 后未发正文则静默 15 秒）后，触发 `onScheduleWaitSettled`。
+- **封卡、变 `[done]` 与 `@你 已完成`**：`stream-ui-controller.ts` 的 `settleScheduleWaitWave` 停掉 5 秒心跳、将卡片封卡为灰色已完成态并贴 `DONE`（彻底解除流式模式对飞书往上滑/选字的干扰）；`runner.ts` 使用按波次隔离的 notice key 触发 `onTurnCompleted`，走标准 `@你 已完成` 与群名 `[done]` 逻辑（仅真人轮次和追问轮次触发 `@你`，定时自动巡检波次只变 `[done]` 不刷屏）。
+- **定时器唤醒或用户追问自动新开卡**：后台定时器触发并出现真实模型活动（或用户中途追问）时，自动调用 `resumeAfterScheduleWait` 在下方新开一张干净卡片、群名切回 `[running]` 并恢复「停止」按钮与心跳，不覆写上面已封卡的旧汇报；若等待期间被 `/stop` 取消，也不覆写已封好的灰色完成卡。
+- **验证**：`tsc --noEmit`、`npm run build`、新增 `schedule-wait-settlement.test.ts` 与核心回归 61/61 全通过。
+
 ## ACP 中途插话新开回复卡与清除残留「正在思考…」（2026-12-25）
 
 - **中途插话在下方新开回复卡**：在 `InteractiveTaskState` 新增 `onSteerInputAccepted`，当 `manager.ts` 的 ACP `steerHandler`（含排队排空 steer）送入追问后，自动向 `streamState` 写入带 `inputMessageId` 的用户边界项，调用 `adapter.onInputAccepted` + `adapter.onStreamInput` 冻结上方旧卡并在用户新消息下方开启新流式卡片、继承会话头与「停止」按钮，同时登记完成通知与 card checkpoint。

@@ -92,6 +92,11 @@ export interface InteractiveStreamUiController {
   stopStatusUpdates(): void;
   recordInactiveOnce(): void;
   finalizeOnce(status: InteractiveStreamUiTerminalStatus, responseText: string): Promise<boolean>;
+  /** 后台定时任务进入等待态时，将当前流式卡片封卡为已完成并停掉心跳，避免一直占着流式模式影响阅读。 */
+  settleScheduleWaitWave(responseText: string): Promise<boolean>;
+  /** 定时任务触发或用户追问唤醒后，重置流式控制器以便在全新卡片上继续输出。 */
+  resumeAfterScheduleWait(): void;
+  isScheduleWaitSettled(): boolean;
   shouldSkipTextDelivery(): boolean;
 }
 
@@ -237,6 +242,7 @@ export function createInteractiveStreamUiController(
   let streamStatusUpdatesClosed = false;
   let structuredStreamInactiveRecorded = false;
   let streamUiFinalizeAttempted = false;
+  let scheduleWaitSettled = false;
 
   const clearStatusHeartbeat = () => {
     if (streamStatusHeartbeat == null) return;
@@ -333,6 +339,12 @@ export function createInteractiveStreamUiController(
       stopStatusUpdates();
       this.recordInactiveOnce();
       params.endPreview();
+      if (scheduleWaitSettled) {
+        // 当前卡片在进入后台定时等待时已封卡为已完成，不再重复覆写。
+        streamUiFinalizeAttempted = true;
+        params.taskState.streamFinalized = true;
+        return true;
+      }
       if (params.deferUntilContent && !hasStructuredContent && !responseText.trim()) return false;
       if (supportsStructuredStreamUi && params.stopCallbackData) {
         feedback.pushActions(buildStopActions(params.stopCallbackData, status));
@@ -355,6 +367,40 @@ export function createInteractiveStreamUiController(
         );
       }
       return params.taskState.streamFinalized;
+    },
+    async settleScheduleWaitWave(responseText) {
+      if (scheduleWaitSettled || streamUiFinalizeAttempted) return false;
+      scheduleWaitSettled = true;
+      stopStatusUpdates();
+      this.recordInactiveOnce();
+      params.endPreview();
+      if (supportsStructuredStreamUi && params.stopCallbackData) {
+        feedback.pushActions(buildStopActions(params.stopCallbackData, 'completed'));
+      }
+      if (!hasStreamingCards) return false;
+      const finalText = concise
+        ? conciseTerminalText(params.normalizeFinalText(responseText), 'completed')
+        : appendContextUsageCompactText(responseText, params.streamState.contextUsage);
+      if (concise) {
+        params.adapter.onStreamToolDetails?.(params.chatId, Array.from(params.streamState.toolCalls.values()), params.streamKey);
+        baseFeedback.pushMetadata({ ...streamMetadata, concise: true,
+          ...conciseContextMetadata(params.streamState), toolCallCount: params.streamState.toolCalls.size });
+        baseFeedback.pushHistory(conciseHistory(finalText, undefined, params.streamState.historyItems));
+        baseFeedback.pushText(finalText);
+      }
+      const finalized = await feedback.finalize('completed', params.normalizeFinalText(finalText));
+      params.taskState.streamFinalized = finalized;
+      return finalized;
+    },
+    resumeAfterScheduleWait() {
+      scheduleWaitSettled = false;
+      streamStatusUpdatesClosed = false;
+      structuredStreamInactiveRecorded = false;
+      streamUiFinalizeAttempted = false;
+      params.taskState.streamFinalized = false;
+    },
+    isScheduleWaitSettled() {
+      return scheduleWaitSettled;
     },
     shouldSkipTextDelivery() {
       if (concise) return false;

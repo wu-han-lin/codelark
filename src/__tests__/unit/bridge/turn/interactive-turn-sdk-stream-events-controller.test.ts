@@ -67,6 +67,13 @@ function makeHarness(options: {
     async finalizeOnce() {
       return true;
     },
+    async settleScheduleWaitWave() {
+      return true;
+    },
+    resumeAfterScheduleWait() {},
+    isScheduleWaitSettled() {
+      return false;
+    },
     shouldSkipTextDelivery() {
       return false;
     },

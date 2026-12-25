@@ -34,7 +34,10 @@ import {
   formatStreamRuntimeStatus,
   updateStreamStatusNote,
 } from '../stream-state.js';
-import { applyUnifiedTurnHistoryUserText } from '../unified-turn-state.js';
+import {
+  applyUnifiedTurnHistorySystemText,
+  applyUnifiedTurnHistoryUserText,
+} from '../unified-turn-state.js';
 import {
   buildInteractiveStreamCardMetadata,
   buildFallbackInteractiveTurnDisplayInfo,
@@ -633,6 +636,7 @@ export async function runInteractiveMessage(
   if (useInteractiveStreamUi) {
     streamUi.pushMetadata(cardMetadata);
   }
+  let scheduleWaveIndex = 0;
   const sdkStreamEvents = createInteractiveSdkStreamEventsController({
     sessionId: binding.bridgeSessionId,
     taskId,
@@ -646,6 +650,44 @@ export async function runInteractiveMessage(
     recordHealthProgress: deps.recordInteractiveHealthProgress,
     recordHealthTool: deps.recordInteractiveHealthTool,
     previewOnPartialText,
+    ...(useInteractiveStreamUi && !isRuntimeMirrorTurn ? {
+      onScheduleWaitSettled: (latestText) => {
+        const waveIndex = ++scheduleWaveIndex;
+        const waveNoticeKey = `${streamKey}:schedule-wave:${waveIndex}`;
+        void enqueueDelivery(adapter, msg.address, async () => {
+          if (finalDeliveryCompletion) return { ok: true };
+          const completionMessageId = (deps.onTurnCompleted || deps.onTurnSettled)
+            ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey }) || undefined
+            : undefined;
+          const settled = await streamUi.settleScheduleWaitWave(latestText);
+          if (!settled) return { ok: true };
+          const context = {
+            inputMessageIds: [
+              ...(inputId && inputId === humanInputMessageId(msg) ? [inputId] : []),
+              ...streamState.historyItems.flatMap((item) => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
+            ],
+          };
+          await deps.onTurnCompleted?.(binding, waveNoticeKey, completionMessageId, context);
+          await deps.onTurnSettled?.(binding, waveNoticeKey, completionMessageId, context);
+          return { ok: true };
+        }, { queueClass: 'interactive' });
+      },
+      onResumeFromScheduleWait: () => {
+        const wakeCardId = `schedule-wake-${++scheduleWaveIndex}-${nowMs()}`;
+        // 仅保留本次唤醒后的内容，避免重复渲染上面已封卡的旧汇报；historyTextSnapshot 保持不变以精确切出新文本增量。
+        streamState.historyItems = [];
+        applyUnifiedTurnHistorySystemText(streamState, '⏰ 后台定时任务已触发，继续执行');
+        streamUi.resumeAfterScheduleWait();
+        adapter.onInputAccepted?.(msg.address.chatId, wakeCardId, { concise, userPrompt: null });
+        adapter.onStreamInput?.(msg.address.chatId, wakeCardId, streamKey);
+        streamUi.pushMetadata(cardMetadata);
+        streamUi.startStatusHeartbeat();
+        streamUi.feedback.pushHistory(streamState.historyItems);
+        void syncGroupActivityName(adapter, binding, 'running');
+        lastSyncedCardSig = '';
+        void syncHostedCardCheckpoint(true);
+      },
+    } : {}),
   });
 
   const endMessageUiOnce = () => {
@@ -763,6 +805,11 @@ export async function runInteractiveMessage(
   taskState.onSteerInputAccepted = (steeredMsg) => {
     const steeredId = humanInputMessageId(steeredMsg);
     if (!steeredId) return;
+    sdkStreamEvents.notifyExternalResume();
+    const resumingFromScheduleWait = streamUi.isScheduleWaitSettled();
+    if (resumingFromScheduleWait) {
+      streamUi.resumeAfterScheduleWait();
+    }
     if (steeredMsg.address.userId) {
       recordCompletionInput(binding.bridgeSessionId, steeredId, steeredMsg.address.userId);
     }
@@ -779,9 +826,16 @@ export async function runInteractiveMessage(
     });
     if (useInteractiveStreamUi) {
       adapter.onStreamInput?.(msg.address.chatId, steeredId, streamKey);
-      const stopCallbackData = deps.buildStopCallbackData?.(binding.bridgeSessionId);
-      if (stopCallbackData) {
-        streamUi.feedback.pushActions([[{ text: '停止', callbackData: stopCallbackData, type: 'danger' }]]);
+      if (resumingFromScheduleWait) {
+        streamUi.pushMetadata(cardMetadata);
+        streamUi.startStatusHeartbeat();
+        void syncGroupActivityName(adapter, binding, 'running');
+        lastSyncedCardSig = '';
+      } else {
+        const stopCallbackData = deps.buildStopCallbackData?.(binding.bridgeSessionId);
+        if (stopCallbackData) {
+          streamUi.feedback.pushActions([[{ text: '停止', callbackData: stopCallbackData, type: 'danger' }]]);
+        }
       }
       streamUi.feedback.pushHistory(streamState.historyItems);
       streamUi.pushRunningStatus();
@@ -1125,6 +1179,7 @@ export async function runInteractiveMessage(
     }
     throw error;
   } finally {
+    sdkStreamEvents.dispose();
     if (cardCheckpointTimer) {
       clearInterval(cardCheckpointTimer);
       cardCheckpointTimer = null;
