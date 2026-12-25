@@ -110,6 +110,7 @@ import {
   LARGE_FILE_UPLOAD_THRESHOLD_BYTES,
   registerPendingLargeFileUpload,
 } from '../../bridge/command/file-upload-confirmations.js';
+import { hasRecordedInboundMessage, recordInboundMessage } from '../../storage/inbound-message-ledger.js';
 
 /** Max number of message_ids to keep for dedup. */
 const DEDUP_MAX = 1000;
@@ -122,6 +123,22 @@ function isFeishuMessageRedelivery(createTime: string | undefined, now = Date.no
   return Number.isFinite(sentAt)
     && sentAt > 0
     && now - sentAt > FEISHU_REDELIVERY_AGE_MS;
+}
+
+/** 旧进程退出到新进程开始接收之间的空窗容忍时长（覆盖热更新停机与启动耗时）。 */
+const FEISHU_RESTART_GRACE_MS = 5 * 60_000;
+/** 新进程启动后多长时间内接受飞书对重启空窗消息的补发。 */
+const FEISHU_RESTART_ACCEPT_WINDOW_MS = 30 * 60_000;
+
+/**
+ * Bridge 重启或启动卡顿期间发出的消息，飞书会在数分钟后补发；这类消息从未被处理过，
+ * 不能按「超过 5 分钟即过期」丢弃。仅接受在本实例启动前后空窗内创建、且在启动后 30 分钟内到达的补发。
+ */
+function isFeishuRestartWindowDelivery(createTime: string | undefined, now: number, receiverStartedAt: number): boolean {
+  const sentAt = Number(createTime);
+  return Number.isFinite(sentAt)
+    && sentAt >= receiverStartedAt - FEISHU_RESTART_GRACE_MS
+    && now - receiverStartedAt <= FEISHU_RESTART_ACCEPT_WINDOW_MS;
 }
 
 /** Max file download size (20 MB). */
@@ -152,6 +169,8 @@ interface FeishuCardState {
   sequence: number;
   /** CardKit streaming lifetime ended; keep updating this message as a normal card. */
   streamingModeExpired?: boolean;
+  /** Successful same-card streaming reopenings after Feishu's 600s streaming timeout. */
+  streamingReopenCount?: number;
   continuationIndex: number;
   startTime: number;
   taskItems: TaskProgressInfo[];
@@ -1248,6 +1267,9 @@ function isFeishuCardElementLimitError(error: unknown): boolean {
   return /(?:code=|code:\s*)3003(?:05|15)\b/.test(message)
     || /\belement exceeds the limit\b/i.test(message);
 }
+
+/** 单张卡片最多续开流式模式的次数（每次约 600 秒，约 8 小时）。 */
+const STREAMING_MODE_MAX_REOPENS = 48;
 
 function isFeishuCardStreamingExpiredError(error: unknown): boolean {
   const code = error && typeof error === 'object' ? (error as Record<string, unknown>).code : undefined;
@@ -2572,6 +2594,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return String(key);
   });
   private seenMessageIds = new Map<string, boolean>();
+  /** 本实例开始接收消息的时间，用于识别重启空窗内消息的补发。 */
+  private readonly receiverStartedAt = Date.now();
   private botOpenId: string | null = null;
   private botId: string | null = null;
   private botName: string | null = null;
@@ -5511,8 +5535,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
                 const current = this.activeCards.get(streamKey);
                 if (!current || current.cardId !== cardId || current.closingStream) return;
                 if (isFeishuCardStreamingExpiredError(err)) {
-                  current.streamingModeExpired = true;
-                  this.markCardFlushQueued(current);
+                  await this.handleStreamingModeExpired(streamKey, current);
                   return;
                 }
                 if (isFeishuCardPayloadLimitError(err)) {
@@ -5615,8 +5638,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         }
       } catch (err) {
         if (isFeishuCardStreamingExpiredError(err)) {
-          state.streamingModeExpired = true;
-          this.markCardFlushQueued(state);
+          await this.handleStreamingModeExpired(streamKey, state);
           break;
         } else if (isFeishuCardPayloadLimitError(err)) {
           const rolled = await this.forceStreamingCardContinuationRollover(
@@ -6447,8 +6469,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       return true;
     } catch (err) {
       if (isFeishuCardStreamingExpiredError(err) && !state.streamingModeExpired) {
-        state.streamingModeExpired = true;
-        this.markCardFlushQueued(state);
+        await this.handleStreamingModeExpired(streamKey, state);
         return false;
       }
       if (isFeishuCardPayloadLimitError(err) || isFeishuCardElementLimitError(err)) {
@@ -6568,6 +6589,42 @@ export class FeishuAdapter extends BaseChannelAdapter {
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
     }
+  }
+
+  /**
+   * 飞书 CardKit 流式模式开启 600 秒后会被服务端关闭（200850/300309）。先在同一张卡上重新打开流式模式，
+   * 保持逐字增量更新；重新打开失败或超过上限时，才退回每次整卡刷新的普通卡片模式。
+   */
+  private async handleStreamingModeExpired(streamKey: string, state: FeishuCardState): Promise<void> {
+    state.streamingModeExpired = !(await this.reopenStreamingMode(streamKey, state));
+    this.markCardFlushQueued(state);
+  }
+
+  private async reopenStreamingMode(streamKey: string, state: FeishuCardState): Promise<boolean> {
+    const cardkit = (this.restClient as any)?.cardkit?.v1;
+    const stillActive = () => this.activeCards.get(streamKey) === state && !state.closingStream && !state.terminalWriteStarted;
+    if (typeof cardkit?.card?.settings !== 'function' || !stillActive()) return false;
+    if ((state.streamingReopenCount || 0) >= STREAMING_MODE_MAX_REOPENS) return false;
+    try {
+      state.sequence += 1;
+      const result = await this.withFeishuRequestTimeout(streamKey, 'card.settings:reopen_stream', () => cardkit.card.settings({
+        path: { card_id: state.cardId },
+        data: { settings: JSON.stringify({ config: { streaming_mode: true } }), sequence: state.sequence },
+      }));
+      assertFeishuApiOk(result, 'card.settings:reopen_stream');
+    } catch (error) {
+      // 重新打开失败时按飞书原生语义退回整卡刷新，并保留错误日志便于排查。
+      console.warn('[feishu-adapter] Streaming mode reopen failed; falling back to full card refresh:', {
+        streamKey, cardId: state.cardId, error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+    if (!stillActive()) return false;
+    state.streamingReopenCount = (state.streamingReopenCount || 0) + 1;
+    console.log('[feishu-adapter] Streaming mode reopened on the same card:', {
+      event: 'feishu.card.streaming_reopened', streamKey, cardId: state.cardId, reopenCount: state.streamingReopenCount,
+    });
+    return true;
   }
 
   private dispatchFeishuRequestInBackground<T>(
@@ -8199,7 +8256,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
 
     const receivedAt = Date.now();
-    if (isFeishuMessageRedelivery(msg.create_time, receivedAt)) {
+    const inboundDedupKey = `feishu-inbound:${this.channelType}:${msg.message_id}`;
+    const restartWindowDelivery = isFeishuMessageRedelivery(msg.create_time, receivedAt)
+      && isFeishuRestartWindowDelivery(msg.create_time, receivedAt, this.receiverStartedAt)
+      && !hasRecordedInboundMessage(inboundDedupKey);
+    if (restartWindowDelivery) {
+      console.warn('[feishu-adapter] Accepted late delivery from the Bridge restart window:', {
+        event: 'feishu.message.restart_window_accepted',
+        messageId: msg.message_id,
+        chatId,
+        createTime: msg.create_time,
+        ageMs: receivedAt - Number(msg.create_time),
+        receiverStartedAt: this.receiverStartedAt,
+      });
+    } else if (isFeishuMessageRedelivery(msg.create_time, receivedAt)) {
       const ageMs = receivedAt - Number(msg.create_time);
       console.warn('[feishu-adapter] Suppressed stale redelivered message:', {
         event: 'feishu.message.redelivery_suppressed',
@@ -8223,6 +8293,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!customerService) this.notifyRedeliveredInboundMessage(chatId, msg.message_id);
       return;
     }
+    // Persist inbound IDs so a later restart-window redelivery is never processed twice.
+    recordInboundMessage(inboundDedupKey);
 
     // Track last message ID per chat for typing indicator
     const commandText = this.stripMentionMarkers(msg.message_type === 'text' ? this.parseTextContent(msg.content)
@@ -9248,6 +9320,7 @@ export const _testOnly = {
   extractSelectStaticOptionValue,
   parseFeishuPostContent,
   isFeishuMessageRedelivery,
+  isFeishuRestartWindowDelivery,
   shouldBypassProxy,
   withHttpProxyOptions,
 };

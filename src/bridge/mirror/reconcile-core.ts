@@ -12,6 +12,70 @@ import {
   type MirrorFileSnapshot,
 } from './subscription-state.js';
 
+/** Bridge 启动时首次恢复 Codex 记录只读文件尾部的初始窗口；不够覆盖时按 4 倍扩大，最终退回全量读取。 */
+export const INITIAL_MIRROR_RECOVERY_TAIL_BYTES = 1 * 1024 * 1024;
+
+/**
+ * Bridge 重启后的首次恢复（订阅刚建立，尚未读过文件）避免同步读完上百 MB 的 Codex JSONL 卡住事件循环。
+ * 记录签名只由行内容决定，与读取起点无关，因此尾部窗口满足以下条件时与全量读取结果一致：
+ * - 包含最近一次 task_started（恢复运行中轮次与健康状态）；
+ * - 已持久化游标时包含游标的最后一条签名（据此定位未投递记录）；
+ * - 无游标时最早记录不晚于已投递水位 lastDeliveredAt（重启期间新增的轮次不会漏投）。
+ * 不满足则把窗口扩大 4 倍，直至退回全量读取。
+ */
+function readInitialRecoveryDelta(
+  subscription: BridgeMirrorSubscription,
+  snapshot: MirrorFileSnapshot,
+  source: MirrorJsonlSource,
+) {
+  const filePath = subscription.filePath!;
+  const readFrom = (offset: number) => source.readDelta(filePath, offset, snapshot.size, '', null, [], subscription.threadId);
+  const cursor = subscription.cursor;
+  const tailEligible = subscription.fileIdentity === null
+    && subscription.fileOffset === 0
+    && source.runtime === 'codex'
+    && source.readMode !== 'snapshot'
+    && source.readModeForPath?.(filePath) !== 'snapshot'
+    && (!cursor.initialized || Boolean(cursor.lastEventSignature));
+  if (!tailEligible || snapshot.size <= INITIAL_MIRROR_RECOVERY_TAIL_BYTES) return readFrom(0);
+  for (let tailBytes = INITIAL_MIRROR_RECOVERY_TAIL_BYTES; tailBytes < snapshot.size; tailBytes *= 4) {
+    const offset = alignedLineStart(filePath, snapshot.size - tailBytes, snapshot.size);
+    if (offset >= snapshot.size) continue;
+    const delta = readFrom(offset);
+    if (tailCoversRecovery(delta.records, subscription)) return delta;
+  }
+  return readFrom(0);
+}
+
+function tailCoversRecovery(records: BridgeMirrorRecord[], subscription: BridgeMirrorSubscription): boolean {
+  if (!records.some((record) => record.type === 'task_started')) return false;
+  const cursor = subscription.cursor;
+  if (cursor.initialized) return records.some((record) => record.signature === cursor.lastEventSignature);
+  if (!subscription.lastDeliveredAt) return true;
+  const earliest = records.find((record) => Boolean(record.timestamp))?.timestamp;
+  return Boolean(earliest && earliest <= subscription.lastDeliveredAt);
+}
+
+/** 返回 position 之后第一个完整行的起始偏移，保证从行边界开始解析。 */
+function alignedLineStart(filePath: string, position: number, size: number): number {
+  if (position <= 0) return 0;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    let cursor = position - 1;
+    while (cursor < size) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, cursor);
+      if (read <= 0) break;
+      const newline = buffer.subarray(0, read).indexOf(0x0a);
+      if (newline >= 0) return cursor + newline + 1;
+      cursor += read;
+    }
+    return size;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function statMirrorFile(filePath: string): MirrorFileSnapshot | null {
   try {
     const stat = fs.statSync(filePath);
@@ -84,15 +148,7 @@ export function readMirrorDeliverableRecords(
 
   if (requiresFullRecover) {
     const previousCursor = subscription.cursor;
-    const fullDelta = source.readDelta(
-      subscription.filePath!,
-      0,
-      snapshot.size,
-      '',
-      null,
-      [],
-      subscription.threadId,
-    );
+    const fullDelta = readInitialRecoveryDelta(subscription, snapshot, source);
     notificationRecoveryRecords = fullDelta.records;
     // A Cursor writer can expose an empty file between truncate and rewrite.
     // Preserve the last observed identity instead of turning the next snapshot

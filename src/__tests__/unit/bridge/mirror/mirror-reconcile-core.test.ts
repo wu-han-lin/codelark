@@ -1,4 +1,9 @@
 import { describe, it } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createCodexMirrorJsonlSource } from '../../../../runtime/codex/session-index/mirror-source.js';
+import { reconcileBridgeMirrorCursor } from '../../../../bridge/mirror/cursor.js';
 import assert from 'node:assert/strict';
 import { parseCursorTranscriptRecords } from '../../../../runtime/cursor/session-index.js';
 import { consumeMirrorRecords } from '../../../../bridge/mirror/turns.js';
@@ -8,6 +13,7 @@ import { createMirrorSubscription } from '../../../../bridge/mirror/subscription
 import {
   isMirrorSnapshotUnchanged,
   markMirrorSnapshotMissing,
+  INITIAL_MIRROR_RECOVERY_TAIL_BYTES,
   readMirrorDeliverableRecords,
   refreshMirrorSubscriptionSource,
 } from '../../../../bridge/mirror/reconcile-core.js';
@@ -42,6 +48,48 @@ describe('mirror-reconcile-core', () => {
     assert.deepEqual(read().records, []);
     subscription = createMirrorSubscription({ ...options, lastDeliveredAt: '2026-11-20T06:02:00.000Z', readPosition: mirrorReadPosition(subscription) });
     assert.deepEqual(read().records, [], 'restart must not replay the answer');
+  });
+  it('recovers a large Codex rollout from its tail after restart with the same deliverables as a full read', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mirror-tail-'));
+    const file = path.join(dir, 'rollout.jsonl');
+    const ts = (i: number) => new Date(Date.UTC(2026, 11, 25, 0, 0, 0) + i * 1000).toISOString();
+    const lines: string[] = [JSON.stringify({ timestamp: ts(0), type: 'session_meta', payload: { id: 'thread-tail', cwd: dir } })];
+    const filler = 'x'.repeat(4000);
+    let i = 1;
+    // Old completed turns well beyond the initial tail window.
+    while (Buffer.byteLength(lines.join('\n')) < INITIAL_MIRROR_RECOVERY_TAIL_BYTES * 2) {
+      lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'task_started', turn_id: `old-${i}` } }));
+      lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'agent_message', message: `旧回答 ${i} ${filler}` } }));
+      lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'task_complete', last_agent_message: `旧回答 ${i}` } }));
+    }
+    // The current running turn: already delivered up to its first answer before the restart.
+    lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'task_started', turn_id: 'live' } }));
+    lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'agent_message', message: '重启前已投递' } }));
+    lines.push(JSON.stringify({ timestamp: ts(i++), type: 'event_msg', payload: { type: 'agent_message', message: '重启期间新增' } }));
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    try {
+      const source = createCodexMirrorJsonlSource();
+      const stat = fs.statSync(file);
+      const snapshot = { size: stat.size, mtimeMs: stat.mtimeMs, identity: `${stat.dev}:${stat.ino}` };
+      const full = source.readDelta(file, 0, stat.size, '', null, [], 'thread-tail');
+      const delivered = full.records.findLast((record) => record.content === '重启前已投递')!;
+      const cursor = { initialized: true, lastEventSignature: delivered.signature, lastEventTimestamp: delivered.timestamp, lastEventCount: full.records.length - 1 };
+      const expected = reconcileBridgeMirrorCursor(cursor as any, full.records).deliverableRecords;
+      const offsets: number[] = [];
+      const spied = { ...source, readDelta: (...args: Parameters<typeof source.readDelta>) => { offsets.push(args[1]); return source.readDelta(...args); } };
+      const subscription = createMirrorSubscription({ bindingId: 'b', sessionId: 's', channelType: 'feishu-default', chatId: 'c',
+        threadId: 'thread-tail', filePath: file, lastDeliveredAt: delivered.timestamp || null,
+        readPosition: { threadId: 'thread-tail', ...cursor } as any });
+      const result = readMirrorDeliverableRecords(subscription, snapshot, spied);
+      assert.deepEqual(result.records.map((r) => r.signature), expected.map((r) => r.signature));
+      assert.ok(result.records.some((r) => r.content === '重启期间新增'));
+      assert.equal(subscription.activeMirrorTurnId, full.nextTurnId);
+      assert.equal(offsets.length, 1, 'the initial tail window must suffice');
+      assert.ok(offsets[0]! > 0 && offsets[0]! >= stat.size - INITIAL_MIRROR_RECOVERY_TAIL_BYTES, 'must not read the whole file');
+      assert.equal(subscription.fileOffset, stat.size);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
   it('refreshes the mirror source path and resets read state only when the file changes', () => {
     const subscription = createMirrorSubscription({

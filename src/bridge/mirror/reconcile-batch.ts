@@ -101,11 +101,14 @@ export async function runMirrorReconcileBatch(deps: MirrorReconcileBatchDeps): P
       }
     };
 
+    const yieldMacrotask = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
     const workers = Array.from({ length: concurrency }, async () => {
       while (true) {
         const index = nextIndex;
         nextIndex += 1;
         if (index >= subscriptions.length) return;
+        // 每次对账前让出事件循环，避免大量同步读盘连续饿死飞书 WebSocket 与 HTTP 回调。
+        if (index > 0) await yieldMacrotask();
         const subscription = subscriptions[index]!;
         stage = `subscription:${subscription.bindingId}`;
         await reconcileOne(subscription);

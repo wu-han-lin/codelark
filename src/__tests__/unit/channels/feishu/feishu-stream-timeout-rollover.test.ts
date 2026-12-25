@@ -715,6 +715,10 @@ for (const code of [200850, 300309]) {
     let creates = 0, expired = false, staticUpdates = 0;
     const writes: string[] = [];
     api.card.create = async () => ({ data: { card_id: `card-${++creates}` } });
+    // Same-card reopen is rejected here, so the card must fall back to ordinary updates.
+    api.card.settings = async (payload: any) => JSON.parse(payload.data.settings)?.config?.streaming_mode === true
+      ? { code: 300309, msg: 'streaming mode is closed' }
+      : {};
     api.cardElement.content = async () => {
       expired = true;
       return { code, msg: code === 200850 ? 'card streaming timeout' : 'streaming mode is closed' };
@@ -750,3 +754,36 @@ for (const code of [200850, 300309]) {
     } finally { f.cleanup(); }
   });
 }
+
+it('reopens streaming mode on the same card after the 600s timeout and resumes incremental updates', { timeout: 5_000 }, async () => {
+  const f = fixture();
+  const api = f.internal.restClient.cardkit.v1;
+  let creates = 0, expireNext = false;
+  const contents: string[] = [];
+  const settings: unknown[] = [];
+  const fullUpdates: any[] = [];
+  api.card.create = async () => ({ data: { card_id: `card-${++creates}` } });
+  api.card.settings = async (payload: any) => { settings.push(JSON.parse(payload.data.settings)); return {}; };
+  api.card.update = async (payload: any) => { fullUpdates.push(JSON.parse(payload.data.card.data)); return {}; };
+  api.cardElement.content = async (payload: any) => {
+    if (expireNext) {
+      expireNext = false;
+      return { code: 200850, msg: 'card streaming timeout' };
+    }
+    contents.push(String(payload.data.content));
+    return {};
+  };
+  try {
+    await f.internal.createStreamingCard(chat, undefined, stream);
+    f.adapter.onStreamText(chat, '第一段输出', stream);
+    await until(() => contents.some(text => text.includes('第一段输出')));
+    expireNext = true;
+    f.adapter.onStreamText(chat, '第一段输出\n\n第二段输出', stream);
+    await until(() => contents.some(text => text.includes('第二段输出')));
+    assert.deepEqual(settings, [{ config: { streaming_mode: true } }]);
+    assert.equal(f.state()?.streamingModeExpired, false);
+    assert.equal(f.state()?.streamingReopenCount, 1);
+    assert.ok(fullUpdates.every(card => card.config?.streaming_mode !== false), 'a reopened card must not downgrade to ordinary updates');
+    assert.equal(creates, 1);
+  } finally { f.cleanup(); }
+});

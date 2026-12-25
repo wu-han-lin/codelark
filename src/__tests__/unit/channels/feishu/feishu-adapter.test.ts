@@ -9,6 +9,7 @@ import { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import { createConfigService } from '../../../../configuration/service.js';
 import * as router from '../../../../bridge/session/channel-router.js';
 import { FeishuAdapter, _testOnly } from '../../../../channels/feishu/adapter.js';
+import { _testOnlyResetInboundMessageLedgerCache } from '../../../../storage/inbound-message-ledger.js';
 import { _testOnlyWaitForDeliveryQueuesForTests } from '../../../../channels/delivery/deliver.js';
 import {
   _testOnly as largeFileUploadTestOnly,
@@ -2119,6 +2120,8 @@ describe('feishu-adapter structured streaming regions', () => {
         },
       },
     };
+    // A long-running receiver: the message predates the restart window.
+    (adapter as any).receiverStartedAt = Date.now() - 60 * 60_000;
     const event = {
       sender: {
         sender_type: 'user',
@@ -2145,6 +2148,46 @@ describe('feishu-adapter structured streaming regions', () => {
     assert.match(notice, /5 分钟/);
     assert.match(notice, /不会.*模型/);
     assert.equal(await adapter.consumeOne(), null);
+  });
+
+  it('accepts a late Feishu delivery from the Bridge restart window exactly once', async () => {
+    initBridgeTestContext();
+    _testOnlyResetInboundMessageLedgerCache();
+    const replies: Array<Record<string, any>> = [];
+    const adapter = new FeishuAdapter({ id: 'feishu-default', provider: 'feishu', enabled: true, alias: '飞书', config: {} });
+    (adapter as any).restClient = { im: { message: { reply: async (payload: Record<string, any>) => {
+      replies.push(payload);
+      return { data: { message_id: 'redelivery-notice-2' } };
+    } } } };
+    const startedAt = Date.now() - 6 * 60_000;
+    (adapter as any).receiverStartedAt = startedAt;
+    const event = {
+      sender: { sender_type: 'user', sender_id: { open_id: 'user-1' } },
+      message: {
+        message_id: 'msg-restart-window-1', chat_id: 'oc_p2p_1', chat_type: 'p2p', message_type: 'text',
+        content: '{"text":"重启期间发的消息"}', create_time: String(startedAt + 30_000),
+      },
+    };
+    await (adapter as any).processIncomingEvent(event);
+    const inbound = await adapter.consumeOne();
+    assert.equal(inbound?.text, '重启期间发的消息');
+    assert.equal(replies.length, 0);
+
+    // A fresh receiver after another restart must not process the same message again.
+    _testOnlyResetInboundMessageLedgerCache();
+    (adapter as any).seenMessageIds.clear();
+    (adapter as any).receiverStartedAt = Date.now() - 60_000;
+    await (adapter as any).processIncomingEvent(event);
+    assert.equal(replies.length, 1);
+    assert.equal(await adapter.consumeOne(), null);
+  });
+
+  it('only accepts restart-window deliveries created near the receiver start and arriving soon after it', () => {
+    const startedAt = 1_800_000_000_000;
+    assert.equal(_testOnly.isFeishuRestartWindowDelivery(String(startedAt + 60_000), startedAt + 6 * 60_000, startedAt), true);
+    assert.equal(_testOnly.isFeishuRestartWindowDelivery(String(startedAt - 4 * 60_000), startedAt + 6 * 60_000, startedAt), true);
+    assert.equal(_testOnly.isFeishuRestartWindowDelivery(String(startedAt - 6 * 60_000), startedAt + 6 * 60_000, startedAt), false);
+    assert.equal(_testOnly.isFeishuRestartWindowDelivery(String(startedAt + 60_000), startedAt + 31 * 60_000, startedAt), false);
   });
 
   it('only classifies valid Feishu timestamps strictly older than five minutes as redeliveries', () => {

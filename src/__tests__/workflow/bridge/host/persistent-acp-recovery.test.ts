@@ -49,7 +49,8 @@ it('recovers a failed attachment once, preserves the native input, and leaves pe
   createConfigService({ migrate: false }).set({ kind: 'session', sessionId: session.id }, { runtime: { cursor: { provider: 'acp' } } });
   const address = { channelType: 'feishu', chatId: 'oc_acp_recovery' };
   store.upsertChannelChat({ ...address, bridgeSessionId: session.id });
-  registerAdapter(new RecordingAdapter());
+  const adapter = new RecordingAdapter();
+  registerAdapter(adapter);
   const state = (globalThis as any).__bridge_manager__;
   state.running = true;
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-reattach-story-'));
@@ -88,6 +89,12 @@ it('recovers a failed attachment once, preserves the native input, and leaves pe
   assert.equal(calls.length, 2, 'concurrent scans must not duplicate the active attachment');
   assert(calls.every(call => call.reattachAcpTurnId === turn.turnId));
   assert.equal(nativePrompts, 1, 'attachment never repeats the native prompt');
+  // An observed re-attached turn accepts native steer instead of queueing the input behind itself.
+  const steered: string[] = [];
+  manager.setCursorAcpSteerHandlerForTests(async (_sessionId: string, _text: string, messageId: string) => { steered.push(messageId); return true; });
+  await manager.handleMessageWithoutDeliveryWait(adapter, { address, text: '重连后追加', messageId: 'om_after_reattach', timestamp: Date.now() });
+  assert.deepEqual(steered, ['om_after_reattach']);
+  assert.equal(calls.length, 2, 'steer must not start another prompt');
   finishNative();
   await until(() => !host.getCachedSession(sessionKey)?.activeTurnId);
   attached.enqueue(sseEvent('result', { outcome: 'completed' })); attached.close();
