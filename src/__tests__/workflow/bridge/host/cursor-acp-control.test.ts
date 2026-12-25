@@ -234,6 +234,14 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   class SteerAdapter extends RecordingAdapter {
     reactionEvents: Array<{ id: string; emoji: string }> = [];
     removedReactions: Array<{ id: string; reactionId: string; emoji?: string }> = [];
+    acceptedInputs: Array<{ chatId: string; messageId: string; text?: string }> = [];
+    streamInputs: Array<{ chatId: string; messageId: string; streamKey?: string }> = [];
+    override onInputAccepted(chatId: string, messageId: string, metadata?: { userPrompt?: { text?: string } | null }) {
+      this.acceptedInputs.push({ chatId, messageId, text: metadata?.userPrompt?.text });
+    }
+    override onStreamInput(chatId: string, messageId: string, streamKey?: string) {
+      this.streamInputs.push({ chatId, messageId, streamKey });
+    }
     async addMessageReaction(id: string, emoji: string) {
       this.reactionEvents.push({ id, emoji });
       return `${id}:${emoji}`;
@@ -267,11 +275,12 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   await until(() => calls.length === 1);
   await until(() => adapter.reactionEvents.some((e) => e.id === 'om_turn1' && e.emoji === 'Get'));
 
-  // 2. Native steer succeeds -> Get immediately (already sent, never Typing)
+  // 2. Native steer succeeds -> Get immediately (already sent, never Typing) and opens a fresh card boundary
   steerAvailable = true;
   await manager.handleMessageWithoutDeliveryWait(adapter, msg('直接 steer 第一条', 'om_steer_1'));
   assert.deepEqual(steeredIds, ['om_steer_1']);
   assert.deepEqual(adapter.reactionEvents.filter((e) => e.id === 'om_steer_1'), [{ id: 'om_steer_1', emoji: 'Get' }]);
+  assert.ok(adapter.acceptedInputs.some((entry) => entry.messageId === 'om_steer_1' && entry.text === '直接 steer 第一条'));
   assert.equal(calls.length, 1);
 
   // 3. Temporary steer unavailability -> message enters queue and gets Typing (waiting)

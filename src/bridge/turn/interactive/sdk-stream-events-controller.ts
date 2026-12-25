@@ -66,6 +66,23 @@ export interface InteractiveSdkStreamEventsController {
   pushFinalCardText(text: string): void;
 }
 
+export const SCHEDULE_WAIT_STATUS_NOTE = '等待后台定时任务触发…';
+
+function isScheduleWaitTool(toolName: string): boolean {
+  return /^(?:run\s+)?schedule$/iu.test(toolName.trim());
+}
+
+function isThinkingStatusNote(note: string | null | undefined): boolean {
+  return Boolean(note && /正在思考/u.test(note));
+}
+
+function hasRunningScheduleTool(streamState: StreamState): boolean {
+  for (const tool of streamState.toolCalls.values()) {
+    if (tool.status === 'running' && isScheduleWaitTool(tool.name)) return true;
+  }
+  return false;
+}
+
 export function createInteractiveSdkStreamEventsController(
   params: CreateInteractiveSdkStreamEventsControllerParams,
 ): InteractiveSdkStreamEventsController {
@@ -105,6 +122,14 @@ export function createInteractiveSdkStreamEventsController(
       if (!isCurrentTask()) return;
       if (fullText.trim()) {
         markContentResponse();
+        // 模型开始输出正文时清除残留的「正在思考…」；若同时挂着后台定时任务则切回定时等待提示。
+        if (isThinkingStatusNote(params.streamState.statusNote)) {
+          updateStreamStatusNote(
+            params.streamState,
+            hasRunningScheduleTool(params.streamState) ? SCHEDULE_WAIT_STATUS_NOTE : null,
+            params.nowMs(),
+          );
+        }
       }
       params.recordHealthProgress(params.sessionId, 'text');
       params.previewOnPartialText?.(fullText);
@@ -122,6 +147,15 @@ export function createInteractiveSdkStreamEventsController(
         status,
         detail,
       ));
+      if (isScheduleWaitTool(toolName)) {
+        if (status === 'running') {
+          updateStreamStatusNote(params.streamState, SCHEDULE_WAIT_STATUS_NOTE, params.nowMs());
+        } else if (params.streamState.statusNote === SCHEDULE_WAIT_STATUS_NOTE && !hasRunningScheduleTool(params.streamState)) {
+          updateStreamStatusNote(params.streamState, null, params.nowMs());
+        }
+      } else if (status === 'running' && isThinkingStatusNote(params.streamState.statusNote)) {
+        updateStreamStatusNote(params.streamState, null, params.nowMs());
+      }
       if (params.streamUi.hasStreamingCards) {
         params.streamFeedback.pushTools(Array.from(params.streamState.toolCalls.values()));
         params.streamFeedback.pushHistory(params.streamState.historyItems);

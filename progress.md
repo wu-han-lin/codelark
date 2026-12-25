@@ -1,5 +1,11 @@
 # 开发进度
 
+## ACP 中途插话新开回复卡与清除残留「正在思考…」（2026-12-25）
+
+- **中途插话在下方新开回复卡**：在 `InteractiveTaskState` 新增 `onSteerInputAccepted`，当 `manager.ts` 的 ACP `steerHandler`（含排队排空 steer）送入追问后，自动向 `streamState` 写入带 `inputMessageId` 的用户边界项，调用 `adapter.onInputAccepted` + `adapter.onStreamInput` 冻结上方旧卡并在用户新消息下方开启新流式卡片、继承会话头与「停止」按钮，同时登记完成通知与 card checkpoint。
+- **清除残留「正在思考…」并识别后台定时等待**：`sdk-stream-events-controller.ts` 在模型输出正文或执行普通工具时清除残留的「正在思考…」提示；检测到 `schedule` / `Run schedule` 工具处于 `running` 时，底部状态明确显示 `等待后台定时任务触发…`，且 `stream-state.ts` 不会因长等待将其误判为超时卡住。
+- **验证**：`tsc --noEmit`、`npm run build` 及 5 组核心测试套件 86/86 全通过。
+
 ## 修复 Antigravity (agy) ACP 中途追问导致空卡提前 DONE 与回复丢失（2026-12-25）
 
 - **根因**：`agy acp` 在第一条 `session/prompt` 运行中收到第二条并发 `session/prompt` 时，会立即在 ~15ms 内以 `end_turn` 返回第一条 RPC，并将真实执行与最终回答移交给第二条 RPC。此前 `AcpUnifiedProvider.steer()` 通过原始 `host.sessionRpc` 绕过 `acp-host` 轮次管理发第二条 prompt，导致第一条返回时 `acp-host` 立刻判定本轮结束、发空卡 `DONE` 并丢弃后续全部输出。

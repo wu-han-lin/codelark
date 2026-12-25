@@ -32,6 +32,7 @@ import {
 import {
   createStreamState,
   formatStreamRuntimeStatus,
+  updateStreamStatusNote,
 } from '../stream-state.js';
 import { applyUnifiedTurnHistoryUserText } from '../unified-turn-state.js';
 import {
@@ -193,6 +194,8 @@ export interface InteractiveTaskState {
     finalText?: string,
   ): Promise<boolean>;
   forceStop?(detail?: string): Promise<boolean>;
+  /** 活跃 ACP 轮次收到中途并发插话时，冻结上方旧卡并在用户新消息下方开启新回复卡。 */
+  onSteerInputAccepted?(msg: InboundMessage): void;
 }
 
 export type ForwardPermissionRequest = (
@@ -755,6 +758,35 @@ export async function runInteractiveMessage(
     const normalizedPrompt = (promptText || '').trim();
     if (!normalizedPrompt) return;
     taskState.mirrorSuppressionId = deps.beginMirrorSuppression(binding.bridgeSessionId, promptText || '');
+  };
+
+  taskState.onSteerInputAccepted = (steeredMsg) => {
+    const steeredId = humanInputMessageId(steeredMsg);
+    if (!steeredId) return;
+    if (steeredMsg.address.userId) {
+      recordCompletionInput(binding.bridgeSessionId, steeredId, steeredMsg.address.userId);
+    }
+    const steeredDisplay = formatUserPromptForDisplay(
+      steeredMsg.text.trim() || DEFAULT_ATTACHMENT_PROMPT,
+      steeredMsg.contextText,
+    );
+    // 先记录新输入边界并清空上一轮的等待提示，再将流式卡片切换到用户新消息下方的新卡。
+    applyUnifiedTurnHistoryUserText(streamState, withInputReceipt(steeredDisplay, steeredMsg), steeredMsg.contextText);
+    updateStreamStatusNote(streamState, null, nowMs());
+    adapter.onInputAccepted?.(msg.address.chatId, steeredId, {
+      concise,
+      userPrompt: { messageId: steeredId, text: steeredDisplay },
+    });
+    if (useInteractiveStreamUi) {
+      adapter.onStreamInput?.(msg.address.chatId, steeredId, streamKey);
+      const stopCallbackData = deps.buildStopCallbackData?.(binding.bridgeSessionId);
+      if (stopCallbackData) {
+        streamUi.feedback.pushActions([[{ text: '停止', callbackData: stopCallbackData, type: 'danger' }]]);
+      }
+      streamUi.feedback.pushHistory(streamState.historyItems);
+      streamUi.pushRunningStatus();
+      void syncHostedCardCheckpoint(true);
+    }
   };
 
   taskState.forceStop = async (detail = '任务已收到停止请求。') => {

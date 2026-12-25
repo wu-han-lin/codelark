@@ -155,4 +155,10 @@ describe('stream-state', () => {
       `当前步骤：思考\n当前思考：${'甲'.repeat(600)}...\n${formatFooterClockTime(10_000)} · 已运行 10s`,
     );
   });
+
+  it('keeps schedule wait status instead of marking long timer waits as stale', () => {
+    const rendered = formatStreamRuntimeStatus(65 * 60_000, 45 * 60_000, '等待后台定时任务触发…');
+    assert.match(rendered, /当前步骤：等待后台定时任务触发…/);
+    assert.doesNotMatch(rendered, /长时间未收到新的执行记录/);
+  });
 });

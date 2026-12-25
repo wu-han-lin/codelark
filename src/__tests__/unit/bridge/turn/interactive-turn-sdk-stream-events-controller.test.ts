@@ -76,10 +76,11 @@ function makeHarness(options: {
     lastResponseAt: null,
     lastContentResponseAt: null,
   };
+  const streamState = createStreamState(now);
   const controller = createInteractiveSdkStreamEventsController({
     sessionId: 'session-1',
     taskId: 'task-1',
-    streamState: createStreamState(now),
+    streamState,
     taskState,
     streamUi,
     streamFeedback,
@@ -104,6 +105,7 @@ function makeHarness(options: {
 
   return {
     controller,
+    streamState,
     taskState,
     streamTexts,
     toolEvents,
@@ -266,5 +268,34 @@ describe('interactive-turn sdk-stream-events-controller', () => {
         rawOutput: '/tmp/project',
       },
     }]);
+  });
+
+  it('clears stale thinking note on text or normal tool activity and tracks schedule wait status', () => {
+    const harness = makeHarness();
+    harness.controller.onStatusNote('Antigravity (agy) 正在思考…', 1005);
+    assert.equal(harness.streamState.statusNote, 'Antigravity (agy) 正在思考…');
+
+    // Text output clears stale thinking status when no schedule timer is running.
+    harness.controller.onPartialText('这是第一段正文回复');
+    assert.equal(harness.streamState.statusNote, null);
+
+    // Starting a schedule tool switches statusNote to waiting for timer.
+    harness.controller.onToolEvent('sched-1', 'Run schedule', 'running', { input: { DurationSeconds: 4200 } });
+    assert.equal(harness.streamState.statusNote, '等待后台定时任务触发…');
+
+    // A later thought + text while schedule is still running restores schedule wait instead of leaving "正在思考…".
+    harness.controller.onStatusNote('Antigravity (agy) 正在思考…', 1015);
+    assert.equal(harness.streamState.statusNote, 'Antigravity (agy) 正在思考…');
+    harness.controller.onPartialText('这是第一段正文回复\n已挂设 70 分钟后自动复查。');
+    assert.equal(harness.streamState.statusNote, '等待后台定时任务触发…');
+
+    // Completing the schedule tool clears the schedule wait status.
+    harness.controller.onToolEvent('sched-1', 'Run schedule', 'complete', { output: 'Timer fired' });
+    assert.equal(harness.streamState.statusNote, null);
+
+    // A normal tool also clears stale thinking status.
+    harness.controller.onStatusNote('Antigravity (agy) 正在思考…', 1020);
+    harness.controller.onToolEvent('cmd-1', 'Bash', 'running', { input: { command: 'ls' } });
+    assert.equal(harness.streamState.statusNote, null);
   });
 });

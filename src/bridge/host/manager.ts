@@ -3219,6 +3219,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
             try {
               if (await steerHandler(sessionId, queuedPrompt, queued.messageId)) {
                 pending.messages.shift();
+                INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.onSteerInputAccepted?.(queued);
                 addInboundGetReaction(adapter, queued, 'runtime_input_accepted');
                 if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
                 continue;
@@ -3243,6 +3244,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
         try {
           const prompt = buildCursorAcpSteerPrompt(session, msg);
           if (await steerHandler(sessionId, prompt, msg.messageId)) {
+            INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.onSteerInputAccepted?.(msg);
             addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
             if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
             return;
