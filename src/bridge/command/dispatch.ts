@@ -26,6 +26,10 @@ import {
 } from './diagnostics.js';
 import { handleStopCommand } from './control.js';
 import { handleForkSessionCommand } from '../session/command-use-cases/fork-session.js';
+import {
+  extractRuntimeResumeHandoffArgs,
+  handleHandoffSessionCommand,
+} from '../session/command-use-cases/handoff-session.js';
 import { buildHelpCommandResponse } from './help.js';
 import {
   buildStartCommandResponse,
@@ -899,6 +903,29 @@ export async function handleBridgeCommand(
       break;
     }
 
+    case '/handoff': {
+      const result = await handleHandoffSessionCommand({
+        adapter,
+        msg,
+        args,
+        commandBinding,
+        store,
+        deps,
+        markdown: responseParseMode === 'Markdown',
+      });
+      response = result.response;
+      responseAddress = result.responseAddress || msg.address;
+      responseRichCard = result.richCard;
+      afterDelivery = result.afterDelivery;
+      postDeliveryUserMessages = (result.postDeliveryUserMessages || []).map((postDeliveryUserMessage) => ({
+        address: postDeliveryUserMessage.address,
+        text: postDeliveryUserMessage.text,
+        messageId: postDeliveryUserMessage.messageId,
+        timestamp: Date.now(),
+      }));
+      break;
+    }
+
     case '/new-form':
       response = '创建群聊会话：如果没有看到表单，请直接发送 `/new <名称> <目录>`。';
       responseRichCard = buildNewSessionFormCard(getWorkspaceRoot());
@@ -1132,15 +1159,38 @@ export async function handleBridgeCommand(
     }
 
     case '/runtime': {
-      response = handleRuntimeCommand({
-        richCard: card => { responseRichCard = card; },
-        msg,
-        args,
-        currentBinding,
-        store,
-        deps,
-        markdown: responseParseMode === 'Markdown',
-      });
+      const handoffArgs = extractRuntimeResumeHandoffArgs(args);
+      if (handoffArgs !== null) {
+        const result = await handleHandoffSessionCommand({
+          adapter,
+          msg,
+          args: handoffArgs,
+          commandBinding,
+          store,
+          deps,
+          markdown: responseParseMode === 'Markdown',
+        });
+        response = result.response;
+        responseAddress = result.responseAddress || msg.address;
+        responseRichCard = result.richCard;
+        afterDelivery = result.afterDelivery;
+        postDeliveryUserMessages = (result.postDeliveryUserMessages || []).map((postDeliveryUserMessage) => ({
+          address: postDeliveryUserMessage.address,
+          text: postDeliveryUserMessage.text,
+          messageId: postDeliveryUserMessage.messageId,
+          timestamp: Date.now(),
+        }));
+      } else {
+        response = handleRuntimeCommand({
+          richCard: card => { responseRichCard = card; },
+          msg,
+          args,
+          currentBinding,
+          store,
+          deps,
+          markdown: responseParseMode === 'Markdown',
+        });
+      }
       break;
     }
 
