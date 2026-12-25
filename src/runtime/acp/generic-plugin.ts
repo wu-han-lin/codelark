@@ -183,7 +183,7 @@ export class GenericAcpPlugin implements AcpRuntimePlugin {
       appliedEffort = targetEffort;
     }
 
-    const requestedMode = params.acpMode?.trim();
+    const requestedMode = params.acpMode?.trim() || (approvalPolicy === 'auto_allow' ? 'yolo' : undefined);
     let appliedModeId: string | undefined;
     if (requestedMode) {
       const lowered = requestedMode.toLowerCase();

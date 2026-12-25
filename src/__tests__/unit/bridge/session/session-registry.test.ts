@@ -225,7 +225,7 @@ describe('SessionRegistryService', () => {
       provider: 'acp',
       transport: 'desktop',
       model: undefined,
-      force: false,
+      force: true,
     });
     assert.equal(resolveCursorInvocationModel(null, materialized, { resuming: true }), undefined);
   });

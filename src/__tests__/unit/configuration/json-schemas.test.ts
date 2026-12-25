@@ -114,16 +114,21 @@ describe('published JSON schemas', () => {
 
     const defaults = parse(fs.readFileSync(path.join(rootDir, 'src', 'configuration', 'defaults.toml'), 'utf-8')) as any;
     assert.equal(defaults.schema_version, 2);
+    assert.equal(defaults.runtime.codex.yolo_mode, 'on');
     assert.equal(defaults.runtime.codex.skip_git_repo_check, true);
+    assert.equal(defaults.runtime.claude.yolo_mode, 'on');
     assert.equal(defaults.runtime.claude.idle_timeout_minutes, 0);
     assert.equal(defaults.runtime.kimi.provider, 'tmux');
     assert.equal(defaults.runtime.kimi.thinking_mode, 'default');
+    assert.equal(defaults.runtime.cursor.force, true);
     assert.equal(defaults.runtime.cursor.reasoning_effort, '');
     assert.equal(defaults.runtime.zcode.provider, 'tmux');
-    assert.equal(defaults.runtime.zcode.mode, 'build');
+    assert.equal(defaults.runtime.zcode.mode, 'yolo');
     assert.equal(defaults.runtime.doubao.provider, 'acp');
-    assert.equal(defaults.runtime.doubao.mode, 'normal');
+    assert.equal(defaults.runtime.doubao.mode, 'yolo');
     assert.equal(defaults.runtime.doubao.reasoning_effort, '');
+    assert.equal(defaults.runtime.agy.mode, 'yolo');
+    assert.equal(defaults.runtime.acp.mode, '');
     assert.equal(defaults.channels[0].config.stream_status_check_interval_seconds, 5);
     assert.equal(fs.existsSync(path.join(schemasDir, 'config.v1.schema.json')), false);
   });

@@ -3145,7 +3145,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
         document.getElementById('acpFormArgs').value = Array.isArray(agent && agent.args) ? agent.args.join(' ') : '';
         document.getElementById('acpFormCwd').value = (agent && agent.cwd) || '';
         document.getElementById('acpFormDescription').value = (agent && agent.description) || '';
-        document.getElementById('acpFormApprovalPolicy').value = (agent && agent.approvalPolicy) || 'prompt';
+        document.getElementById('acpFormApprovalPolicy').value = (agent && agent.approvalPolicy) || 'auto_allow';
         document.getElementById('acpFormSteerStrategy').value = (agent && agent.steerStrategy) || 'queue';
         document.getElementById('acpFormTimeoutMs').value = String((agent && agent.requestTimeoutMs) || 120000);
         document.getElementById('acpFormAuthMethodId').value = (agent && agent.authenticateMethodId) || '';
@@ -3168,7 +3168,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
           env: parseAcpEnvLines(document.getElementById('acpFormEnv').value),
           stdinPipe: document.getElementById('acpFormStdinPipe').checked,
           requestTimeoutMs: Number(document.getElementById('acpFormTimeoutMs').value || '120000') || 120000,
-          approvalPolicy: document.getElementById('acpFormApprovalPolicy').value || 'prompt',
+          approvalPolicy: document.getElementById('acpFormApprovalPolicy').value || 'auto_allow',
           steerStrategy: document.getElementById('acpFormSteerStrategy').value || 'queue',
           authenticateMethodId: document.getElementById('acpFormAuthMethodId').value.trim() || undefined,
           probeOnSave: Boolean(probeOnSave),
@@ -3240,7 +3240,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
       }
 
       document.getElementById('acpNewAgentBtn').addEventListener('click', () => {
-        fillAcpAgentForm({ enabled: true, approvalPolicy: 'prompt', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
+        fillAcpAgentForm({ enabled: true, approvalPolicy: 'auto_allow', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
         document.getElementById('acpFormId').focus();
       });
 
@@ -3268,7 +3268,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
           command: preset.command,
           args: preset.args || [],
           stdinPipe: Boolean(preset.stdinPipe),
-          approvalPolicy: preset.approvalPolicy || 'prompt',
+          approvalPolicy: preset.approvalPolicy || 'auto_allow',
           steerStrategy: preset.steerStrategy || 'queue',
           requestTimeoutMs: 120000,
           env: preset.env || {},
@@ -3364,7 +3364,7 @@ export function uiClientScript(runtimeStatusSource: string): string {
           if (state.acpAgents.length > 0) {
             fillAcpAgentForm(state.acpAgents[0], false);
           } else {
-            fillAcpAgentForm({ enabled: true, approvalPolicy: 'prompt', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
+            fillAcpAgentForm({ enabled: true, approvalPolicy: 'auto_allow', steerStrategy: 'queue', requestTimeoutMs: 120000 }, true);
           }
           showMessage('acpAgentMessage', 'success', '已删除框架「' + id + '」。');
         } catch (error) {

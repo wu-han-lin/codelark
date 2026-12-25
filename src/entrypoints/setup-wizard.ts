@@ -262,7 +262,7 @@ export function buildSetupConfig(
         ...current.runtime.agy,
         ...(runtimeConfig.agy || {}),
         model: runtimeConfig.agy?.model ?? current.runtime.agy?.model ?? '',
-        mode: runtimeConfig.agy?.mode ?? current.runtime.agy?.mode ?? 'normal',
+        mode: runtimeConfig.agy?.mode ?? current.runtime.agy?.mode ?? 'yolo',
         reasoningEffort: runtimeConfig.agy?.reasoningEffort ?? current.runtime.agy?.reasoningEffort ?? '',
         provider: 'acp',
       },

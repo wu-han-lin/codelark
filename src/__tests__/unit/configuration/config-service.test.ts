@@ -110,7 +110,7 @@ describe('ConfigService v2 foundation', () => {
 
       const service = createConfigService({ codelarkHome: home, env: {} });
 
-      assert.equal(service.get('runtime.claude.yoloMode'), 'off');
+      assert.equal(service.get('runtime.claude.yoloMode'), 'on');
       assert.equal(fs.existsSync(path.join(home, 'config.toml')), true);
       assert.doesNotMatch(fs.readFileSync(path.join(home, 'config.toml'), 'utf-8'), /permission_mode/);
       assert.equal(service.migrationResult?.applied[0]?.id, 'v1');

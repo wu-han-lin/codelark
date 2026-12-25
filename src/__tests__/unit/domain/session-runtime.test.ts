@@ -7,17 +7,25 @@ import path from 'node:path';
 import {
   getHistoryMessageLimit,
   getWorkspaceRoot,
+  resolveAcpRuntimeConfig,
+  resolveAgyRuntimeConfig,
   resolveClaudeRuntimeConfig,
   resolveCodexInvocationModel,
+  resolveCursorRuntimeConfig,
+  resolveDoubaoRuntimeConfig,
   resolveKimiRuntimeConfig,
   resolveDisplayedModel,
   resolveEffectiveCodexProvider,
   resolveEffectiveNetworkAccess,
   resolveEffectiveReasoningEffort,
+  resolveEffectiveRuntimeMode,
   resolveEffectiveRuntimeProvider,
   resolveEffectiveSandboxMode,
   resolveSessionRuntimeConfig,
+  resolveZcodeRuntimeConfig,
 } from '../../../bridge/session/support.js';
+import { listBuiltinAcpPresets } from '../../../runtime/acp/registry.js';
+import { buildKimiArgs } from '../../../runtime/kimi/tmux-provider.js';
 import { CODELARK_HOME } from '../../../configuration/paths.js';
 import {
   getSessionActiveRuntime,
@@ -143,7 +151,7 @@ model = "claude-global"
       assert.equal(resolved.provider, 'sdk');
       assert.equal(resolved.executable, 'ccr');
       assert.equal(resolved.model, 'claude-global');
-      assert.equal(resolved.permissionMode, 'default');
+      assert.equal(resolved.permissionMode, 'bypassPermissions');
       assert.equal(resolved.reasoningEffort, 'medium');
     } finally {
       if (previousToml === null) fs.rmSync(configTomlPath, { force: true });
@@ -267,9 +275,9 @@ model = "kimi-global"
     const resolved = resolveSessionRuntimeConfig(null, session);
 
     assert.equal(resolved.model, '');
-    assert.equal(resolved.mode, 'normal');
+    assert.equal(resolved.mode, 'yolo');
     assert.equal(resolved.codexProvider, 'tmux');
-    assert.equal(resolved.sandboxMode, 'workspace-write');
+    assert.equal(resolved.sandboxMode, 'danger-full-access');
     assert.equal(resolved.networkAccessEnabled, true);
     assert.equal(resolved.reasoningEffort, 'medium');
     assert.equal(resolved.skipGitRepoCheck, true);
@@ -381,7 +389,7 @@ require_mention = false
       assert.equal(getWorkspaceRoot(), process.env.HOME);
       assert.equal(codex.model, '');
       assert.equal(codex.codexProvider, 'tmux');
-      assert.equal(codex.sandboxMode, 'workspace-write');
+      assert.equal(codex.sandboxMode, 'danger-full-access');
       assert.equal(codex.networkAccessEnabled, true);
       assert.equal(codex.reasoningEffort, 'medium');
       assert.equal(claude.executable, 'claude');
@@ -401,6 +409,7 @@ require_mention = false
 [runtime.codex]
 model = "channel-codex"
 provider = "pty"
+yolo_mode = "off"
 sandbox_mode = "read-only"
 network_access = false
 reasoning_effort = "high"
@@ -545,6 +554,45 @@ yolo_mode = "on"
         },
       },
     });
+  });
+
+  it('defaults every agent harness to yolo mode when no overrides exist', () => {
+    initBridgeTestContext({ settings: new Map() });
+
+    const codexSession = { id: 'default-yolo-codex', runtime: { activeRuntime: 'codex' } } as BridgeSession;
+    const codex = resolveSessionRuntimeConfig(null, codexSession);
+    assert.equal(codex.mode, 'yolo');
+    assert.equal(codex.sandboxMode, 'danger-full-access');
+    assert.equal(resolveEffectiveRuntimeMode(null, codexSession), 'yolo');
+
+    const claudeSession = { id: 'default-yolo-claude', runtime: { activeRuntime: 'claude' } } as BridgeSession;
+    assert.equal(resolveClaudeRuntimeConfig(claudeSession).permissionMode, 'bypassPermissions');
+    assert.equal(resolveEffectiveRuntimeMode(null, claudeSession), 'yolo');
+
+    assert.ok(buildKimiArgs({ prompt: 'hi', sessionId: 'default-yolo-kimi' }).includes('-y'));
+
+    const cursorSession = { id: 'default-yolo-cursor', runtime: { activeRuntime: 'cursor' } } as BridgeSession;
+    assert.equal(resolveCursorRuntimeConfig(cursorSession).force, true);
+    assert.equal(resolveEffectiveRuntimeMode(null, cursorSession), 'yolo');
+
+    const zcodeSession = { id: 'default-yolo-zcode', runtime: { activeRuntime: 'zcode' } } as BridgeSession;
+    assert.equal(resolveZcodeRuntimeConfig(zcodeSession).mode, 'yolo');
+    assert.equal(resolveEffectiveRuntimeMode(null, zcodeSession), 'yolo');
+
+    const doubaoSession = { id: 'default-yolo-doubao', runtime: { activeRuntime: 'doubao' } } as BridgeSession;
+    assert.equal(resolveDoubaoRuntimeConfig(doubaoSession).mode, 'yolo');
+    assert.equal(resolveEffectiveRuntimeMode(null, doubaoSession), 'yolo');
+
+    const agySession = { id: 'default-yolo-agy', runtime: { activeRuntime: 'agy' } } as BridgeSession;
+    assert.equal(resolveAgyRuntimeConfig(agySession).mode, 'yolo');
+    assert.equal(resolveEffectiveRuntimeMode(null, agySession), 'yolo');
+
+    const acpSession = { id: 'default-yolo-acp', runtime: { activeRuntime: 'acp', acp: { agentId: 'custom' } } } as BridgeSession;
+    assert.equal(resolveAcpRuntimeConfig(acpSession).mode, undefined);
+    assert.equal(resolveEffectiveRuntimeMode(null, acpSession), 'yolo');
+    for (const preset of listBuiltinAcpPresets()) {
+      assert.equal(preset.approvalPolicy, 'auto_allow', `preset ${preset.id} should default to auto_allow`);
+    }
   });
 
 });

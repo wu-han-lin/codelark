@@ -321,6 +321,7 @@ describe('UiSessionApplication', () => {
         runtime: {
           claude: {
             model: 'initial-sonnet',
+            yoloMode: 'off',
             reasoningEffort: 'medium',
           },
         },

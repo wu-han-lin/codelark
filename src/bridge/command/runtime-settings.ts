@@ -119,7 +119,7 @@ export {
   resolveLocalCodexThreadId,
 } from './runtime-session.js';
 
-const MODE_OPTIONS_TEXT = '可选：`normal`（普通执行，默认） `yolo`（YOLO模式：允许 agent 无需审批绕过沙箱）。';
+const MODE_OPTIONS_TEXT = '可选：`yolo`（YOLO模式，默认：允许 agent 无需审批绕过沙箱） `normal`（普通执行）。';
 const RUNTIME_OPTIONS_TEXT = '可选：`codex`（OpenAI Codex，默认） `claude`（Claude Code） `kimi`（Kimi Code） `cursor`（Cursor Agent） `zcode`（ZCode） `doubao`（Doubao CLI） `agy`（Google Antigravity），以及通过 `/acp` 注册的自定义 ACP 框架 ID。`/provider` 选择使用何种方式运行 agent，不切换 runtime。';
 const REASONING_OPTIONS_TEXT = '可选：`1=minimal` `2=low` `3=medium` `4=high` `5=xhigh` `6=max` `7=ultra`；`m=max`，`u=ultra`。';
 const CLAUDE_REASONING_OPTIONS_TEXT = '可选：`1=low` `2=medium` `3=high` `4=xhigh` `5=max`；`m` 等同于 `max`，`minimal` 会映射为 Claude Code `low`。';
@@ -846,7 +846,7 @@ export function handleModeCommand(options: {
   if (activeRuntime === 'acp') {
     const acpConfig = resolveAcpRuntimeConfig(session, binding);
     const agent = acpConfig.agentId ? getRegisteredAcpAgent(acpConfig.agentId) : undefined;
-    const current = acpConfig.mode || (agent?.approvalPolicy === 'auto_allow' ? 'yolo' : 'normal');
+    const current = acpConfig.mode || (agent?.approvalPolicy === 'prompt' ? 'normal' : 'yolo');
     if (!options.args) {
       return buildCommandFields(
         '当前 ACP 模式',

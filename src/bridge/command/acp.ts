@@ -210,7 +210,7 @@ export function buildAcpFormCard(options?: {
   const defaultCommand = existing?.command || preset?.command || '';
   const defaultArgs = (existing?.args || preset?.args || []).join(' ');
   const defaultEnv = existing ? formatMaskedEnvLines(existing) : '';
-  const defaultApproval = existing?.approvalPolicy || preset?.approvalPolicy || 'prompt';
+  const defaultApproval = existing?.approvalPolicy || preset?.approvalPolicy || 'auto_allow';
   const defaultSteer = existing?.steerStrategy || preset?.steerStrategy || 'queue';
   const defaultStdinPipe = (existing?.stdinPipe ?? preset?.stdinPipe) ? 'on' : 'off';
 
@@ -480,7 +480,7 @@ export async function handleAcpCommand(options: {
     const name = String(form.acp_name || '').trim() || id;
     const command = String(form.acp_command || '').trim();
     const argsRaw = String(form.acp_args || '').trim();
-    const approvalPolicy = String(form.acp_approval || '').trim() === 'auto_allow' ? 'auto_allow' : 'prompt';
+    const approvalPolicy = String(form.acp_approval || '').trim() === 'prompt' ? 'prompt' : 'auto_allow';
     const steerStrategy = String(form.acp_steer || '').trim() === 'concurrent_prompt' ? 'concurrent_prompt' : 'queue';
     const stdinPipe = String(form.acp_stdin_pipe || '').trim() === 'on';
     const envRaw = String(form.acp_env || '').trim();
@@ -594,7 +594,7 @@ export async function handleAcpCommand(options: {
         name: preset?.name || id,
         command: command!,
         args: cmdArgs,
-        approvalPolicy: approvalPolicy ?? preset?.approvalPolicy ?? 'prompt',
+        approvalPolicy: approvalPolicy ?? preset?.approvalPolicy ?? 'auto_allow',
         steerStrategy: steerStrategy ?? preset?.steerStrategy ?? 'queue',
         stdinPipe: stdinPipe ?? preset?.stdinPipe,
         hostProfile: preset?.hostProfile,

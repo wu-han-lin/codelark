@@ -33,7 +33,7 @@ it('persists Claude replies under polluted parent/server environments and auto-u
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.mkdirSync(cwd);
   const onboarding = JSON.stringify({ numStartups: 1, theme: 'dark', hasCompletedOnboarding: true,
-    lastOnboardingVersion: '2.1.175', projects: { [cwd]: { hasTrustDialogAccepted: true } } });
+    bypassPermissionsModeAccepted: true, lastOnboardingVersion: '2.1.175', projects: { [cwd]: { hasTrustDialogAccepted: true } } });
   fs.writeFileSync(path.join(home, '.claude.json'), onboarding);
   fs.writeFileSync(path.join(home, '.claude/.claude.json'), onboarding);
   const answer = 'PERSISTENT_UPGRADE_REPLY';

@@ -65,6 +65,7 @@ import {
   resolveDoubaoRuntimeConfig,
   resolveAgyRuntimeConfig,
   resolveAcpRuntimeConfig,
+  resolveEffectiveRuntimeMode,
 } from '../session/support.js';
 import type { RuntimeAgent } from '../../domain/session.js';
 import {
@@ -205,11 +206,12 @@ function currentRuntimeFields(
   }
   if (runtime === 'acp') {
     const acpConfig = resolveAcpRuntimeConfig(session, binding);
+    const acpEffectiveMode = acpConfig.mode || resolveEffectiveRuntimeMode(binding, session);
     return [
       [currentRuntimeFieldLabel('acp', 'acpAgentId'), acpConfig.agentId || '-'],
       [currentRuntimeFieldLabel('acp', 'acpDefaultModel'), acpConfig.model || session.runtime?.acp?.model || 'default'],
       [currentRuntimeFieldLabel('acp', 'acpProvider'), acpConfig.provider],
-      [currentRuntimeFieldLabel('acp', 'acpMode'), acpConfig.mode || 'default'],
+      [currentRuntimeFieldLabel('acp', 'acpMode'), acpEffectiveMode],
       [currentRuntimeFieldLabel('acp', 'acpReasoningEffort'), acpConfig.reasoningEffort || 'default'],
     ];
   }

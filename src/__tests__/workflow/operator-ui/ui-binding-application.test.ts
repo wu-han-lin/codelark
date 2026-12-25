@@ -110,7 +110,7 @@ describe('UiBindingApplication', () => {
       assert.equal(updated.currentRuntime, 'claude');
       assert.equal(updated.currentRuntimeThreadId, sessionId);
       assert.equal(updated.currentClaudeCwd, cwd);
-      assert.equal(updated.mode, 'normal');
+      assert.equal(updated.mode, 'yolo');
       assert.equal(updated.executionProvider, 'tmux');
       assert.equal(updated.model, 'claude-binding-model');
       assert.equal(getSessionWorkingDirectory(claudeSession), cwd);

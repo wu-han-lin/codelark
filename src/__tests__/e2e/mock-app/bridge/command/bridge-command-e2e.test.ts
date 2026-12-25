@@ -2493,7 +2493,7 @@ provider = "sdk"
       assert.equal(getSessionWorkingDirectory(newClaudeSession), newWorkDir);
       assert.equal(getSessionClaudeProviderToml(newClaudeBinding.bridgeSessionId), 'tmux');
       assert.equal(getSessionTmuxAutoEnterToml(newClaudeBinding.bridgeSessionId), true);
-      assert.match(adapter.sent.at(-1)?.text || '', /Runtime.*claude|模式.*normal/s);
+      assert.match(adapter.sent.at(-1)?.text || '', /Runtime.*claude|模式.*yolo/s);
       assert.match(adapter.sent.at(-1)?.text || '', /Provider.*tmux/s);
 
       await _testOnly.handleMessage(adapter, inboundMessage(address, '/runtime codex', 'incoming-clear-runtime-codex'));
@@ -2513,6 +2513,7 @@ schema_version = 2
 
 [runtime.codex]
 model = "test-model"
+yolo_mode = "off"
 `);
     const store = initBridgeTestContext({
       dynamicSettings: true,

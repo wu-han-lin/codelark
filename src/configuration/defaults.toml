@@ -18,7 +18,7 @@ ui_access_token = ""
 
 [runtime.codex]
 model = ""
-yolo_mode = "off"
+yolo_mode = "on"
 provider = "tmux"
 skip_git_repo_check = true
 sandbox_mode = "workspace-write"
@@ -27,7 +27,7 @@ reasoning_effort = "medium"
 
 [runtime.claude]
 model = ""
-yolo_mode = "off"
+yolo_mode = "on"
 provider = "tmux"
 executable = "claude"
 reasoning_effort = "medium"
@@ -41,24 +41,24 @@ thinking_mode = "default"
 [runtime.cursor]
 model = "gpt-5.3-codex"
 provider = "acp"
-force = false
+force = true
 reasoning_effort = ""
 
 [runtime.zcode]
 model = ""
 provider = "tmux"
-mode = "build"
+mode = "yolo"
 
 [runtime.doubao]
 model = ""
 provider = "acp"
-mode = "normal"
+mode = "yolo"
 reasoning_effort = ""
 
 [runtime.agy]
 model = ""
 provider = "acp"
-mode = "normal"
+mode = "yolo"
 reasoning_effort = ""
 
 [runtime.acp]

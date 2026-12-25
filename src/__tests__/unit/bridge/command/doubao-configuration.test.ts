@@ -76,7 +76,7 @@ describe('Doubao runtime configuration, commands, operator UI, and setup wizard'
     const session = store.getSession(binding.bridgeSessionId)!;
     assert.equal(getSessionActiveRuntime(session), 'doubao');
     assert.equal(resolveEffectiveRuntimeProvider(session, binding).identity, 'doubao:acp');
-    assert.equal(resolveDoubaoRuntimeConfig(session, binding).mode, 'normal');
+    assert.equal(resolveDoubaoRuntimeConfig(session, binding).mode, 'yolo');
 
     const modePlan = handleModeCommand({ msg: msg('/mode plan'), args: 'plan', currentBinding: binding, store, markdown: true });
     assert.match(modePlan, /已更新 Doubao 模式/);

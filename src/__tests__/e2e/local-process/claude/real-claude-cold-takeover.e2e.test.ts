@@ -33,7 +33,7 @@ it('cold-takes over a real mature Claude without hints and retains its process f
   fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true });
   fs.mkdirSync(cwd);
   fs.writeFileSync(path.join(homeDir, '.claude.json'), JSON.stringify({
-    numStartups: 1, installMethod: 'npm', theme: 'dark', hasCompletedOnboarding: true,
+    numStartups: 1, installMethod: 'npm', theme: 'dark', hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     lastOnboardingVersion: '2.1.175', hasIdeOnboardingBeenShown: { vscode: true },
     projects: { [cwd]: { hasTrustDialogAccepted: true } },
   }));

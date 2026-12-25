@@ -356,7 +356,7 @@ export function resolveEffectiveRuntimeMode(
     const acpConfig = resolveAcpRuntimeConfig(session, binding);
     const agent = acpConfig.agentId ? getRegisteredAcpAgent(acpConfig.agentId) : undefined;
     if (acpConfig.mode === 'yolo' || acpConfig.mode === 'auto_allow') return 'yolo';
-    if (!acpConfig.mode && agent?.approvalPolicy === 'auto_allow') return 'yolo';
+    if (!acpConfig.mode && agent?.approvalPolicy !== 'prompt') return 'yolo';
     return 'normal';
   }
   return resolveEffectiveMode(binding, session);

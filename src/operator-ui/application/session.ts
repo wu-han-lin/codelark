@@ -606,7 +606,8 @@ function sanitizeSessionConfig(payload: Record<string, unknown>): BridgeSessionU
 
 function sessionConfigPayload(session: BridgeSession) {
   const activeRuntime = getSessionActiveRuntime(session) || 'codex';
-  const codexYoloMode = getSessionConfigTomlOverride<'off' | 'on' | 'yolo'>(session, 'runtime.codex.yoloMode');
+  const codexYoloMode = getSessionConfigTomlOverride<'off' | 'on' | 'yolo'>(session, 'runtime.codex.yoloMode')
+    ?? createConfigService({ migrate: false }).get<'off' | 'on' | 'yolo'>('runtime.codex.yoloMode');
   return {
     id: session.id,
     bridgeSessionId: session.id,
