@@ -32,6 +32,8 @@ import {
   type AcpTurnSnapshot,
   type AcpTurnStartParams,
   type AcpTurnStartResult,
+  type AcpTurnSteerParams,
+  type AcpTurnSteerResult,
   type AcpTurnStatus,
   type AcpTurnSubscribeParams,
   type AcpTurnSubscribeResult,
@@ -89,6 +91,8 @@ interface ManagedAcpTurn {
   subscribers: Set<net.Socket>;
   done: Promise<void>;
   resolveDone: () => void;
+  /** 正在等待返回的 session/prompt RPC 计数（并发 steer 会递增，仅归零时才结束本轮）。 */
+  inFlightPrompts: number;
   cancellation?: Promise<void>;
 }
 
@@ -321,7 +325,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
             bridgeSessionId: session.bridgeSessionId, nativeSessionId: session.nativeSessionId,
             status: 'running', startedAt: Date.now(), updatedAt: Date.now(), nextSeq: 1, acked: false,
             meta: { runtime: session.runtime, bridgeSessionId: session.bridgeSessionId, cwd: session.cwd },
-            events: [], pendingRequests: new Map(), subscribers: new Set(), done, resolveDone };
+            events: [], pendingRequests: new Map(), subscribers: new Set(), done, resolveDone, inFlightPrompts: 0 };
           turns.set(turnId, activeTurn);
           session.activeTurnId = turnId;
           session.state = 'running';
@@ -618,6 +622,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
       subscribers: new Set(),
       done,
       resolveDone,
+      inFlightPrompts: 0,
     };
 
     turns.set(turnId, turn);
@@ -625,13 +630,26 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
     session.state = 'running';
     broadcastSessionState(session);
 
-    const promptPromise = session.client.request<Record<string, unknown>>('session/prompt', {
+    attachTurnPromptPromise(session, turn, session.client.request<Record<string, unknown>>('session/prompt', {
       sessionId: session.nativeSessionId,
       prompt: params.prompt,
-    }, 0);
+    }, 0));
 
+    return { turn: turnSnapshot(turn) };
+  };
+
+  const attachTurnPromptPromise = (
+    session: ManagedAcpSession,
+    turn: ManagedAcpTurn,
+    promptPromise: Promise<Record<string, unknown>>,
+  ): void => {
+    turn.inFlightPrompts += 1;
     void promptPromise.then(
       (result) => {
+        turn.inFlightPrompts = Math.max(0, turn.inFlightPrompts - 1);
+        // 并发 steer（如 agy acp）发送新 session/prompt 时，旧 prompt 会立即返回 end_turn，
+        // 真正执行与最终输出已移交给最新 prompt；仅在所有挂起 prompt 都结束时才收尾本轮。
+        if (turn.inFlightPrompts > 0) return;
         const stopReason = typeof result?.stopReason === 'string' ? result.stopReason : 'end_turn';
         const status: 'completed' | 'aborted' | 'failed' = stopReason === 'cancelled'
           ? 'aborted'
@@ -644,6 +662,8 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         });
       },
       (error) => {
+        turn.inFlightPrompts = Math.max(0, turn.inFlightPrompts - 1);
+        if (turn.inFlightPrompts > 0) return;
         const message = error instanceof Error ? error.message : String(error);
         const wasCancelling = turn.status === 'cancelling';
         finishTurn(session, turn, wasCancelling ? 'aborted' : 'failed', {
@@ -651,8 +671,23 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         });
       },
     );
+  };
 
-    return { turn: turnSnapshot(turn) };
+  const steerTurn = async (params: AcpTurnSteerParams): Promise<AcpTurnSteerResult> => {
+    const session = sessions.get(params.sessionKey);
+    if (!session || !session.client?.connected || !session.nativeSessionId || !session.activeTurnId) {
+      return { steered: false };
+    }
+    const turn = turns.get(session.activeTurnId);
+    if (!turn || !['running', 'waiting_permission'].includes(turn.status)) {
+      return { steered: false };
+    }
+    // 同步递增 inFlightPrompts 后再等旧/新 prompt 返回，确保旧 prompt 立即 resolve 时不会提前收尾本轮。
+    attachTurnPromptPromise(session, turn, session.client.request<Record<string, unknown>>('session/prompt', {
+      sessionId: session.nativeSessionId,
+      prompt: params.prompt,
+    }, 0));
+    return { steered: true, turnId: turn.turnId };
   };
 
   const subscribeTurn = (params: AcpTurnSubscribeParams, socket: net.Socket): AcpTurnSubscribeResult => {
@@ -827,6 +862,8 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         return closeSession(String(p.sessionKey || ''));
       case 'turn/start':
         return startTurn(req.params as AcpTurnStartParams, socket);
+      case 'turn/steer':
+        return steerTurn(req.params as AcpTurnSteerParams);
       case 'turn/subscribe':
         return subscribeTurn(req.params as AcpTurnSubscribeParams, socket);
       case 'turn/unsubscribe': {
@@ -913,7 +950,7 @@ export async function startAcpHostServer(options: AcpHostServerOptions): Promise
         if (typeof req.id !== 'number' || typeof req.method !== 'string') continue;
         // Session loading and configuration are work even before turn/start.
         // Register synchronously so a concurrent shutdown cannot overtake them.
-        const operation = ['session/ensure', 'session/rpc', 'session/close', 'turn/start', 'turn/cancel'].includes(req.method);
+        const operation = ['session/ensure', 'session/rpc', 'session/close', 'turn/start', 'turn/steer', 'turn/cancel'].includes(req.method);
         if (operation) pendingOperations += 1;
         void handleRequest(req, socket).finally(() => {
           if (operation) pendingOperations -= 1;

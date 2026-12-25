@@ -63,6 +63,7 @@ interface DirectSession {
 interface DirectTurn {
   cancel(): Promise<void>;
   setApprovalPolicy(policy: AcpApprovalPolicy): void;
+  steer?(text: string): boolean;
   done: Promise<void>;
 }
 
@@ -238,13 +239,9 @@ export class AcpUnifiedProvider implements LLMProvider {
 
   async steer(sessionId: string, text: string, _messageId: string): Promise<boolean> {
     if (this.plugin.steerMode !== 'concurrent_prompt') return false;
-    const direct = this.direct.sessions.get(sessionId);
-    if (direct?.client?.connected && direct.nativeId && this.direct.turns.has(sessionId)) {
-      await direct.client.request('session/prompt', {
-        sessionId: direct.nativeId,
-        prompt: [{ type: 'text', text }],
-      }, 0);
-      return true;
+    const directTurn = this.direct.turns.get(sessionId);
+    if (directTurn?.steer) {
+      return directTurn.steer(text);
     }
     if (!this.shouldUseHost()) return false;
     const host = this.options.hostClient
@@ -256,14 +253,13 @@ export class AcpUnifiedProvider implements LLMProvider {
     if (!state?.nativeSessionId || !['running', 'waiting_permission'].includes(state.state)) {
       return false;
     }
-    // Note: Only concurrent_prompt-capable servers (like agy acp) support overlapping session/prompt.
-    void host.sessionRpc({
+    // 通过 acp-host 托管的 turn/steer 发起并发 session/prompt，避免旧 prompt 提前返回导致本轮误判结束、
+    // 丢失后续输出。若连接的是尚未升级的旧版 acp-host（不支持 turn/steer），回退返回 false 走排队。
+    const res = await host.steerTurn({
       sessionKey: key,
-      method: 'session/prompt',
-      params: { sessionId: state.nativeSessionId, prompt: [{ type: 'text', text }] },
-      timeoutMs: 0,
-    }).catch(() => {});
-    return true;
+      prompt: [{ type: 'text', text }],
+    }).catch(() => ({ steered: false }));
+    return res.steered === true;
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
@@ -803,7 +799,18 @@ export class AcpUnifiedProvider implements LLMProvider {
           interrupted = true;
           await cancelPrompt();
         };
-        directTurns.set(params.sessionId, { cancel, setApprovalPolicy, done });
+        const steerDirect = (text: string): boolean => {
+          if (!acceptingUpdates || interrupted || !session?.client?.connected || !session.nativeId) return false;
+          const next = session.client.request<Record<string, any>>('session/prompt', {
+            sessionId: session.nativeId,
+            prompt: [{ type: 'text', text }],
+          }, 0);
+          // 防止最新 prompt 在循环切换前提前 reject 触发未处理异常；主循环会重新 await 它。
+          void next.catch(() => {});
+          promptPromise = next;
+          return true;
+        };
+        directTurns.set(params.sessionId, { cancel, setApprovalPolicy, steer: steerDirect, done });
         const onAbort = () => { void cancel().catch(() => {}); };
         params.abortController?.signal.addEventListener('abort', onAbort, { once: true });
 
@@ -1047,7 +1054,19 @@ export class AcpUnifiedProvider implements LLMProvider {
           }, 0);
           markAccepted();
           if (params.abortController?.signal.aborted) onAbort();
-          const result = await promptPromise;
+          let result: Record<string, any> | undefined;
+          while (promptPromise) {
+            const awaited: Promise<Record<string, any>> = promptPromise;
+            try {
+              const currentResult = await awaited;
+              if (promptPromise === awaited) {
+                result = currentResult;
+                break;
+              }
+            } catch (err) {
+              if (promptPromise === awaited) throw err;
+            }
+          }
           acceptingUpdates = false;
           if (cancellation) await cancellation;
           const stopReason = interrupted

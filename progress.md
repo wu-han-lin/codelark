@@ -1,5 +1,11 @@
 # 开发进度
 
+## 修复 Antigravity (agy) ACP 中途追问导致空卡提前 DONE 与回复丢失（2026-12-25）
+
+- **根因**：`agy acp` 在第一条 `session/prompt` 运行中收到第二条并发 `session/prompt` 时，会立即在 ~15ms 内以 `end_turn` 返回第一条 RPC，并将真实执行与最终回答移交给第二条 RPC。此前 `AcpUnifiedProvider.steer()` 通过原始 `host.sessionRpc` 绕过 `acp-host` 轮次管理发第二条 prompt，导致第一条返回时 `acp-host` 立刻判定本轮结束、发空卡 `DONE` 并丢弃后续全部输出。
+- **修复**：在 `acp-host` 新增托管 RPC `turn/steer`，在 `ManagedAcpTurn` 上维护 `inFlightPrompts` 引用计数，仅在所有挂起 prompt 都返回后才调用 `finishTurn`；直连模式同步改为循环等待最新 `promptPromise`；对接尚未升级的旧版 `acp-host` 时自动回退返回 `false` 走排队，避免触发提前收尾。
+- **验证**：`tsc --noEmit`、`npm run build`、新增 `concurrent-prompt-steer.test.ts` 与 ACP 恢复回归 18/18 全通过；真实 `agy acp` + `acp-host` 端到端中途追问实测通过（`STEERED: true`，`ACTIVITY_500MS_AFTER_STEER: active`，`FINAL_TEXT: "ALPHA_111\nBETA_222"`，`RESULT_COUNT: 1`）。
+
 ## 修复长回复卡片卡顿、重启卡死 107 秒与排队消息丢失（2026-12-25）
 
 - **流式卡片 600 秒超时后自动续开**：收到飞书 `200850` / `300309` 时先通过 `card.settings` 原地重新开启 `streaming_mode: true`（上限 48 次），保持逐字增量更新；仅在续开失败或超限时退回普通整卡刷新。dev-debug 真实飞书 630 秒端到端实测通过（`200850` 后续开 `code=0`、继续增量更新 `code=0`、临时群已解散）。

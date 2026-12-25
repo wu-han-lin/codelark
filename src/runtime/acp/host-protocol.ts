@@ -189,6 +189,16 @@ export interface AcpTurnStartResult {
   turn: AcpTurnSnapshot;
 }
 
+export interface AcpTurnSteerParams {
+  sessionKey: string;
+  prompt: unknown[];
+}
+
+export interface AcpTurnSteerResult {
+  steered: boolean;
+  turnId?: string;
+}
+
 export interface AcpTurnSubscribeParams {
   turnId: string;
   afterSeq?: number;
