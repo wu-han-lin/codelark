@@ -1,5 +1,14 @@
 # 开发进度
 
+## /fork 选择目标 Runtime，与 /handoff --new 合并（2026-12-25）
+
+- `/fork` 无参数弹出 Runtime 选择卡；`/fork <runtime> [群名]`、`/fork -r <runtime> [群名] [--limit N] [-- 首条指令]` 直接执行。Codex → Codex 仍走原生 thread 分叉；其它组合（含非 Codex 同 Runtime）复用跨 Runtime 续接的历史提取 + 首轮注入。
+- `/handoff <target> --new` 改为调用同一实现，`/handoff` 选择卡的「新群」按钮改发 `/fork -r`。新群邀请原群非机器人成员（飞书 chatMembers，单次 ≤50，失败时明确提示仅邀请操作者），转发分叉锚点前 10 条消息（无卡片 checkpoint 时以 /fork 命令为锚点且不转发命令本身）；同一选择卡同一目标防重复建群。
+- `/runtime <target>` 新建空白会话且原会话有历史时，卡片提供「携带原会话上下文」（`/handoff <target> --from <原会话>`），复用刚建的空白会话承接，不留孤儿会话；`--from` 只接受本群记住的 Runtime 会话。
+- 验证：tsc、build 通过；新增 `fork-cross-runtime.test.ts` 8 项 + 原 fork/handoff 测试全绿。全量 2923 项中 6 项失败，其中 command-dispatch 4 项（`claudeDefaultModel` 字段、tmux 尖括号）在未改动基线上同样失败，agy 真实握手与 ui-service-routes 为环境/偶发，与本改动无关。
+- dev-debug 真实验收：真实飞书建群、成员读取（自动排除机器人）、历史定位与转发（3 条，不含 /fork 命令），真实 Antigravity 首轮答出注入的验证代号。dev-debug 已热更新（Bridge PID 113934 connected，UI 4783 HTTP 200）。验收脚本把群主设为用户导致机器人无法解散 2 个临时群，已修正脚本。
+- 本地提交 13c4a1d3，未 push/merge。
+
 ## Codex 启动及 Fork 修复（2026-11-17，已发布）
 
 - Codex TUI 新输入符 `»` 不再被误判为启动未就绪，同时兼容旧 `›`；提交前稳定等待、菜单识别和错误正文边界保持一致，登录和加载仍不会判为就绪。
