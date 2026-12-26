@@ -52,7 +52,6 @@ export interface CreateInteractiveSdkStreamEventsControllerParams {
   /** 定时等待封卡后收到新的模型活动时触发，用于开启新卡并恢复 [running]。 */
   onResumeFromScheduleWait?(): void;
   scheduleWaitSettleAfterTextMs?: number;
-  scheduleWaitSettleSilentMs?: number;
 }
 
 export interface InteractiveSdkStreamEventsController {
@@ -76,8 +75,7 @@ export interface InteractiveSdkStreamEventsController {
 }
 
 export const SCHEDULE_WAIT_STATUS_NOTE = '等待后台定时任务触发…';
-export const DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS = 4_000;
-export const DEFAULT_SCHEDULE_WAIT_SETTLE_SILENT_MS = 15_000;
+export const DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS = 6_000;
 
 function isScheduleWaitTool(toolName: string): boolean {
   return /^(?:run\s+)?schedule$/iu.test(toolName.trim());
@@ -107,7 +105,8 @@ export function createInteractiveSdkStreamEventsController(
   const isCurrentTask = () => params.isCurrentTask(params.sessionId, params.taskId);
   let scheduleSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduleSettled = false;
-  let textSeenSinceLatestSchedule = false;
+  /** 仅在最近一次工具调用之后已收到新的正文输出时才允许自动封卡，严禁把“调完工具正在思考”误封为空 DONE 卡。 */
+  let hasTrailingAssistantText = false;
   let latestPartialText = '';
   let disposed = false;
 
@@ -121,20 +120,20 @@ export function createInteractiveSdkStreamEventsController(
   const maybeResumeFromScheduleWait = () => {
     if (!scheduleSettled) return;
     scheduleSettled = false;
-    textSeenSinceLatestSchedule = false;
+    hasTrailingAssistantText = false;
     params.onResumeFromScheduleWait?.();
   };
 
   const rescheduleWaitSettlement = () => {
     clearScheduleSettleTimer();
     if (disposed || scheduleSettled || !params.onScheduleWaitSettled) return;
+    if (!hasTrailingAssistantText) return;
     if (!hasRunningScheduleTool(params.streamState) || hasRunningNonScheduleTool(params.streamState)) return;
-    const delayMs = textSeenSinceLatestSchedule
-      ? (params.scheduleWaitSettleAfterTextMs ?? DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS)
-      : (params.scheduleWaitSettleSilentMs ?? DEFAULT_SCHEDULE_WAIT_SETTLE_SILENT_MS);
+    const delayMs = params.scheduleWaitSettleAfterTextMs ?? DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS;
     scheduleSettleTimer = setTimeout(() => {
       scheduleSettleTimer = null;
       if (disposed || scheduleSettled || !isCurrentTask()) return;
+      if (!hasTrailingAssistantText) return;
       if (!hasRunningScheduleTool(params.streamState) || hasRunningNonScheduleTool(params.streamState)) return;
       scheduleSettled = true;
       params.onScheduleWaitSettled?.(latestPartialText);
@@ -176,9 +175,9 @@ export function createInteractiveSdkStreamEventsController(
       if (!isCurrentTask()) return;
       if (fullText.trim()) {
         maybeResumeFromScheduleWait();
-        latestPartialText = fullText;
-        if (hasRunningScheduleTool(params.streamState)) {
-          textSeenSinceLatestSchedule = true;
+        if (fullText !== latestPartialText) {
+          latestPartialText = fullText;
+          hasTrailingAssistantText = true;
         }
         markContentResponse();
         // 模型开始输出正文时清除残留的「正在思考…」；若同时挂着后台定时任务则切回定时等待提示。
@@ -204,6 +203,8 @@ export function createInteractiveSdkStreamEventsController(
       if (!isScheduleTool || status === 'running') {
         maybeResumeFromScheduleWait();
       }
+      // 任何工具开始或结束都重置“末尾已有正文”标志，防止模型调完工具正在思考时被提前封卡。
+      hasTrailingAssistantText = false;
       markActivity();
       params.recordHealthTool(params.sessionId, toolId, toolName, status);
       applyUnifiedTurnToolEvent(params.streamState, toolCallEventFromSdk(
@@ -214,7 +215,6 @@ export function createInteractiveSdkStreamEventsController(
       ));
       if (isScheduleTool) {
         if (status === 'running') {
-          textSeenSinceLatestSchedule = false;
           updateStreamStatusNote(params.streamState, SCHEDULE_WAIT_STATUS_NOTE, params.nowMs());
         } else if (params.streamState.statusNote === SCHEDULE_WAIT_STATUS_NOTE && !hasRunningScheduleTool(params.streamState)) {
           updateStreamStatusNote(params.streamState, null, params.nowMs());
@@ -307,7 +307,7 @@ export function createInteractiveSdkStreamEventsController(
     notifyExternalResume() {
       clearScheduleSettleTimer();
       scheduleSettled = false;
-      textSeenSinceLatestSchedule = false;
+      hasTrailingAssistantText = false;
     },
     dispose() {
       disposed = true;
