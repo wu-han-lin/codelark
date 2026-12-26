@@ -325,11 +325,34 @@ export class AcpUnifiedProvider implements LLMProvider {
     if (kind === 'tool_call') {
       const id = typeof update.toolCallId === 'string' ? update.toolCallId : '';
       if (!id) return;
+      const effectiveKind = typeof update.kind === 'string' ? update.kind : undefined;
       const name = mapAcpToolName(update, `${this.plugin.displayName} Tool`);
-      tools.set(id, { name, kind: typeof update.kind === 'string' ? update.kind : undefined, complete: false });
+      const status = typeof update.status === 'string' ? update.status : '';
+      const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled';
+      tools.set(id, { name, kind: effectiveKind, complete: isTerminal });
       const input = buildAcpInitialToolInput(update, cwd);
       const detail = buildAcpToolDetail(update, name, cwd);
       emit('tool_use', { id, name, input, ...(detail ? { detail } : {}) });
+      if (isTerminal) {
+        const patchInput = buildAcpCompletedPatchInput({ ...update, kind: effectiveKind }, effectiveKind, cwd);
+        if (patchInput) {
+          emit('tool_use', {
+            id,
+            name: 'apply_patch',
+            input: patchInput,
+            detail: buildAcpToolDetail({ ...update, kind: effectiveKind }, 'apply_patch', cwd),
+          });
+        }
+        const output = extractAcpToolOutput(update, name);
+        const completedDetail = buildAcpToolDetail({ ...update, kind: effectiveKind }, name, cwd, output);
+        emit('tool_result', {
+          tool_use_id: id,
+          tool_name: name,
+          output,
+          is_error: status !== 'completed',
+          ...(completedDetail ? { detail: completedDetail } : {}),
+        });
+      }
       return;
     }
 
@@ -344,7 +367,7 @@ export class AcpUnifiedProvider implements LLMProvider {
         emit('tool_use', { id, name, input: buildAcpInitialToolInput(update, cwd) });
       }
       const status = typeof update.status === 'string' ? update.status : '';
-      if (status === 'completed' || status === 'failed') {
+      if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled') {
         const entry = tools.get(id)!;
         entry.complete = true;
         const patchInput = buildAcpCompletedPatchInput({ ...update, kind: effectiveKind }, effectiveKind, cwd);
@@ -362,7 +385,7 @@ export class AcpUnifiedProvider implements LLMProvider {
           tool_use_id: id,
           tool_name: name,
           output,
-          is_error: status === 'failed',
+          is_error: status !== 'completed',
           ...(detail ? { detail } : {}),
         });
       }

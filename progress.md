@@ -1,5 +1,11 @@
 # 开发进度
 
+## 修复 ACP 后台任务/定时等待未封卡与按波次精准 @ 提醒（2026-12-26）
+
+- **瞬时完成工具不再假装 `running`**：`src/runtime/acp/unified-provider.ts` 处理 `tool_call` 时若事件本身已带终态 `status`（`completed` / `failed` / `cancelled`），立即同步发出 `tool_result` 并标记完成，避免 `agy acp` 的 `edit_file` 等工具永远卡在 `running`。
+- **统一支持所有 ACP 后台任务等待态自动封卡**：`sdk-stream-events-controller.ts` 在 ACP 轮次开启 `allowBackgroundToolWaitSettle`，无论后台挂着 `Run schedule`、后台 `run_command`（`Shell`）还是 `subagent`，只要最近一次工具调用与思考之后模型已输出新正文并静默 6 秒，就自动封卡标 `DONE`、停心跳并切回 `[done]`；同时在重新进入思考（`onStatusNote` 含「正在思考」或 `onThinkingNote`）时重置 `hasTrailingAssistantText`，防止发完引子后长时间思考被误封卡；后台任务/定时器结束事件本身不再触发空卡，待真实模型活动到来再开新卡。
+- **第一性原理 @ 提醒策略**：`runner.ts` 按波次维护 `waveHumanInputIds`：仅真人发消息开启或中途插话（steer）的波次完结时才向 `onTurnSettled` 传入对应真人消息 ID 触发 `@用户 已完成`；定时器/后台任务自动唤醒的巡检波次完结时传空 `inputMessageIds`，照常封卡标 `DONE`、群名切回 `[done]`，但不 `@用户` 打扰。
+
 ## 后台 `schedule` 定时等待自动封卡标 DONE 并触发 @ 提醒（2026-12-26）
 
 - **进入定时等待自动结卡**：`sdk-stream-events-controller.ts` 仅在最近一次工具调用之后已收到新的正文输出（`hasTrailingAssistantText`）且静默 6 秒、同时仅剩 `schedule` / `Run schedule` 处于 `running` 时触发 `onScheduleWaitSettled`；移除无正文的 15 秒自动结卡，彻底杜绝旧定时器在后台时模型调完工具思考期间被误封为空 `DONE` 卡。

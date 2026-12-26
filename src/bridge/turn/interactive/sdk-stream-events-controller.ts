@@ -47,10 +47,12 @@ export interface CreateInteractiveSdkStreamEventsControllerParams {
   recordHealthProgress(sessionId: string, type: 'text' | 'permission_wait' | 'reasoning', detail?: string, activityAtMs?: number): void;
   recordHealthTool(sessionId: string, toolId: string, toolName: string, status: 'running' | 'complete' | 'error'): void;
   previewOnPartialText?(fullText: string): void;
-  /** 检测到仅剩后台定时任务在等待且模型已静默时触发，用于封卡标 DONE 与发送完成提醒。 */
+  /** 检测到后台定时任务/后台异步任务保持会话开启且本波回复已静默收尾时触发，用于封卡标 DONE。 */
   onScheduleWaitSettled?(latestText: string): void;
-  /** 定时等待封卡后收到新的模型活动时触发，用于开启新卡并恢复 [running]。 */
-  onResumeFromScheduleWait?(): void;
+  /** 后台等待封卡后收到新的模型活动时触发，用于开启新卡并恢复 [running]。 */
+  onResumeFromScheduleWait?(wakeSource: 'schedule' | 'task'): void;
+  /** 是否允许任意运行中的后台工具（如 ACP 后台 Shell/subagent/schedule）在模型说完回复后触发波次封卡。 */
+  allowBackgroundToolWaitSettle?: boolean;
   scheduleWaitSettleAfterTextMs?: number;
 }
 
@@ -99,15 +101,35 @@ function hasRunningNonScheduleTool(streamState: StreamState): boolean {
   return false;
 }
 
+function hasAnyRunningTool(streamState: StreamState): boolean {
+  for (const tool of streamState.toolCalls.values()) {
+    if (tool.status === 'running') return true;
+  }
+  return false;
+}
+
+function hasBackgroundWaitCondition(
+  streamState: StreamState,
+  allowBackgroundToolWaitSettle: boolean,
+): boolean {
+  if (allowBackgroundToolWaitSettle) {
+    return hasAnyRunningTool(streamState);
+  }
+  return hasRunningScheduleTool(streamState) && !hasRunningNonScheduleTool(streamState);
+}
+
 export function createInteractiveSdkStreamEventsController(
   params: CreateInteractiveSdkStreamEventsControllerParams,
 ): InteractiveSdkStreamEventsController {
   const isCurrentTask = () => params.isCurrentTask(params.sessionId, params.taskId);
+  const allowBackgroundToolWaitSettle = params.allowBackgroundToolWaitSettle === true;
   let scheduleSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduleSettled = false;
-  /** 仅在最近一次工具调用之后已收到新的正文输出时才允许自动封卡，严禁把“调完工具正在思考”误封为空 DONE 卡。 */
+  /** 仅在最近一次工具调用与思考之后已收到新的正文输出时才允许自动封卡，严禁把“调完工具正在思考”误封为空 DONE 卡。 */
   let hasTrailingAssistantText = false;
   let latestPartialText = '';
+  let waveTextStartOffset = 0;
+  let pendingWakeSource: 'schedule' | 'task' = 'schedule';
   let disposed = false;
 
   const clearScheduleSettleTimer = () => {
@@ -121,22 +143,26 @@ export function createInteractiveSdkStreamEventsController(
     if (!scheduleSettled) return;
     scheduleSettled = false;
     hasTrailingAssistantText = false;
-    params.onResumeFromScheduleWait?.();
+    waveTextStartOffset = latestPartialText.length;
+    const source = pendingWakeSource;
+    pendingWakeSource = 'schedule';
+    params.onResumeFromScheduleWait?.(source);
   };
 
   const rescheduleWaitSettlement = () => {
     clearScheduleSettleTimer();
     if (disposed || scheduleSettled || !params.onScheduleWaitSettled) return;
     if (!hasTrailingAssistantText) return;
-    if (!hasRunningScheduleTool(params.streamState) || hasRunningNonScheduleTool(params.streamState)) return;
+    if (!hasBackgroundWaitCondition(params.streamState, allowBackgroundToolWaitSettle)) return;
     const delayMs = params.scheduleWaitSettleAfterTextMs ?? DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS;
     scheduleSettleTimer = setTimeout(() => {
       scheduleSettleTimer = null;
       if (disposed || scheduleSettled || !isCurrentTask()) return;
       if (!hasTrailingAssistantText) return;
-      if (!hasRunningScheduleTool(params.streamState) || hasRunningNonScheduleTool(params.streamState)) return;
+      if (!hasBackgroundWaitCondition(params.streamState, allowBackgroundToolWaitSettle)) return;
       scheduleSettled = true;
-      params.onScheduleWaitSettled?.(latestPartialText);
+      const waveText = latestPartialText.slice(waveTextStartOffset).trim() || latestPartialText;
+      params.onScheduleWaitSettled?.(waveText);
     }, delayMs);
     scheduleSettleTimer.unref?.();
   };
@@ -199,9 +225,11 @@ export function createInteractiveSdkStreamEventsController(
     onToolEvent(toolId, toolName, status, detail) {
       if (!isCurrentTask()) return;
       const isScheduleTool = isScheduleWaitTool(toolName);
-      // 定时器结束事件本身先不立刻开新卡，等模型真正开始思考/调工具/输出时再开新卡，避免取消定时产生空卡。
-      if (!isScheduleTool || status === 'running') {
+      // 后台任务或定时器的结束事件本身先不立刻开新卡，等模型真正开始思考/调工具/输出时再开新卡，避免结束或取消产生空卡。
+      if (status === 'running') {
         maybeResumeFromScheduleWait();
+      } else if (scheduleSettled) {
+        pendingWakeSource = isScheduleTool ? 'schedule' : 'task';
       }
       // 任何工具开始或结束都重置“末尾已有正文”标志，防止模型调完工具正在思考时被提前封卡。
       hasTrailingAssistantText = false;
@@ -243,6 +271,10 @@ export function createInteractiveSdkStreamEventsController(
       if (note && note.trim()) {
         maybeResumeFromScheduleWait();
       }
+      if (isThinkingStatusNote(note)) {
+        // 模型重新进入思考状态，重置“末尾已有正文”标志，防止发完引子后长时间思考被误封卡。
+        hasTrailingAssistantText = false;
+      }
       const now = params.nowMs();
       const observedAt = typeof activityAtMs === 'number' && Number.isFinite(activityAtMs)
         ? Math.min(now, activityAtMs) : now;
@@ -260,6 +292,7 @@ export function createInteractiveSdkStreamEventsController(
       const normalized = note.trim();
       if (!normalized) return;
       maybeResumeFromScheduleWait();
+      hasTrailingAssistantText = false;
       applyUnifiedTurnThinkingNote(params.streamState, normalized, params.nowMs());
       markActivity();
       pushRunningStatus();
@@ -308,6 +341,8 @@ export function createInteractiveSdkStreamEventsController(
       clearScheduleSettleTimer();
       scheduleSettled = false;
       hasTrailingAssistantText = false;
+      waveTextStartOffset = latestPartialText.length;
+      pendingWakeSource = 'schedule';
     },
     dispose() {
       disposed = true;

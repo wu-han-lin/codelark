@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createStreamState } from '../../../../bridge/turn/stream-state.js';
 import { createInteractiveStreamUiController } from '../../../../bridge/turn/interactive/stream-ui-controller.js';
 import { createInteractiveSdkStreamEventsController } from '../../../../bridge/turn/interactive/sdk-stream-events-controller.js';
+import { runInteractiveMessage, type InteractiveTaskState } from '../../../../bridge/turn/interactive/runner.js';
 import { RecordingAdapter } from '../../../helpers/bridge/test-bridge-utils.js';
 
 describe('schedule-wait wave settlement and resume', () => {
@@ -234,5 +235,260 @@ describe('schedule-wait wave settlement and resume', () => {
     assert.equal(endCount, 1);
     assert.equal(await streamUi.finalizeOnce('interrupted', '用户取消'), true);
     assert.equal(endCount, 1, 'already-settled schedule card must not be overwritten as interrupted');
+  });
+
+  it('settles ACP turns with background Shell tasks (with or without schedule) and guards against preamble-then-thinking', async () => {
+    const finalized: Array<{ status: string; text: string }> = [];
+    class CardAdapter extends RecordingAdapter {
+      override onStreamText() {}
+      override onStreamHistory() {}
+      override onStreamStatus() {}
+      override onStreamMetadata() {}
+      override onStreamActions() {}
+      override async onStreamEnd(_chatId: string, status: 'completed' | 'interrupted' | 'error', text: string) {
+        finalized.push({ status, text });
+        return true;
+      }
+    }
+
+    const streamState = createStreamState(1_000);
+    const taskState: any = {
+      id: 't-bg',
+      streamKey: 'sk-bg',
+      sessionId: 'sess-bg',
+      hasStreamingCards: true,
+      structuredStreamUiActive: false,
+      lastActivityAt: 1_000,
+      streamFinalized: false,
+      uiEnded: false,
+    };
+    const streamUi = createInteractiveStreamUiController({
+      adapter: new CardAdapter(),
+      channelType: 'feishu',
+      chatId: 'oc_bg',
+      streamKey: 'sk-bg',
+      sessionId: 'sess-bg',
+      streamState,
+      taskState,
+      statusTiming: { idleStartMs: 1_000, heartbeatMs: 60_000 },
+      nowMs: () => 2_000,
+      setIntervalFn: () => 1 as any,
+      clearIntervalFn: () => {},
+      ensureStarted: () => {},
+      isCurrentTask: () => true,
+      isAborted: () => false,
+      endPreview: () => {},
+      normalizeFinalText: (t) => t,
+    });
+
+    const settledTexts: string[] = [];
+    const wakeSources: Array<'schedule' | 'task'> = [];
+    const events = createInteractiveSdkStreamEventsController({
+      sessionId: 'sess-bg',
+      taskId: 't-bg',
+      streamState,
+      taskState,
+      streamUi,
+      streamFeedback: streamUi.feedback,
+      nowMs: () => 2_000,
+      isCurrentTask: () => true,
+      touchTask: () => {},
+      recordHealthProgress: () => {},
+      recordHealthTool: () => {},
+      allowBackgroundToolWaitSettle: true,
+      scheduleWaitSettleAfterTextMs: 30,
+      onScheduleWaitSettled: (text) => {
+        settledTexts.push(text);
+        void streamUi.settleScheduleWaitWave(text);
+      },
+      onResumeFromScheduleWait: (source) => {
+        wakeSources.push(source);
+        streamUi.resumeAfterScheduleWait();
+      },
+    });
+
+    try {
+      // 1. Background run_command (Shell) stays running (no schedule at all).
+      events.onToolEvent('bg-shell-1', 'Shell', 'running', { input: { command: 'python3 run.py' } });
+      // Preamble followed by thinking must NOT settle.
+      events.onPartialText('我先启动后台任务并检查状态。');
+      events.onStatusNote('Antigravity (agy) 正在思考…');
+      await delay(70);
+      assert.equal(settledTexts.length, 0, 're-entering thinking after preamble must prevent premature settlement');
+
+      // 2. Model writes final wrap-up reply while bg-shell-1 (and optionally schedule) remain running -> settles cleanly!
+      events.onPartialText('我先启动后台任务并检查状态。\n\n后台产线已启动，等它跑完再通知你。');
+      await delay(70);
+      assert.equal(settledTexts.length, 1);
+      assert.equal(streamUi.isScheduleWaitSettled(), true);
+      assert.equal(finalized.length, 1);
+
+      // 3. Background shell completion alone does not open an empty card; real model activity resumes with wakeSource='task'.
+      events.onToolEvent('bg-shell-1', 'Shell', 'complete', { output: 'exit 0' });
+      assert.equal(wakeSources.length, 0);
+      assert.equal(streamUi.isScheduleWaitSettled(), true);
+
+      events.onToolEvent('bg-shell-2', 'Shell', 'running', { input: { command: 'python3 run_next.py' } });
+      assert.deepEqual(wakeSources, ['task']);
+      assert.equal(streamUi.isScheduleWaitSettled(), false);
+
+      // 4. Second wave wraps up with both background Shell + Run schedule still running -> slices only wave-2 text and settles!
+      events.onToolEvent('sched-2', 'Run schedule', 'running', { input: { DurationSeconds: 1800 } });
+      events.onPartialText('我先启动后台任务并检查状态。\n\n后台产线已启动，等它跑完再通知你。\n\n第二波巡检完成。');
+      await delay(70);
+      assert.equal(settledTexts.length, 2);
+      assert.equal(settledTexts[1], '第二波巡检完成。');
+      assert.equal(finalized.length, 2);
+    } finally {
+      events.dispose();
+      streamUi.stopStatusUpdates();
+    }
+  });
+
+  it('mentions user only on human-initiated/steered waves, not on timer-wakeup waves', async () => {
+    const settledNotices: Array<{ streamKey: string; inputMessageIds: string[] }> = [];
+    const finalizedCards: Array<{ status: string; text: string }> = [];
+    class MockFeishuCardAdapter extends RecordingAdapter {
+      override readonly provider = 'feishu';
+      override onStreamText() {}
+      override onStreamHistory() {}
+      override onStreamStatus() {}
+      override onStreamMetadata() {}
+      override onStreamActions() {}
+      override onStreamInput() {}
+      override onInputAccepted() {}
+      override supportsStructuredStreamingUi() { return true; }
+      override async onStreamEnd(_chatId: string, status: 'completed' | 'interrupted' | 'error', text: string) {
+        finalizedCards.push({ status, text });
+        return true;
+      }
+    }
+
+    const adapter = new MockFeishuCardAdapter();
+    let activeTask: InteractiveTaskState | undefined;
+    let releaseTurn!: () => void;
+    let emitText: ((fullText: string) => void) | undefined;
+    let emitTool: ((id: string, name: string, status: 'running' | 'complete' | 'error') => void) | undefined;
+    const binding: any = {
+      id: 'bind-wave-mention',
+      channelType: 'feishu',
+      chatId: 'oc_wave_mention',
+      chatKind: 'group',
+      bridgeSessionId: 'sess-wave-mention',
+      workingDirectory: process.cwd(),
+      active: true,
+    };
+    const initialSession: any = {
+      id: 'sess-wave-mention',
+      title: 'TBS Test',
+      working_directory: process.cwd(),
+      runtime: {
+        activeRuntime: 'agy',
+        agy: { provider: 'acp', model: 'Gemini Neon' },
+      },
+    };
+    const msg: any = {
+      messageId: 'om_human_wave_0',
+      text: '帮我起一条后台产线并挂定时器',
+      timestamp: Date.now(),
+      address: {
+        channelType: 'feishu',
+        channelProvider: 'feishu',
+        chatId: 'oc_wave_mention',
+        chatKind: 'group',
+        userId: 'ou_test_user',
+      },
+    };
+
+    const runPromise = runInteractiveMessage(adapter, msg, msg.text, undefined, {
+      scheduleWaitSettleAfterTextMs: 30,
+      streamStatusHeartbeatMs: 60_000,
+      resolveInteractiveTurnEnvironment: () => ({
+        binding,
+        initialSession,
+        classification: { kind: 'im_sdk' as const, sessionId: 'sess-wave-mention', codexThreadAvailable: false, reason: 'runtime_agy' as const },
+        codexThreadId: undefined,
+        streamKey: 'input:oc_wave_mention:om_human_wave_0',
+      }),
+      resolveInteractiveTurnRuntimeSettings: () => ({
+        statusTiming: { idleStartMs: 1_000, heartbeatMs: 60_000 },
+        stream: { intervalMs: 500, minDeltaChars: 10, maxChars: 2000 },
+      }),
+      registerInteractiveTask: (task) => { activeTask = task; },
+      resetMirrorSessionForInteractiveRun: () => {},
+      isCurrentInteractiveTask: (_sid, tid) => activeTask?.id === tid,
+      touchInteractiveTask: () => {},
+      recordInteractiveHealthStart: () => {},
+      recordInteractiveHealthProgress: () => {},
+      recordInteractiveHealthTool: () => {},
+      recordInteractiveHealthEnd: () => {},
+      beginMirrorSuppression: () => 'sup-1',
+      abortMirrorSuppression: () => {},
+      settleMirrorSuppression: () => {},
+      releaseInteractiveTask: () => { activeTask = undefined; },
+      deliverResponse: async () => ({ ok: true }),
+      persistCodexThreadUpdate: () => {},
+      onTurnSettled: async (_binding, streamKey, _messageId, context) => {
+        settledNotices.push({ streamKey, inputMessageIds: context?.inputMessageIds || [] });
+      },
+      processMessageImpl: async (_b, _prompt, _onPerm, _abort, _files, onPartialText, onToolEvent) => {
+        emitText = onPartialText!;
+        emitTool = onToolEvent!;
+        await new Promise<void>((resolve) => { releaseTurn = resolve; });
+        return {
+          responseText: '最终答复',
+          outboundAttachments: [],
+          tokenUsage: null,
+          hasError: false,
+          errorMessage: '',
+          permissionRequests: [],
+          codexThreadId: null,
+        };
+      },
+    });
+
+    // Wait briefly for processMessageImpl to register callbacks.
+    await delay(30);
+    assert.ok(activeTask && emitText && emitTool);
+    const sendText = emitText;
+    const sendTool = emitTool;
+
+    // Wave 0: Human sent command -> starts background Shell + Run schedule -> outputs reply -> settles WITH om_human_wave_0!
+    sendTool('shell-bg-1', 'Shell', 'running');
+    sendTool('sched-1', 'Run schedule', 'running');
+    sendText('产线已启动，已设 30 分钟巡检。');
+    await delay(90);
+    assert.equal(settledNotices.length, 1);
+    assert.deepEqual(settledNotices[0]!.inputMessageIds, ['om_human_wave_0']);
+
+    // Wave 1: Timer fires automatically -> model runs check & sets next timer -> settles with EMPTY inputMessageIds (NO @mention)!
+    sendTool('sched-1', 'Run schedule', 'complete');
+    sendTool('check-cmd', 'Shell', 'running');
+    sendTool('check-cmd', 'Shell', 'complete');
+    sendTool('sched-2', 'Run schedule', 'running');
+    sendText('产线已启动，已设 30 分钟巡检。\n\n30 分钟巡检速报：一切正常。');
+    await delay(90);
+    assert.equal(settledNotices.length, 2);
+    assert.deepEqual(settledNotices[1]!.inputMessageIds, [], 'timer wakeup wave must NOT @mention user');
+
+    // Wave 2: User steers with a follow-up question -> model answers while background tasks still run -> settles WITH om_human_steer_2!
+    activeTask!.onSteerInputAccepted?.({
+      messageId: 'om_human_steer_2',
+      text: '现在进度多少？',
+      timestamp: Date.now(),
+      address: msg.address,
+    } as any);
+    sendText('产线已启动，已设 30 分钟巡检。\n\n30 分钟巡检速报：一切正常。\n\n当前进度 146/253。');
+    await delay(90);
+    assert.equal(settledNotices.length, 3);
+    assert.deepEqual(settledNotices[2]!.inputMessageIds, ['om_human_steer_2'], 'human steer wave MUST @mention user');
+
+    // Finish turn cleanly while already settled -> should NOT duplicate mention.
+    releaseTurn();
+    await runPromise;
+    await delay(40);
+    assert.equal(settledNotices.length, 4);
+    assert.deepEqual(settledNotices[3]!.inputMessageIds, []);
+    assert.equal(finalizedCards.length, 3);
   });
 });

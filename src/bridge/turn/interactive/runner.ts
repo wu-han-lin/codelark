@@ -265,6 +265,7 @@ export interface RunInteractiveMessageDeps {
   clearIntervalFn?(handle: unknown): void;
   streamStatusIdleDetectionStartMs?: number;
   streamStatusHeartbeatMs?: number;
+  scheduleWaitSettleAfterTextMs?: number;
   codexTerminalFinalizationTimeoutMs?: number;
   reattachAcpTurn?: {
     turnId: string;
@@ -637,6 +638,19 @@ export async function runInteractiveMessage(
     streamUi.pushMetadata(cardMetadata);
   }
   let scheduleWaveIndex = 0;
+  // 按波次记录尚未发送完成 @提醒 的真人输入消息 ID：
+  // 只有用户发消息开启或中途插话的波次完结时才 @用户；定时器/后台任务自动唤醒的波次完结时只封卡标 DONE、切 [done]，不 @用户。
+  const waveHumanInputIds = new Set<string>();
+  const settledWaveHumanInputIds = new Set<string>();
+  if (inputId && inputId === humanInputMessageId(msg)) {
+    waveHumanInputIds.add(inputId);
+  }
+  const collectCurrentWaveHumanInputIds = (): string[] => [
+    ...new Set([
+      ...waveHumanInputIds,
+      ...streamState.historyItems.flatMap((item) => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
+    ]),
+  ].filter((id) => !settledWaveHumanInputIds.has(id));
   const sdkStreamEvents = createInteractiveSdkStreamEventsController({
     sessionId: binding.bridgeSessionId,
     taskId,
@@ -651,9 +665,12 @@ export async function runInteractiveMessage(
     recordHealthTool: deps.recordInteractiveHealthTool,
     previewOnPartialText,
     ...(useInteractiveStreamUi && !isRuntimeMirrorTurn ? {
+      allowBackgroundToolWaitSettle: isAnyAcpTurn,
+      ...(deps.scheduleWaitSettleAfterTextMs !== undefined ? { scheduleWaitSettleAfterTextMs: deps.scheduleWaitSettleAfterTextMs } : {}),
       onScheduleWaitSettled: (latestText) => {
         const waveIndex = ++scheduleWaveIndex;
         const waveNoticeKey = `${streamKey}:schedule-wave:${waveIndex}`;
+        const waveInputIds = collectCurrentWaveHumanInputIds();
         void enqueueDelivery(adapter, msg.address, async () => {
           if (finalDeliveryCompletion) return { ok: true };
           const completionMessageId = (deps.onTurnCompleted || deps.onTurnSettled)
@@ -661,22 +678,26 @@ export async function runInteractiveMessage(
             : undefined;
           const settled = await streamUi.settleScheduleWaitWave(latestText);
           if (!settled) return { ok: true };
-          const context = {
-            inputMessageIds: [
-              ...(inputId && inputId === humanInputMessageId(msg) ? [inputId] : []),
-              ...streamState.historyItems.flatMap((item) => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
-            ],
-          };
+          for (const id of waveInputIds) {
+            waveHumanInputIds.delete(id);
+            settledWaveHumanInputIds.add(id);
+          }
+          const context = { inputMessageIds: waveInputIds };
           await deps.onTurnCompleted?.(binding, waveNoticeKey, completionMessageId, context);
           await deps.onTurnSettled?.(binding, waveNoticeKey, completionMessageId, context);
           return { ok: true };
         }, { queueClass: 'interactive' });
       },
-      onResumeFromScheduleWait: () => {
+      onResumeFromScheduleWait: (wakeSource) => {
         const wakeCardId = `schedule-wake-${++scheduleWaveIndex}-${nowMs()}`;
+        // 定时/后台任务自动唤醒的新波次不含真人输入，完结时只封卡切 [done] 不再 @用户。
+        waveHumanInputIds.clear();
         // 仅保留本次唤醒后的内容，避免重复渲染上面已封卡的旧汇报；historyTextSnapshot 保持不变以精确切出新文本增量。
         streamState.historyItems = [];
-        applyUnifiedTurnHistorySystemText(streamState, '⏰ 后台定时任务已触发，继续执行');
+        applyUnifiedTurnHistorySystemText(
+          streamState,
+          wakeSource === 'task' ? '⏰ 后台任务已触发，继续执行' : '⏰ 后台定时任务已触发，继续执行',
+        );
         streamUi.resumeAfterScheduleWait();
         adapter.onInputAccepted?.(msg.address.chatId, wakeCardId, { concise, userPrompt: null });
         adapter.onStreamInput?.(msg.address.chatId, wakeCardId, streamKey);
@@ -735,10 +756,12 @@ export async function runInteractiveMessage(
         await syncGroupActivityName(adapter, binding, 'clear');
       }
       if (result.ok && ownsCompletion) {
-        const context = { inputMessageIds: status === 'completed' ? [
-          ...(inputId && inputId === humanInputMessageId(msg) ? [inputId] : []),
-          ...streamState.historyItems.flatMap(item => item.type === 'markdown' && item.role === 'user' && item.inputMessageId ? [item.inputMessageId] : []),
-        ] : [] };
+        const waveInputIds = status === 'completed' ? collectCurrentWaveHumanInputIds() : [];
+        for (const id of waveInputIds) {
+          waveHumanInputIds.delete(id);
+          settledWaveHumanInputIds.add(id);
+        }
+        const context = { inputMessageIds: waveInputIds };
         const messageId = completionMessageId || ('messageId' in result ? result.messageId : undefined);
         if (status === 'completed') await deps.onTurnCompleted?.(binding, streamKey, messageId, context);
         await deps.onTurnSettled?.(binding, streamKey, messageId, context);
@@ -808,11 +831,13 @@ export async function runInteractiveMessage(
     sdkStreamEvents.notifyExternalResume();
     const resumingFromScheduleWait = streamUi.isScheduleWaitSettled();
     if (resumingFromScheduleWait) {
+      streamState.historyItems = [];
       streamUi.resumeAfterScheduleWait();
     }
     if (steeredMsg.address.userId) {
       recordCompletionInput(binding.bridgeSessionId, steeredId, steeredMsg.address.userId);
     }
+    waveHumanInputIds.add(steeredId);
     const steeredDisplay = formatUserPromptForDisplay(
       steeredMsg.text.trim() || DEFAULT_ATTACHMENT_PROMPT,
       steeredMsg.contextText,
