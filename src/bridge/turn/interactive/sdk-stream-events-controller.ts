@@ -50,9 +50,11 @@ export interface CreateInteractiveSdkStreamEventsControllerParams {
   /** 检测到后台定时任务/后台异步任务保持会话开启且本波回复已静默收尾时触发，用于封卡标 DONE。 */
   onScheduleWaitSettled?(latestText: string): void;
   /** 后台等待封卡后收到新的模型活动时触发，用于开启新卡并恢复 [running]。 */
-  onResumeFromScheduleWait?(wakeSource: 'schedule' | 'task'): void;
+  onResumeFromScheduleWait?(wakeSource: 'schedule' | 'task' | 'continuation'): void;
   /** 是否允许任意运行中的后台工具（如 ACP 后台 Shell/subagent/schedule）在模型说完回复后触发波次封卡。 */
   allowBackgroundToolWaitSettle?: boolean;
+  /** 是否要求最近正文之后收到 provider 的 usage_update / context_usage 结算信号才允许自动封卡，防止流式卡顿半句话被误封 DONE。 */
+  requireContextUsageAfterText?: boolean;
   scheduleWaitSettleAfterTextMs?: number;
 }
 
@@ -123,13 +125,16 @@ export function createInteractiveSdkStreamEventsController(
 ): InteractiveSdkStreamEventsController {
   const isCurrentTask = () => params.isCurrentTask(params.sessionId, params.taskId);
   const allowBackgroundToolWaitSettle = params.allowBackgroundToolWaitSettle === true;
+  const requireContextUsageAfterText = params.requireContextUsageAfterText === true;
   let scheduleSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduleSettled = false;
   /** 仅在最近一次工具调用与思考之后已收到新的正文输出时才允许自动封卡，严禁把“调完工具正在思考”误封为空 DONE 卡。 */
   let hasTrailingAssistantText = false;
+  /** 最近正文之后是否已收到单次推理完成的 usage_update 信号，避免流式卡顿半句话被误判为已说完。 */
+  let hasTrailingContextUsageAfterText = false;
   let latestPartialText = '';
   let waveTextStartOffset = 0;
-  let pendingWakeSource: 'schedule' | 'task' = 'schedule';
+  let pendingWakeSource: 'schedule' | 'task' | 'continuation' = 'continuation';
   let disposed = false;
 
   const clearScheduleSettleTimer = () => {
@@ -143,23 +148,28 @@ export function createInteractiveSdkStreamEventsController(
     if (!scheduleSettled) return;
     scheduleSettled = false;
     hasTrailingAssistantText = false;
+    hasTrailingContextUsageAfterText = false;
     waveTextStartOffset = latestPartialText.length;
     const source = pendingWakeSource;
-    pendingWakeSource = 'schedule';
+    pendingWakeSource = 'continuation';
     params.onResumeFromScheduleWait?.(source);
+  };
+
+  const canSettleBackgroundWait = () => {
+    if (!hasTrailingAssistantText) return false;
+    if (requireContextUsageAfterText && !hasTrailingContextUsageAfterText) return false;
+    return hasBackgroundWaitCondition(params.streamState, allowBackgroundToolWaitSettle);
   };
 
   const rescheduleWaitSettlement = () => {
     clearScheduleSettleTimer();
     if (disposed || scheduleSettled || !params.onScheduleWaitSettled) return;
-    if (!hasTrailingAssistantText) return;
-    if (!hasBackgroundWaitCondition(params.streamState, allowBackgroundToolWaitSettle)) return;
+    if (!canSettleBackgroundWait()) return;
     const delayMs = params.scheduleWaitSettleAfterTextMs ?? DEFAULT_SCHEDULE_WAIT_SETTLE_AFTER_TEXT_MS;
     scheduleSettleTimer = setTimeout(() => {
       scheduleSettleTimer = null;
       if (disposed || scheduleSettled || !isCurrentTask()) return;
-      if (!hasTrailingAssistantText) return;
-      if (!hasBackgroundWaitCondition(params.streamState, allowBackgroundToolWaitSettle)) return;
+      if (!canSettleBackgroundWait()) return;
       scheduleSettled = true;
       const waveText = latestPartialText.slice(waveTextStartOffset).trim() || latestPartialText;
       params.onScheduleWaitSettled?.(waveText);
@@ -204,6 +214,7 @@ export function createInteractiveSdkStreamEventsController(
         if (fullText !== latestPartialText) {
           latestPartialText = fullText;
           hasTrailingAssistantText = true;
+          hasTrailingContextUsageAfterText = false;
         }
         markContentResponse();
         // 模型开始输出正文时清除残留的「正在思考…」；若同时挂着后台定时任务则切回定时等待提示。
@@ -228,11 +239,14 @@ export function createInteractiveSdkStreamEventsController(
       // 后台任务或定时器的结束事件本身先不立刻开新卡，等模型真正开始思考/调工具/输出时再开新卡，避免结束或取消产生空卡。
       if (status === 'running') {
         maybeResumeFromScheduleWait();
+        // 模型发起新工具调用时重置“末尾已有正文”标志，防止调完工具正在思考时被提前封卡。
+        hasTrailingAssistantText = false;
+        hasTrailingContextUsageAfterText = false;
       } else if (scheduleSettled) {
         pendingWakeSource = isScheduleTool ? 'schedule' : 'task';
+      } else if (!hasTrailingAssistantText) {
+        hasTrailingContextUsageAfterText = false;
       }
-      // 任何工具开始或结束都重置“末尾已有正文”标志，防止模型调完工具正在思考时被提前封卡。
-      hasTrailingAssistantText = false;
       markActivity();
       params.recordHealthTool(params.sessionId, toolId, toolName, status);
       applyUnifiedTurnToolEvent(params.streamState, toolCallEventFromSdk(
@@ -274,6 +288,7 @@ export function createInteractiveSdkStreamEventsController(
       if (isThinkingStatusNote(note)) {
         // 模型重新进入思考状态，重置“末尾已有正文”标志，防止发完引子后长时间思考被误封卡。
         hasTrailingAssistantText = false;
+        hasTrailingContextUsageAfterText = false;
       }
       const now = params.nowMs();
       const observedAt = typeof activityAtMs === 'number' && Number.isFinite(activityAtMs)
@@ -293,6 +308,7 @@ export function createInteractiveSdkStreamEventsController(
       if (!normalized) return;
       maybeResumeFromScheduleWait();
       hasTrailingAssistantText = false;
+      hasTrailingContextUsageAfterText = false;
       applyUnifiedTurnThinkingNote(params.streamState, normalized, params.nowMs());
       markActivity();
       pushRunningStatus();
@@ -321,7 +337,11 @@ export function createInteractiveSdkStreamEventsController(
       if (!isCurrentTask()) return;
       applyUnifiedTurnContextUsage(params.streamState, contextUsage);
       markActivity();
-      pushRunningStatus();
+      if (hasTrailingAssistantText) {
+        hasTrailingContextUsageAfterText = true;
+      }
+      if (!scheduleSettled) pushRunningStatus();
+      rescheduleWaitSettlement();
     },
     onPermissionWait(toolName) {
       params.recordHealthProgress(
@@ -341,8 +361,9 @@ export function createInteractiveSdkStreamEventsController(
       clearScheduleSettleTimer();
       scheduleSettled = false;
       hasTrailingAssistantText = false;
+      hasTrailingContextUsageAfterText = false;
       waveTextStartOffset = latestPartialText.length;
-      pendingWakeSource = 'schedule';
+      pendingWakeSource = 'continuation';
     },
     dispose() {
       disposed = true;

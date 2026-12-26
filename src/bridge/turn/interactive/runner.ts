@@ -666,6 +666,7 @@ export async function runInteractiveMessage(
     previewOnPartialText,
     ...(useInteractiveStreamUi && !isRuntimeMirrorTurn ? {
       allowBackgroundToolWaitSettle: isAnyAcpTurn,
+      requireContextUsageAfterText: isAgyAcpTurn,
       ...(deps.scheduleWaitSettleAfterTextMs !== undefined ? { scheduleWaitSettleAfterTextMs: deps.scheduleWaitSettleAfterTextMs } : {}),
       onScheduleWaitSettled: (latestText) => {
         const waveIndex = ++scheduleWaveIndex;
@@ -696,7 +697,11 @@ export async function runInteractiveMessage(
         streamState.historyItems = [];
         applyUnifiedTurnHistorySystemText(
           streamState,
-          wakeSource === 'task' ? '⏰ 后台任务已触发，继续执行' : '⏰ 后台定时任务已触发，继续执行',
+          wakeSource === 'schedule'
+            ? '⏰ 后台定时任务已触发，继续执行'
+            : wakeSource === 'task'
+              ? '⏰ 后台任务已触发，继续执行'
+              : '🔄 模型继续输出',
         );
         streamUi.resumeAfterScheduleWait();
         adapter.onInputAccepted?.(msg.address.chatId, wakeCardId, { concise, userPrompt: null });

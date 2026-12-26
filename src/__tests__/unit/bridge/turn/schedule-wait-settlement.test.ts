@@ -282,7 +282,7 @@ describe('schedule-wait wave settlement and resume', () => {
     });
 
     const settledTexts: string[] = [];
-    const wakeSources: Array<'schedule' | 'task'> = [];
+    const wakeSources: Array<'schedule' | 'task' | 'continuation'> = [];
     const events = createInteractiveSdkStreamEventsController({
       sessionId: 'sess-bg',
       taskId: 't-bg',
@@ -369,6 +369,7 @@ describe('schedule-wait wave settlement and resume', () => {
     let releaseTurn!: () => void;
     let emitText: ((fullText: string) => void) | undefined;
     let emitTool: ((id: string, name: string, status: 'running' | 'complete' | 'error') => void) | undefined;
+    let emitUsage: ((usage: { modelContextWindow?: number; lastTokenUsage?: { inputTokens?: number } }) => void) | undefined;
     const binding: any = {
       id: 'bind-wave-mention',
       channelType: 'feishu',
@@ -431,9 +432,10 @@ describe('schedule-wait wave settlement and resume', () => {
       onTurnSettled: async (_binding, streamKey, _messageId, context) => {
         settledNotices.push({ streamKey, inputMessageIds: context?.inputMessageIds || [] });
       },
-      processMessageImpl: async (_b, _prompt, _onPerm, _abort, _files, onPartialText, onToolEvent) => {
+      processMessageImpl: async (_b, _prompt, _onPerm, _abort, _files, onPartialText, onToolEvent, _onTask, _onStatus, _onPrep, options) => {
         emitText = onPartialText!;
         emitTool = onToolEvent!;
+        emitUsage = options?.onContextUsage;
         await new Promise<void>((resolve) => { releaseTurn = resolve; });
         return {
           responseText: '最终答复',
@@ -449,29 +451,37 @@ describe('schedule-wait wave settlement and resume', () => {
 
     // Wait briefly for processMessageImpl to register callbacks.
     await delay(30);
-    assert.ok(activeTask && emitText && emitTool);
+    assert.ok(activeTask && emitText && emitTool && emitUsage);
     const sendText = emitText;
     const sendTool = emitTool;
+    const sendUsage = emitUsage;
 
-    // Wave 0: Human sent command -> starts background Shell + Run schedule -> outputs reply -> settles WITH om_human_wave_0!
+    // Wave 0: Human sent command -> starts background Shell + Run schedule -> mid-sentence stream stall WITHOUT usage_update MUST NOT settle!
     sendTool('shell-bg-1', 'Shell', 'running');
     sendTool('sched-1', 'Run schedule', 'running');
+    sendText('1. **Git 清理与');
+    await delay(90);
+    assert.equal(settledNotices.length, 0, 'mid-sentence stall without usage_update must NOT prematurely settle as DONE');
+
+    // Once complete reply finishes and agy emits usage_update, Wave 0 settles WITH om_human_wave_0!
     sendText('产线已启动，已设 30 分钟巡检。');
+    sendUsage({ modelContextWindow: 1048576, lastTokenUsage: { inputTokens: 136000 } });
     await delay(90);
     assert.equal(settledNotices.length, 1);
     assert.deepEqual(settledNotices[0]!.inputMessageIds, ['om_human_wave_0']);
 
-    // Wave 1: Timer fires automatically -> model runs check & sets next timer -> settles with EMPTY inputMessageIds (NO @mention)!
+    // Wave 1: Timer fires automatically -> model runs check & sets next timer -> emits usage_update -> settles with EMPTY inputMessageIds (NO @mention)!
     sendTool('sched-1', 'Run schedule', 'complete');
     sendTool('check-cmd', 'Shell', 'running');
     sendTool('check-cmd', 'Shell', 'complete');
     sendTool('sched-2', 'Run schedule', 'running');
     sendText('产线已启动，已设 30 分钟巡检。\n\n30 分钟巡检速报：一切正常。');
+    sendUsage({ modelContextWindow: 1048576, lastTokenUsage: { inputTokens: 138000 } });
     await delay(90);
     assert.equal(settledNotices.length, 2);
     assert.deepEqual(settledNotices[1]!.inputMessageIds, [], 'timer wakeup wave must NOT @mention user');
 
-    // Wave 2: User steers with a follow-up question -> model answers while background tasks still run -> settles WITH om_human_steer_2!
+    // Wave 2: User steers with a follow-up question -> model answers while background tasks still run -> emits usage_update -> settles WITH om_human_steer_2!
     activeTask!.onSteerInputAccepted?.({
       messageId: 'om_human_steer_2',
       text: '现在进度多少？',
@@ -479,6 +489,7 @@ describe('schedule-wait wave settlement and resume', () => {
       address: msg.address,
     } as any);
     sendText('产线已启动，已设 30 分钟巡检。\n\n30 分钟巡检速报：一切正常。\n\n当前进度 146/253。');
+    sendUsage({ modelContextWindow: 1048576, lastTokenUsage: { inputTokens: 140000 } });
     await delay(90);
     assert.equal(settledNotices.length, 3);
     assert.deepEqual(settledNotices[2]!.inputMessageIds, ['om_human_steer_2'], 'human steer wave MUST @mention user');

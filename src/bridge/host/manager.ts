@@ -6566,6 +6566,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       address: {
         channelType: binding.channelType,
         chatId: binding.chatId,
+        ...(binding.chatKind ? { chatKind: binding.chatKind } : {}),
+        ...(binding.chatUserId ? { userId: binding.chatUserId } : {}),
       },
       text: turn.meta.userText || '',
       timestamp: turn.startedAt,
@@ -6588,6 +6590,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       binding.bridgeSessionId,
       async () => {
         await runInteractiveMessage(adapter, syntheticMsg, syntheticMsg.text, undefined, {
+          onTurnSettled: (targetBinding, targetStreamKey, messageId, context) =>
+            notifyTurnCompleted(adapter, targetBinding, targetStreamKey, messageId, context),
           registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
           registerBridgeTurn: (activeTurn) => TURN_COORDINATOR.registerInteractiveTurn(activeTurn),
           resetMirrorSessionForInteractiveRun,

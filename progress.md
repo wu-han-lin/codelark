@@ -1,5 +1,10 @@
 # 开发进度
 
+## 修复 ACP 流式卡顿半句误封 DONE 与重启重连缺失 `[done]` / `@用户`（2026-12-26）
+
+- **透传 `usage_update` 防半句话误封卡**：`unified-provider.ts` 新增对 ACP `usage_update` 的解析与 `context_usage` SSE 转发；`sdk-stream-events-controller.ts` 为 `agy acp` 开启 `requireContextUsageAfterText`，要求在最近正文输出之后收到 `usage_update` 单次推理结算信号才启动静默封卡，彻底杜绝上游流式卡顿 6 秒以上时把半句话误封为 `DONE`（并同时为 Antigravity 卡片补齐上下文用量显示）。
+- **补齐 ACP 重连轮次的 `onTurnSettled`**：`manager.ts` 的 `reattachPersistentAcpTurns` 补传 `onTurnSettled: notifyTurnCompleted` 以及 `syntheticMsg.address.{chatKind,userId}`，修复热更新重连后的 ACP 会话卡片已标 `DONE` 却永远不把群名从 `[running]` 切回 `[done]`、也不发送 `@用户 已完成` 的遗漏。
+
 ## 修复 ACP 后台任务/定时等待未封卡与按波次精准 @ 提醒（2026-12-26）
 
 - **瞬时完成工具不再假装 `running`**：`src/runtime/acp/unified-provider.ts` 处理 `tool_call` 时若事件本身已带终态 `status`（`completed` / `failed` / `cancelled`），立即同步发出 `tool_result` 并标记完成，避免 `agy acp` 的 `edit_file` 等工具永远卡在 `running`。

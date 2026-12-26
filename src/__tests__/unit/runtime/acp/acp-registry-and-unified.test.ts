@@ -282,6 +282,25 @@ rl.on('line', async (raw) => {
           content: { type: 'text', text: 'instant done' },
         },
       });
+      sendNotification('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'usage_update',
+          used: 136998,
+          size: 1048576,
+          _meta: {
+            antigravity: {
+              turnUsage: {
+                inputTokens: 173690,
+                outputTokens: 31399,
+                cachedReadTokens: 5060475,
+                thoughtTokens: 14148,
+                totalTokens: 5265564,
+              },
+            },
+          },
+        },
+      });
       send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
@@ -602,6 +621,15 @@ describe('ACP registry cache, redaction, and doubao/cursor/agy registry instance
         : toolResult.data) as Record<string, unknown>;
       assert.equal(parsedResult.tool_use_id, 'tc-instant-1');
       assert.equal(parsedResult.is_error, false);
+
+      const usageEv = events.find((e) => e.event === 'context_usage');
+      assert.ok(usageEv, 'should forward ACP usage_update as context_usage SSE');
+      const parsedUsage = (typeof usageEv.data === 'string'
+        ? JSON.parse(usageEv.data)
+        : usageEv.data) as Record<string, any>;
+      assert.equal(parsedUsage.model_context_window, 1048576);
+      assert.equal(parsedUsage.last_token_usage?.input_tokens, 136998);
+      assert.equal(parsedUsage.total_token_usage?.output_tokens, 31399);
     } finally {
       await provider.closeAllSessions();
     }

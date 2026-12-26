@@ -322,6 +322,28 @@ export class AcpUnifiedProvider implements LLMProvider {
       return;
     }
 
+    if (kind === 'usage_update') {
+      const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : undefined;
+      const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined;
+      const turnUsage = record(record(record(update._meta).antigravity).turnUsage);
+      const num = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+      const totalTokenUsage: Record<string, number> = {};
+      if (num(turnUsage.inputTokens) !== undefined) totalTokenUsage.input_tokens = num(turnUsage.inputTokens)!;
+      if (num(turnUsage.cachedReadTokens) !== undefined) totalTokenUsage.cached_input_tokens = num(turnUsage.cachedReadTokens)!;
+      if (num(turnUsage.outputTokens) !== undefined) totalTokenUsage.output_tokens = num(turnUsage.outputTokens)!;
+      if (num(turnUsage.thoughtTokens) !== undefined) totalTokenUsage.reasoning_output_tokens = num(turnUsage.thoughtTokens)!;
+      if (num(turnUsage.totalTokens) !== undefined) totalTokenUsage.total_tokens = num(turnUsage.totalTokens)!;
+      const payload: Record<string, unknown> = {};
+      if (size !== undefined) payload.model_context_window = size;
+      if (used !== undefined) payload.last_token_usage = { input_tokens: used };
+      if (Object.keys(totalTokenUsage).length > 0) payload.total_token_usage = totalTokenUsage;
+      if (Object.keys(payload).length > 0) {
+        emit('context_usage', payload);
+      }
+      return;
+    }
+
     if (kind === 'tool_call') {
       const id = typeof update.toolCallId === 'string' ? update.toolCallId : '';
       if (!id) return;
