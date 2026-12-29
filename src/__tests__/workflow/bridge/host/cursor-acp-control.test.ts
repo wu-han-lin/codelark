@@ -290,6 +290,8 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   await manager.handleMessageWithoutDeliveryWait(adapter, msg('/stop', 'om_stop_cmd'));
   await until(() => adapter.removedReactions.some((r) => r.id === 'om_cancelled' && r.emoji === 'Typing'));
   assert.equal(adapter.reactionEvents.some((e) => e.id === 'om_cancelled' && e.emoji === 'Get'), false);
+  // The cancelled input is reported instead of disappearing silently.
+  await until(() => adapter.sent.some((m) => /没有交给 Agent/.test(m.text) && m.text.includes('被停止取消的排队消息')));
 
   finish(0);
   await Promise.all(jobs);

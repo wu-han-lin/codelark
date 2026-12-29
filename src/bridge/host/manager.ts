@@ -3158,8 +3158,13 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
     // Native steer bypasses the turn lock without cancelling its owner. Keep
     // queued control commands as barriers; an ambiguous delivery is never sent
     // again through the interrupt-and-resume path.
+    // A turn re-attached after a Bridge restart is observed by a live runner; it
+    // accepts native steer exactly like the original turn. Only a detached turn
+    // with no observer stays gated.
+    const recoveringTurnId = pendingAcpRecoveries.get(sessionId);
+    const recoveryObserved = Boolean(active && recoveringTurnId && reattachingAcpTurns.has(recoveringTurnId));
     if (ordinaryCursorInput && !active?.abortController.signal.aborted
-      && !pendingAcpRecoveries.has(sessionId) && (active || !hasUnsettledHostedAcpTurn(sessionId))) {
+      && (!recoveringTurnId || recoveryObserved) && (active || !hasUnsettledHostedAcpTurn(sessionId))) {
       let drainErrored = false;
       const pending = pendingCursorAcpInputs.get(sessionId);
       const canDrainPendingOrdinary = Boolean(
@@ -3293,10 +3298,30 @@ function enqueueCursorAcpFallbackInput(adapter: BaseChannelAdapter, msg: Inbound
 function cancelQueuedSessionMessages(sessionId: string): void {
   const pending = pendingCursorAcpInputs.get(sessionId);
   if (pending) {
-    for (const input of pending.messages) clearQueuedWaitingReaction(input.messageId);
-    pending.messages.length = 0;
+    const dropped = pending.messages.splice(0);
+    const adapter = dropped.map((input) => queuedWaitingReactions.get(input.messageId)?.adapter).find(Boolean)
+      || (dropped[0] ? getState().adapters.get(dropped[0].address.channelType) : undefined);
+    for (const input of dropped) clearQueuedWaitingReaction(input.messageId);
+    if (adapter) notifyCancelledQueuedInputs(adapter, dropped);
   }
   INTERACTIVE_RUNTIME.cancelQueuedSessionMessages(sessionId);
+}
+
+/** Notify chat about queued human messages cancelled by /stop so they are not silently dropped. */
+function notifyCancelledQueuedInputs(adapter: BaseChannelAdapter, inputs: InboundMessage[]): void {
+  const human = inputs.filter((input) => {
+    const raw = input.raw as { manualIngress?: unknown } | undefined;
+    return raw?.manualIngress !== true && !input.messageId.startsWith('manual:') && Boolean(input.text.trim());
+  });
+  if (human.length === 0) return;
+  const preview = (text: string) => {
+    const flat = toModelPromptText(text).replace(/\s+/gu, ' ').trim();
+    return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat;
+  };
+  enqueueBridgeNotice(adapter, human[0]!.address, [
+    `已停止当前任务，以下 ${human.length} 条排队中的消息没有交给 Agent，如仍需处理请重新发送：`,
+    ...human.map((input, index) => `${index + 1}. ${preview(input.text)}`),
+  ].join('\n'), { replyToMessageId: human.at(-1)!.messageId });
 }
 
 function codexThreadControlForMessage(msg: InboundMessage): 'interrupt' | 'unsupported' | undefined {
