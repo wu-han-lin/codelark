@@ -1,8 +1,23 @@
 /** Render source envelopes and quotes without changing the model's input. */
+function formatHandoffEnvelopesForDisplay(raw: string): string {
+  if (!raw.includes('<codelark_handoff')) return raw;
+  return raw.replace(/<codelark_handoff\b([^>]*)>[\s\S]*?<\/codelark_handoff>/gu, (_full, attrText: string) => {
+    const attrs: Record<string, string> = {};
+    for (const match of (attrText || '').matchAll(/([a-zA-Z0-9_-]+)="([^"]*)"/gu)) {
+      if (match[1]) attrs[match[1]] = match[2] || '';
+    }
+    const fromLabel = attrs.from_label || attrs.from || '原会话';
+    const count = attrs.messages ? `（${attrs.messages} 条历史）` : '';
+    return `**跨 Runtime 续接**：已附带来自 ${fromLabel} 的上下文${count}`;
+  });
+}
+
 export function formatUserPromptForDisplay(text: string, contextText?: string): string {
   const context = contextText?.trim() || '';
-  const visibleContext = context.startsWith('<quoted_message platform="feishu"') || context.startsWith('<codelark_source>');
-  const input = visibleContext ? `${context}\n\n${text}` : text;
+  const visibleContext = context.startsWith('<quoted_message platform="feishu"')
+    || context.startsWith('<codelark_source>')
+    || context.startsWith('<codelark_handoff');
+  const input = formatHandoffEnvelopesForDisplay(visibleContext ? `${context}\n\n${text}` : text);
   if (!input.includes('<quoted_message platform="feishu"')) return input;
   const render = (body: string): string => {
     const readable = body.replace(/<interactive_card>\s*([\s\S]*?)\s*<\/interactive_card>/g, (_card, json: string) => {

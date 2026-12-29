@@ -30,6 +30,7 @@ import type {
   RuntimeTurnOutcome,
 } from '../../../runtime/contracts.js';
 import crypto from 'crypto';
+import { stripCrossRuntimeHandoffEnvelope } from '../../session/cross-runtime-handoff.js';
 import {
   collectFinalResponseArtifacts,
   dedupeOutboundAttachments,
@@ -263,7 +264,8 @@ export async function processMessage(
     }
     const { savedContent, llmFiles, persistedFileMeta } = prepareMessageAttachments({ text, files, workDir });
     if (!options?.reattachAcpTurnId) {
-      store.addMessage(sessionId, 'user', savedContent);
+      const storedUserText = stripCrossRuntimeHandoffEnvelope(savedContent).text;
+      store.addMessage(sessionId, 'user', storedUserText || savedContent);
     }
 
     const promptText = buildConversationPromptText(text, persistedFileMeta);

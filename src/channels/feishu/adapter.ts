@@ -3148,6 +3148,29 @@ export class FeishuAdapter extends BaseChannelAdapter {
     throw new Error('飞书历史中找不到分叉卡片，未转发其他历史替代');
   }
 
+  async listChatMemberUserIds(chatId: string): Promise<string[]> {
+    if (!this.restClient) throw new Error('Feishu client is not initialized');
+    // 飞书群成员接口不返回机器人成员；ID 类型与 createGroupChat 的 open_id 保持一致。
+    const ids: string[] = [];
+    const tokens = new Set<string>();
+    let pageToken: string | undefined;
+    do {
+      const response = await this.withFeishuRequestTimeout(chatId, 'im.chatMembers.get', () => this.restClient!.im.chatMembers.get({
+        path: { chat_id: chatId },
+        params: { member_id_type: 'open_id', page_size: 100, ...(pageToken ? { page_token: pageToken } : {}) },
+      }));
+      assertFeishuApiOk(response, 'im.chatMembers.get:fork');
+      for (const item of response.data?.items || []) {
+        if (item.member_id && item.member_id_type === 'open_id') ids.push(item.member_id);
+      }
+      if (!response.data?.has_more) break;
+      pageToken = response.data.page_token;
+      if (!pageToken || tokens.has(pageToken)) throw new Error('飞书群成员分页未前进');
+      tokens.add(pageToken);
+    } while (pageToken);
+    return Array.from(new Set(ids));
+  }
+
   async forwardChatMessage(messageId: string, targetChatId: string): Promise<string> {
     if (!this.restClient) throw new Error('Feishu client is not initialized');
     const response = await this.restClient.im.message.forward({

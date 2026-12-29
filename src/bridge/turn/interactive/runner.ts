@@ -71,6 +71,10 @@ import {
 } from '../../session/support.js';
 import { maskSecrets } from '../../../shared/logger.js';
 import { sanitizeInput } from '../../../shared/security/validators.js';
+import {
+  consumePendingCrossRuntimeHandoff,
+  readPendingCrossRuntimeHandoff,
+} from '../../session/cross-runtime-handoff.js';
 import { formatUserPromptForDisplay } from '../../../shared/user-prompt-display.js';
 
 /** Generate a non-zero random 31-bit integer for use as draft_id. */
@@ -372,6 +376,24 @@ export async function runInteractiveMessage(
   const taskId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const taskStartedAt = nowMs();
   let cursorInputAccepted = false;
+  const pendingHandoff = readPendingCrossRuntimeHandoff(binding.bridgeSessionId);
+  const isCodexTmuxFallback = activeRuntime === 'codex'
+    && !isProtocolTurn
+    && process.env.CODELARK_CODEX_APP_SERVER === '0';
+  const isTmuxHandoffTarget = isRuntimeMirrorTurn
+    || isCodexTmuxFallback
+    || isCursorTranscriptTurn
+    || isZcodeTranscriptTurn;
+  const handoffEnvelope = pendingHandoff
+    ? (isTmuxHandoffTarget ? pendingHandoff.tmuxInlineContext : pendingHandoff.inlineContext)
+    : undefined;
+  let handoffConsumed = false;
+  const markHandoffConsumed = () => {
+    if (!pendingHandoff || handoffConsumed) return;
+    handoffConsumed = true;
+    consumePendingCrossRuntimeHandoff(binding.bridgeSessionId, pendingHandoff.id);
+  };
+  const displayContextText = [handoffEnvelope, msg.contextText?.trim()].filter(Boolean).join('\n\n') || undefined;
   const streamState = createStreamState(taskStartedAt);
   const externalTerminal = createExternalTerminalFinalizationController({
     abortSignal: taskAbort.signal,
@@ -709,9 +731,12 @@ export async function runInteractiveMessage(
   };
 
   try {
-    const promptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
+    const basePromptText = text || (attachments && attachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
+    const promptText = handoffEnvelope
+      ? (basePromptText ? `${handoffEnvelope}\n\n${basePromptText}` : handoffEnvelope)
+      : basePromptText;
     if (useInteractiveStreamUi && !isCursorTranscriptTurn && msg.text.trim()) {
-      applyUnifiedTurnHistoryUserText(streamState, formatUserPromptForDisplay(msg.text, msg.contextText));
+      applyUnifiedTurnHistoryUserText(streamState, formatUserPromptForDisplay(msg.text, displayContextText));
       streamUi.feedback.pushHistory(streamState.historyItems);
     }
 
@@ -736,8 +761,12 @@ export async function runInteractiveMessage(
       },
       taskAbort.signal,
       attachments && attachments.length > 0 ? attachments : undefined,
-      useInteractiveStreamUi ? sdkStreamEvents.onPartialText : undefined,
-      useInteractiveStreamUi ? sdkStreamEvents.onToolEvent : undefined,
+      useInteractiveStreamUi
+        ? (delta: string) => { markHandoffConsumed(); sdkStreamEvents.onPartialText(delta); }
+        : () => { markHandoffConsumed(); },
+      useInteractiveStreamUi
+        ? (...args: Parameters<typeof sdkStreamEvents.onToolEvent>) => { markHandoffConsumed(); sdkStreamEvents.onToolEvent(...args); }
+        : () => { markHandoffConsumed(); },
       useInteractiveStreamUi ? sdkStreamEvents.onTaskEvent : undefined,
       useStatusStreamUi ? sdkStreamEvents.onStatusNote : undefined,
       (preparedPrompt) => {
@@ -752,12 +781,12 @@ export async function runInteractiveMessage(
       },
       {
         isCurrentTask: () => deps.isCurrentInteractiveTask(binding.bridgeSessionId, taskId),
-        onInputAccepted: () => { cursorInputAccepted = true; deps.onInputAccepted?.(); },
+        onInputAccepted: () => { cursorInputAccepted = true; markHandoffConsumed(); deps.onInputAccepted?.(); },
         acpTurnContext: {
           channelType: msg.address.channelType,
           chatId: msg.address.chatId,
           requestMessageId,
-          userText: formatUserPromptForDisplay(msg.text, msg.contextText),
+          userText: formatUserPromptForDisplay(msg.text, displayContextText),
         },
         reattachAcpTurnId: deps.reattachAcpTurn?.turnId,
         onHostedAcpTurn: (turnId) => {
@@ -804,6 +833,11 @@ export async function runInteractiveMessage(
       deps.resolveSdkConversationRuntime?.(),
     );
     const raced = await externalTerminal.raceProcess(processPromise);
+    if (raced.kind === 'external') {
+      if (raced.terminal.outcome === 'completed') markHandoffConsumed();
+    } else if (!raced.result.hasError || raced.result.responseText.trim()) {
+      markHandoffConsumed();
+    }
 
     if (raced.kind === 'external') {
       processPromise.catch(() => {});

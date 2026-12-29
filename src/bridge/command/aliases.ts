@@ -64,6 +64,7 @@ const KNOWN_BRIDGE_COMMANDS = new Set([
   '/new',
   '/new-form',
   '/fork',
+  '/handoff',
   '/clear',
   '/clear-cancel',
   '/thread',
@@ -131,6 +132,8 @@ const MULTILINE_ARG_COMMANDS = new Set([
   '/then',
   '/loop',
   '/loop-until',
+  '/handoff',
+  '/fork',
   '/shell',
   '/tmux',
   '/tmux-key',
@@ -159,7 +162,11 @@ export function isBridgeCommandText(rawText: string): boolean {
   if (STRICT_NO_ARG_COMMANDS.has(resolvedCommand) && args.length > 0) return false;
   // Multiline messages are treated as commands only for commands that accept
   // multiline payloads (e.g. /every, /then, /shell, /tmux, /set, /doctor).
-  if (/[\r\n]/.test(trimmed) && !MULTILINE_ARG_COMMANDS.has(resolvedCommand)) return false;
+  const isMultilineRuntimeHandoff = resolvedCommand === '/runtime'
+    && /(?:^|\s)--(?:resume|carry|handoff)(?=\s|$)/iu.test(args.split(/\r?\n/u)[0] || '');
+  if (/[\r\n]/.test(trimmed) && !MULTILINE_ARG_COMMANDS.has(resolvedCommand) && !isMultilineRuntimeHandoff) {
+    return false;
+  }
   return true;
 }
 

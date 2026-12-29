@@ -174,6 +174,10 @@ import {
 } from '../session/support.js';
 import { createConfigService } from '../../configuration/service.js';
 import {
+  consumePendingCrossRuntimeHandoff,
+  readPendingCrossRuntimeHandoff,
+} from '../session/cross-runtime-handoff.js';
+import {
   getGlobalDefaultChannelConfig,
   getGlobalRuntimeAgent,
 } from '../session/global-config.js';
@@ -394,6 +398,7 @@ const SESSION_SETTINGS_COMMANDS = new Set([
 const SESSION_CONFIG_BARRIER_COMMANDS = new Set([
   '/provider',
   '/runtime',
+  '/handoff',
   '/codex-desktop-restart',
   '/codex-backend-restart',
 ]);
@@ -2996,7 +3001,10 @@ function isHighPriorityControlCallback(callbackData: string): boolean {
 
 function isReadOnlyOrLongIoCommandText(rawText: string): boolean {
   if (!isBridgeCommandText(rawText)) return false;
-  const resolvedCommand = resolveInboundCommandText(rawText);
+  const { resolvedCommand, args } = splitInboundCommandText(rawText);
+  if (resolvedCommand === '/handoff' && /(?:^|\s)--(?:new|group)(?:=|\s|$)/u.test(args)) {
+    return true;
+  }
   return resolvedCommand === '/tmux-screen'
     || resolvedCommand === '/pty-screen'
     || resolvedCommand === '/shell'
@@ -3388,7 +3396,16 @@ function adapterImmediateLane(msg: InboundMessage, category: 'channel-event' | '
       ? parseCommandCallbackData(msg.callbackData)?.commandText
       : isPendingClearConfirmationReply(msg.address, msg.text) ? '/clear' : undefined;
   if (immediateJobCommandText) {
-    const { resolvedCommand } = splitInboundCommandText(immediateJobCommandText);
+    const { resolvedCommand, args } = splitInboundCommandText(immediateJobCommandText);
+    if (resolvedCommand === '/handoff' && /(?:^|\s)--(?:new|group)(?:=|\s|$)/u.test(args)) {
+      return {
+        laneKey: `job:handoff:${msg.address.channelType}:${msg.address.chatId}:${msg.messageId || 'command'}`,
+        laneKind: 'job',
+        jobKind: 'command:handoff',
+        waitForConversationBarrier: false,
+        blocksConversation: false,
+      };
+    }
     if (SESSION_SETTINGS_COMMANDS.has(resolvedCommand)
       || SESSION_CONFIG_BARRIER_COMMANDS.has(resolvedCommand)) {
       const binding = getBridgeContext().store.getChannelChat(msg.address.channelType, msg.address.chatId);
@@ -4619,22 +4636,28 @@ async function sendAgentMessageToSession(options: {
       if (effectiveRuntimeProvider.provider === 'tmux') {
         void scheduleCodexAppServerView({ store: getBridgeContext().store, binding: syntheticBinding, session: options.session, handle: protocol,
           notify: (text) => { enqueueBridgeNotice(adapter, address, text); } });
+        const pendingHandoff = readPendingCrossRuntimeHandoff(options.session.id);
+        const submittedPrompt = pendingHandoff ? `${pendingHandoff.inlineContext}\n\n${options.prompt}` : options.prompt;
         beforeInputSubmission();
-        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: options.prompt }],
+        await protocol.lifecycle.submit(protocol.threadId, [{ type: 'text', text: submittedPrompt }],
           codexAppServerTurnOptions(syntheticBinding, options.session),
           outputReplyToMessageId ? { channelType: address.channelType, chatId: address.chatId,
             messageId: outputReplyToMessageId, rootMessageId: outputReplyToMessageId } : undefined);
+        if (pendingHandoff) consumePendingCrossRuntimeHandoff(options.session.id, pendingHandoff.id);
         void reconcileMirrorSubscriptions().catch((error) => console.warn('[bridge-manager] app-server mirror:', error));
         return { ok: true };
       }
     }
   }
   if (effectiveRuntimeProvider?.provider === 'tmux' && resolveCursorTransport(options.session) !== 'desktop') {
-    await handleCommand(adapter, msg, `/tmux ${options.prompt}`, {
+    const pendingHandoff = readPendingCrossRuntimeHandoff(options.session.id);
+    const tmuxPrompt = pendingHandoff ? `${pendingHandoff.tmuxInlineContext}\n\n${options.prompt}` : options.prompt;
+    await handleCommand(adapter, msg, `/tmux ${tmuxPrompt}`, {
       scopedBinding: syntheticBinding,
       tmuxProviderAutoForward: true,
       ...(options.source === 'loop' ? { loopTaskId: options.task.id, beforeInputSubmission } : {}),
       onTmuxProviderAutoForwarded: () => {
+        if (pendingHandoff) consumePendingCrossRuntimeHandoff(options.session.id, pendingHandoff.id);
         if (outputReplyToMessageId && effectiveRuntimeProvider.runtime === 'cursor') {
           CURSOR_MIRROR_RUNTIME.updateDirectMirrorReplyTarget(options.session.id, {
             channelType: address.channelType, chatId: address.chatId, messageId: outputReplyToMessageId,
@@ -5926,8 +5949,12 @@ async function handleMessage(
               if (hasAttachments && prepared.persistedFileMeta.length !== msg.attachments!.length) {
                 throw new Error('附件保存失败，消息尚未提交，请重试。');
               }
-              const prompt = sanitizeInput(buildConversationPromptText(appendModelContextText(
+              const pendingHandoff = readPendingCrossRuntimeHandoff(session.id);
+              const sanitizedBody = sanitizeInput(buildConversationPromptText(appendModelContextText(
                 modelText || (hasAttachments ? '请查看用户发送的附件。' : ''), msg.contextText), prepared.persistedFileMeta)).text;
+              const prompt = pendingHandoff && sanitizedBody
+                ? `${pendingHandoff.inlineContext}\n\n${sanitizedBody}`
+                : sanitizedBody;
               if (prompt) {
                 const replyToMessageId = msg.outputReplyToMessageId
                   || (msg.messageId.startsWith('manual:') ? undefined : msg.messageId);
@@ -5936,6 +5963,7 @@ async function handleMessage(
                     channelType: msg.address.channelType, chatId: msg.address.chatId, messageId: replyToMessageId,
                     rootMessageId: msg.outputReplyToMessageId || msg.threadRootMessageId || replyToMessageId,
                   } : undefined);
+                if (pendingHandoff) consumePendingCrossRuntimeHandoff(session.id, pendingHandoff.id);
                 addInboundGetReaction(adapter, msg, 'app_server_input_accepted', {
                   streamKey: buildMirrorStreamKey(session.id, turnId, '', binding.id),
                 });
@@ -6059,9 +6087,12 @@ async function handleMessage(
       const tmuxProviderForwardStartedAtMs = Date.now();
       try {
         const tmuxProviderCommandStartedAtMs = Date.now();
-        await handleCommand(adapter, msg, `/tmux ${text}`, {
+        const pendingHandoff = readPendingCrossRuntimeHandoff(tmuxProviderBridgeSessionId);
+        const tmuxPrompt = pendingHandoff ? `${pendingHandoff.tmuxInlineContext}\n\n${text}` : text;
+        await handleCommand(adapter, msg, `/tmux ${tmuxPrompt}`, {
           tmuxProviderAutoForward: true,
           onTmuxProviderAutoForwarded: () => {
+            if (pendingHandoff) consumePendingCrossRuntimeHandoff(tmuxProviderBridgeSessionId, pendingHandoff.id);
             // 原生最终输出可能先于输入确认回调，使用提交时持有的任务身份。
             rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
             // Get means the tmux input actions completed. It does not claim the
@@ -6139,7 +6170,9 @@ async function handleMessage(
     try {
       if (!threadId) throw new Error('当前 Cursor Desktop 会话没有绑定 thread，消息未发送。');
       const { text } = sanitizeInput(prepareTextAttachmentPrompt({ prompt: appendModelContextText(modelText, msg.contextText), files: msg.attachments, workingDirectory: getSessionWorkingDirectory(tmuxProviderSession) || path.join(CODELARK_HOME, 'uploads', tmuxProviderSession.id) }));
-      const sent = await sendCursorDesktopMessage(threadId, text, {
+      const pendingHandoff = readPendingCrossRuntimeHandoff(tmuxProviderSession.id);
+      const desktopPrompt = pendingHandoff && text ? `${pendingHandoff.inlineContext}\n\n${text}` : text;
+      const sent = await sendCursorDesktopMessage(threadId, desktopPrompt, {
         delivery: 'auto',
         isCurrentTarget: () => {
           const currentBinding = store.getChannelChat(msg.address.channelType, msg.address.chatId);
@@ -6148,6 +6181,7 @@ async function handleMessage(
             && resolveCursorTransport(current) === 'desktop' && getSessionCursorSessionId(current) === threadId;
         },
       });
+      if (pendingHandoff) consumePendingCrossRuntimeHandoff(tmuxProviderSession.id, pendingHandoff.id);
       addInboundGetReaction(adapter, msg, 'cursor_desktop_input_accepted');
       if (sent.status !== 'queued') rememberCursorInputReplyTarget(msg, tmuxProviderActiveTask);
       void (async () => {

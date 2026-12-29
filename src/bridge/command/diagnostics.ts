@@ -76,6 +76,7 @@ import {
 import { getGlobalCodexModel } from '../session/global-config.js';
 import { stripLegacySessionPrefix } from '../session/display/session-title.js';
 import { resolveSessionTranscriptFile } from '../session/transcript-source.js';
+import { readPendingCrossRuntimeHandoff } from '../session/cross-runtime-handoff.js';
 import { buildCommandCallbackData, buildThreadCardUpdateKey } from './callbacks.js';
 import {
   currentSessionCommonSettingDefinitions,
@@ -563,6 +564,7 @@ export function buildCurrentCommandRichCard(options: {
   const statusColor = session.runtime_status === 'unknown' ? 'grey' : session.runtime_status === 'running' || session.runtime_status === 'queued' ? 'yellow' : 'green';
   const mirrorColor = session.mirror_status === 'watching' ? 'blue' : 'grey';
   const sessionKind = session.session_type === 'draft' ? '临时草稿线程' : '普通会话';
+  const pendingHandoff = readPendingCrossRuntimeHandoff(session.id);
   const runtimeSelect: NonNullable<OutboundRichCard['selects']>[number] = {
     id: 'cur_runtime',
     placeholder: '配置分栏',
@@ -595,6 +597,9 @@ export function buildCurrentCommandRichCard(options: {
     sections: [
       ...(commonSection && binding.feishuTopic ? [{ fields: [
         ['群聊 @bot', `${sessionRequiresMention(options.store, binding) ? 'on' : 'off'}（跟随所属群）`] as [string, string],
+      ] }] : []),
+      ...(pendingHandoff ? [{ fields: [
+        ['待注入跨 Runtime 上下文', `来自 ${pendingHandoff.sourceRuntimeLabel}（${pendingHandoff.totalMessageCount} 条，下轮自动携带）`] as [string, string],
       ] }] : []),
       { fields: [
         ...backendFields.filter(([label]) => label !== '终端用途'),
