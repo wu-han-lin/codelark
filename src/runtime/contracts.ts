@@ -111,6 +111,7 @@ export interface StreamChatParams {
   forceModel?: boolean;
   sandboxMode?: CodexSandboxMode;
   networkAccessEnabled?: boolean;
+  contextWindow?: number;
   modelReasoningEffort?: CodexReasoningEffort;
   skipGitRepoCheck?: boolean;
   systemPrompt?: string;

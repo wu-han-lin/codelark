@@ -185,6 +185,7 @@ export interface SessionRuntimeConfig {
   sandboxMode: string;
   networkAccessEnabled: boolean;
   reasoningEffort: string;
+  contextWindow?: number;
   skipGitRepoCheck: boolean;
 }
 
@@ -432,6 +433,7 @@ export function resolveSessionRuntimeConfig(
     codexProvider: 'tmux',
     sandboxMode: mode === 'yolo' ? 'danger-full-access' : normalizeSandboxMode(config.runtime.codex.sandboxMode),
     networkAccessEnabled: config.runtime.codex.networkAccess === true,
+    ...(config.runtime.codex.contextWindow !== undefined ? { contextWindow: config.runtime.codex.contextWindow } : {}),
     reasoningEffort: normalizeStoredReasoningEffort(config.runtime.codex.reasoningEffort),
     skipGitRepoCheck: config.runtime.codex.skipGitRepoCheck === true,
   };
@@ -754,6 +756,8 @@ export function sessionCodexRuntimeOverridePatch(session: BridgeSession | null |
   const codex: NonNullable<NonNullable<ConfigPatch['runtime']>['codex']> = {};
   const model = getSessionTomlOverride<string>(session, 'runtime.codex.model');
   if (model !== undefined) codex.model = model;
+  const contextWindow = getSessionTomlOverride<number>(session, 'runtime.codex.contextWindow');
+  if (contextWindow !== undefined) codex.contextWindow = contextWindow;
   const yoloMode = getSessionTomlOverride<'off' | 'on' | 'yolo'>(session, 'runtime.codex.yoloMode');
   if (yoloMode !== undefined) codex.yoloMode = yoloMode;
   const provider = getSessionCodexProviderOverride(session);

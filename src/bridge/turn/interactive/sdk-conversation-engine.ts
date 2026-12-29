@@ -371,6 +371,7 @@ export async function processMessage(
       forceModel: Boolean(effectiveModel),
       sandboxMode: runtimeConfig.sandboxMode as StreamChatParams['sandboxMode'],
       networkAccessEnabled: runtimeConfig.networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort: runtimeConfig.reasoningEffort as StreamChatParams['modelReasoningEffort'],
       skipGitRepoCheck: runtimeConfig.skipGitRepoCheck,
       systemPrompt: getSessionSystemPrompt(session),

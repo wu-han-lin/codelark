@@ -54,6 +54,7 @@ const SETTING_DISPLAY_LABELS: Record<string, string> = {
   codexSkipGitRepoCheck: '跳过 Git 仓库检查',
   codexSandboxMode: '文件系统权限',
   codexNetworkAccess: '网络访问',
+  codexContextWindow: '上下文窗口（tokens）',
   codexReasoningEffort: '思考级别',
   claudeDefaultModel: '模型',
   claudeMode: 'YOLO模式',
@@ -109,6 +110,7 @@ const SETTING_FORM_NAMES: Record<string, string> = {
   codexSkipGitRepoCheck: 'cdx_skip_git',
   codexSandboxMode: 'cdx_sandbox',
   codexNetworkAccess: 'cdx_network',
+  codexContextWindow: 'cdx_ctx',
   codexReasoningEffort: 'cdx_rsn_eft',
   claudeDefaultModel: 'cld_model',
   claudeMode: 'cld_mode',
@@ -462,6 +464,25 @@ const SETTING_DEFINITIONS: SettingDefinition[] = [
     options: boolOptions(),
     read: (config) => formatBool(config.runtime.codex.networkAccess),
     write: writeBooleanPatch((value) => ({ runtime: { codex: { networkAccess: value } } })),
+  },
+  {
+    key: 'codexContextWindow',
+    tomlPath: 'runtime.codex.context_window',
+    group: 'runtime.codex',
+    aliases: ['contextWindow'],
+    label: 'context_window',
+    usage: '/set codexContextWindow <tokens>|default',
+    control: 'input',
+    placeholder: 'tokens 或 default',
+    options: [selectOption('256 × 1024', '262144'), selectOption('512 × 1024', '524288'),
+      selectOption('1024 × 1024', '1048576'), selectOption('自定义', 'custom')],
+    read: config => String(config.runtime.codex.contextWindow ?? 'default'),
+    write(rawValue) {
+      if (rawValue === 'default') return { ok: true, patch: {}, unsetPath: 'runtime.codex.contextWindow' };
+      const contextWindow = Number(rawValue);
+      if (!/^\d+$/.test(rawValue) || !Number.isSafeInteger(contextWindow) || contextWindow < 2) return { ok: false, message: '上下文窗口必须是大于 1 的整数。' };
+      return patch({ runtime: { codex: { contextWindow } } });
+    },
   },
   {
     key: 'codexReasoningEffort',
@@ -1086,6 +1107,7 @@ const CURRENT_RUNTIME_SETTING_KEYS: Record<'codex' | 'claude' | 'kimi' | 'cursor
     'defaultProvider',
     'codexSandboxMode',
     'codexNetworkAccess',
+    'codexContextWindow',
     'codexReasoningEffort',
   ],
   claude: [
@@ -1126,6 +1148,7 @@ const SETTING_GROUP_ORDERS: Partial<Record<SettingGroupKey, string[]>> = {
     'codexSkipGitRepoCheck',
     'codexSandboxMode',
     'codexNetworkAccess',
+    'codexContextWindow',
     'codexReasoningEffort',
   ],
   'runtime.claude': [
@@ -1287,6 +1310,7 @@ export function settingSessionFormSelect(
   overridden: boolean,
 ): NonNullable<NonNullable<OutboundRichCard['form']>['selects']>[number] {
   const value = definition.read(config);
+  const customWindow = definition.key === 'codexContextWindow' && !definition.options?.some(option => option.callbackData === value);
   const inheritLabel = overridden
     ? '跟随上层配置'
     : `跟随上层配置（当前：${value}）`;
@@ -1296,7 +1320,7 @@ export function settingSessionFormSelect(
     label: settingFormLabel(definition),
     placeholder: overridden ? value : inheritLabel,
     selectedCallbackData: overridden && value !== 'auto'
-      ? value
+      ? (customWindow ? 'custom' : value)
       : SESSION_CONFIG_INHERIT_VALUE,
     options: [
       { text: inheritLabel, callbackData: SESSION_CONFIG_INHERIT_VALUE },

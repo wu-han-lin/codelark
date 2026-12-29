@@ -51,6 +51,7 @@ export interface BootstrapCodexThreadParams {
   mode: string;
   sandboxMode: CodexSandboxMode;
   networkAccessEnabled: boolean;
+  contextWindow?: number;
   modelReasoningEffort: CodexReasoningEffort;
   skipGitRepoCheck: boolean;
 }
@@ -158,6 +159,7 @@ export async function bootstrapCodexThreadWithSdk(
     forceModel: Boolean(model),
     sandboxMode: params.sandboxMode,
     networkAccessEnabled: params.networkAccessEnabled,
+    contextWindow: params.contextWindow,
     modelReasoningEffort: params.modelReasoningEffort,
     skipGitRepoCheck: params.skipGitRepoCheck,
     workingDirectory: getSessionWorkingDirectory(params.session) || undefined,
@@ -187,6 +189,7 @@ export async function bootstrapCodexThreadLocally(params: BootstrapCodexThreadPa
     mode: params.mode,
     sandboxMode: params.sandboxMode,
     networkAccessEnabled: params.networkAccessEnabled,
+    contextWindow: params.contextWindow,
     modelReasoningEffort: params.modelReasoningEffort,
     skipGitRepoCheck: params.skipGitRepoCheck,
   });

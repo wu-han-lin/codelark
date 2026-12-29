@@ -547,19 +547,25 @@ export function buildCurrentCommandRichCard(options: {
     ? currentSessionCommonSettingDefinitions().filter((definition) => !binding.feishuTopic || definition.key !== 'requireMention')
     : currentSessionSettingDefinitions(configSection);
   const formSelects = configDefinitions
-    .filter((definition) => definition.control === 'select')
+    .filter((definition) => definition.control === 'select' || definition.key === 'codexContextWindow')
     .map((definition) => settingSessionFormSelect(
       definition,
       runtimeConfig,
       configService.resolve(settingConfigPath(definition), configScope).source === 'session',
     ));
   const configInputs = configDefinitions
-    .filter((definition) => definition.control === 'input')
+    .filter((definition) => definition.control === 'input' && definition.key !== 'codexContextWindow')
     .map((definition) => settingSessionFormInput(
       definition,
       runtimeConfig,
       configService.resolve(settingConfigPath(definition), configScope).source === 'session',
     ));
+  const windowSelect = formSelects.find(select => select.elementId === 'codexContextWindow');
+  if (windowSelect) configInputs.push({
+    elementId: 'cdx_ctx_custom', formName: 'cdx_ctx_custom', label: '自定义窗口（tokens）',
+    placeholder: '选择「自定义」时填写整数',
+    defaultValue: windowSelect.selectedCallbackData === 'custom' ? String(runtimeConfig.runtime.codex.contextWindow) : '',
+  });
   const statusColor = session.runtime_status === 'unknown' ? 'grey' : session.runtime_status === 'running' || session.runtime_status === 'queued' ? 'yellow' : 'green';
   const mirrorColor = session.mirror_status === 'watching' ? 'blue' : 'grey';
   const sessionKind = session.session_type === 'draft' ? '临时草稿线程' : '普通会话';

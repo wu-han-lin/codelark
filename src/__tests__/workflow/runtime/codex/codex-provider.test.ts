@@ -972,6 +972,48 @@ describe('CodexProvider image input', () => {
     assert.equal(capturedStartOptions?.approvalPolicy, 'on-request');
   });
 
+  it('passes contextWindow config to a fresh SDK Codex instance without replacing the cached default instance', async () => {
+    const { CodexProvider } = await import('../../../../runtime/codex/provider.js');
+    const { PendingPermissions } = await import('../../../../runtime/permission-gateway.js');
+    const provider = new CodexProvider(new PendingPermissions());
+
+    const capturedCtorOptions: Array<Record<string, unknown>> = [];
+    const mockThread = {
+      runStreamed: () => ({
+        events: (async function* () {
+          yield { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0 } };
+        })(),
+      }),
+    };
+    const defaultCodex = {
+      startThread: () => mockThread,
+    };
+    (provider as any).sdk = {
+      Codex: class {
+        constructor(opts: Record<string, unknown>) {
+          capturedCtorOptions.push(opts);
+        }
+        startThread() {
+          return mockThread;
+        }
+      },
+    };
+    (provider as any).codex = defaultCodex;
+
+    await collectStream(provider.streamChat({
+      prompt: 'hello',
+      sessionId: 'context-window-sdk-session',
+      contextWindow: 524_288,
+    }));
+
+    assert.equal(capturedCtorOptions.length, 1);
+    assert.deepEqual(capturedCtorOptions[0]?.config, {
+      model_context_window: 524_288,
+      model_auto_compact_token_limit: 471_859,
+    });
+    assert.equal((provider as any).codex, defaultCodex);
+  });
+
   it('disables web search for minimal reasoning SDK threads', async () => {
     const { CodexProvider } = await import('../../../../runtime/codex/provider.js');
     const { PendingPermissions } = await import('../../../../runtime/permission-gateway.js');

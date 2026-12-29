@@ -1,3 +1,4 @@
+import { codexWindowArgs } from './context-window.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,6 +21,7 @@ export interface LocalCodexThreadBootstrapOptions {
   mode: string;
   sandboxMode?: CodexSandboxMode;
   networkAccessEnabled?: boolean;
+  contextWindow?: number;
   modelReasoningEffort?: CodexReasoningEffort;
   skipGitRepoCheck?: boolean;
 }
@@ -51,6 +53,7 @@ function buildLocalBootstrapArgs(
   }
   if (options.workingDirectory) args.push('--cd', options.workingDirectory);
   if (options.skipGitRepoCheck) args.push('--skip-git-repo-check');
+  args.push(...codexWindowArgs(options.contextWindow));
   if (options.modelReasoningEffort) {
     args.push('--config', `model_reasoning_effort="${options.modelReasoningEffort}"`);
   }

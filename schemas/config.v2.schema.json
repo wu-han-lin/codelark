@@ -103,6 +103,10 @@
         "network_access": {
           "type": "boolean"
         },
+        "context_window": {
+          "type": "integer",
+          "minimum": 2
+        },
         "reasoning_effort": {
           "enum": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
         }

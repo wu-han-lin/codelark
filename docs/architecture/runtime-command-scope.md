@@ -137,6 +137,7 @@ interface GlobalRuntimeConfig {
 | `codexSandboxMode` | `runtime.codex.sandbox_mode` | Codex 专属 |
 | `codexNetworkAccess` | `runtime.codex.network_access` | Codex 专属 |
 | `codexReasoningEffort` | `runtime.codex.reasoning_effort` | Codex 专属 |
+| `codexContextWindow` | `runtime.codex.context_window` | Codex 初始卡和 `/current` 支持 256 × 1024、512 × 1024、1024 × 1024 tokens 或自定义整数。跟随上层配置时使用已有设置，显式指定时自动压缩阈值为窗口的 90%（向下取整）。 |
 | `defaultProvider` | `runtime.codex.provider` | Codex 仅支持 `tmux`；app-server 不作为 provider 暴露 |
 | `claudeExecutable` | `runtime.claude.executable` | 只允许 `claude` 或 `ccr`；这是 Claude Code 启动命令，不是 provider |
 | `kimiModel` | `runtime.kimi.model` | Kimi Code 专属模型名 |

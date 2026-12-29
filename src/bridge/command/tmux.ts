@@ -1,3 +1,4 @@
+import { codexWindowConfig } from '../../runtime/codex/context-window.js';
 import { resolveCursorTransport } from '../session/cursor-transport.js';
 import type { BridgeSession, BridgeStore } from '../../domain/index.js';
 import type { ChannelChat, OutboundRichCard } from '../../domain/index.js';
@@ -179,6 +180,7 @@ export async function prepareCodexAppServerForBinding(
     approvalPolicy: config.mode === 'yolo' ? 'never' as const : 'on-request' as const,
     developerInstructions: getSessionSystemPrompt(session),
     config: {
+      ...codexWindowConfig(config.contextWindow),
       ...(config.reasoningEffort ? { model_reasoning_effort: config.reasoningEffort } : {}),
       ...(typeof config.networkAccessEnabled === 'boolean'
         ? { 'sandbox_workspace_write.network_access': config.networkAccessEnabled } : {}),
@@ -1262,6 +1264,7 @@ async function ensureRuntimeTmuxSessionForProvider(
       mode: runtimeConfig.mode,
       sandboxMode: runtimeConfig.sandboxMode as BootstrapCodexThreadParams['sandboxMode'],
       networkAccessEnabled: runtimeConfig.networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort: runtimeConfig.reasoningEffort as BootstrapCodexThreadParams['modelReasoningEffort'],
       skipGitRepoCheck: runtimeConfig.skipGitRepoCheck,
     };
@@ -1380,6 +1383,7 @@ async function ensureRuntimeTmuxSessionForProvider(
     model: resolveCodexInvocationModel(binding, session, { resuming: true }),
     sandboxMode: runtimeConfig.sandboxMode as StartCodexResumeTmuxSessionParams['sandboxMode'],
     networkAccessEnabled: runtimeConfig.networkAccessEnabled,
+    contextWindow: runtimeConfig.contextWindow,
     modelReasoningEffort: runtimeConfig.reasoningEffort as StartCodexResumeTmuxSessionParams['modelReasoningEffort'],
     skipGitRepoCheck: runtimeConfig.skipGitRepoCheck,
     codexMode: runtimeConfig.mode === 'yolo' ? 'yolo' : 'normal',

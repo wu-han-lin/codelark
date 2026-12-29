@@ -1080,6 +1080,7 @@ async function applyProviderCommand(options: ProviderCommandOptions, confirmedCu
       mode,
       sandboxMode,
       networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort,
       skipGitRepoCheck,
     });
@@ -1107,6 +1108,7 @@ async function applyProviderCommand(options: ProviderCommandOptions, confirmedCu
       model: resolveCodexInvocationModel(binding, session, { resuming: true }),
       sandboxMode,
       networkAccessEnabled,
+      contextWindow: runtimeConfig.contextWindow,
       modelReasoningEffort,
       skipGitRepoCheck,
       codexMode: mode === 'yolo' ? 'yolo' : 'normal',
