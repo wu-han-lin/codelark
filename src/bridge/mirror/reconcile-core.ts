@@ -12,6 +12,72 @@ import {
   type MirrorFileSnapshot,
 } from './subscription-state.js';
 
+/** Initial tail window for first-time Codex mirror recovery on startup; expands 4x until full read. */
+export const INITIAL_MIRROR_RECOVERY_TAIL_BYTES = 1 * 1024 * 1024;
+
+/**
+ * On initial recovery after a Bridge restart (before any offset has been read), avoid
+ * synchronously reading multi-hundred-MB Codex JSONL files on the event loop.
+ * Record signatures depend only on line contents, so a tail window yields identical results
+ * to a full read whenever it covers:
+ * - the most recent `task_started` (to reconstruct active turn & health state),
+ * - the persisted cursor's `lastEventSignature` when initialized (to locate undelivered records), or
+ * - records no newer than `lastDeliveredAt` when uninitialized (so no restart-window turn is missed).
+ * Otherwise, expand the window 4x until falling back to a full read.
+ */
+function readInitialRecoveryDelta(
+  subscription: BridgeMirrorSubscription,
+  snapshot: MirrorFileSnapshot,
+  source: MirrorJsonlSource,
+) {
+  const filePath = subscription.filePath!;
+  const readFrom = (offset: number) => source.readDelta(filePath, offset, snapshot.size, '', null, [], subscription.threadId);
+  const cursor = subscription.cursor;
+  const tailEligible = subscription.fileIdentity === null
+    && subscription.fileOffset === 0
+    && source.runtime === 'codex'
+    && source.readMode !== 'snapshot'
+    && source.readModeForPath?.(filePath) !== 'snapshot'
+    && (!cursor.initialized || Boolean(cursor.lastEventSignature));
+  if (!tailEligible || snapshot.size <= INITIAL_MIRROR_RECOVERY_TAIL_BYTES) return readFrom(0);
+  for (let tailBytes = INITIAL_MIRROR_RECOVERY_TAIL_BYTES; tailBytes < snapshot.size; tailBytes *= 4) {
+    const offset = alignedLineStart(filePath, snapshot.size - tailBytes, snapshot.size);
+    if (offset >= snapshot.size) continue;
+    const delta = readFrom(offset);
+    if (tailCoversRecovery(delta.records, subscription)) return delta;
+  }
+  return readFrom(0);
+}
+
+function tailCoversRecovery(records: BridgeMirrorRecord[], subscription: BridgeMirrorSubscription): boolean {
+  if (!records.some((record) => record.type === 'task_started')) return false;
+  const cursor = subscription.cursor;
+  if (cursor.initialized) return records.some((record) => record.signature === cursor.lastEventSignature);
+  if (!subscription.lastDeliveredAt) return true;
+  const earliest = records.find((record) => Boolean(record.timestamp))?.timestamp;
+  return Boolean(earliest && earliest <= subscription.lastDeliveredAt);
+}
+
+/** Return the offset of the first complete line starting at or after `position`. */
+function alignedLineStart(filePath: string, position: number, size: number): number {
+  if (position <= 0) return 0;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    let cursor = position - 1;
+    while (cursor < size) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, cursor);
+      if (read <= 0) break;
+      const newline = buffer.subarray(0, read).indexOf(0x0a);
+      if (newline >= 0) return cursor + newline + 1;
+      cursor += read;
+    }
+    return size;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function statMirrorFile(filePath: string): MirrorFileSnapshot | null {
   try {
     const stat = fs.statSync(filePath);
@@ -83,15 +149,7 @@ export function readMirrorDeliverableRecords(
 
   if (requiresFullRecover) {
     const previousCursor = subscription.cursor;
-    const fullDelta = source.readDelta(
-      subscription.filePath!,
-      0,
-      snapshot.size,
-      '',
-      null,
-      [],
-      subscription.threadId,
-    );
+    const fullDelta = readInitialRecoveryDelta(subscription, snapshot, source);
     // A Cursor writer can expose an empty file between truncate and rewrite.
     // Preserve the last observed identity instead of turning the next snapshot
     // into a fresh history stream.

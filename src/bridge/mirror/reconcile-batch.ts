@@ -101,11 +101,14 @@ export async function runMirrorReconcileBatch(deps: MirrorReconcileBatchDeps): P
       }
     };
 
+    const yieldMacrotask = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
     const workers = Array.from({ length: concurrency }, async () => {
       while (true) {
         const index = nextIndex;
         nextIndex += 1;
         if (index >= subscriptions.length) return;
+        // Yield before each subsequent subscription so synchronous file reads do not starve WebSocket/HTTP I/O.
+        if (index > 0) await yieldMacrotask();
         const subscription = subscriptions[index]!;
         stage = `subscription:${subscription.bindingId}`;
         await reconcileOne(subscription);
