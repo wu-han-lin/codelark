@@ -590,6 +590,40 @@ describe('codex-tmux-provider', () => {
     assert.equal(parseCodexTuiSelectionPrompt(screen.replace('Replace goal?', 'Finished goal').replace('enter select · esc back', 'dialog dismissed')), null);
   });
 
+  it('reads the Resume paused goal overlay over composer chevron and CJK background', () => {
+    const screen = [
+      '',
+      '  >_  Resume paused goal?',
+      '      Goal: 端到端打通并交付 SFT 闭环',
+      ...Array.from({ length: 16 }, (_, idx) => '中文  目标详情第 ' + (idx + 1) + ' 行'),
+      '      [… 26 lines]',
+      '› As› 1. Resume goal   Mark it active and continue when idle',
+      '      2. Leave paused  Keep it paused; use /goal resume later',
+      '  Ge  enter select · esc back',
+    ].join('\n');
+    const prompt = parseCodexTuiSelectionPrompt(screen);
+    assert.ok(prompt);
+    assert.equal(prompt.kind, 'goal');
+    assert.equal(prompt.selectedIndex, 0);
+    assert.deepEqual(prompt.options.map((o) => o.choice), ['option_1', 'option_2']);
+    assert.equal(hasCodexTuiInputPrompt(screen), false);
+    assert.doesNotMatch(prompt.summary, /› As|中文|>_/);
+    assert.match(prompt.summary, /1\. Resume goal/);
+    assert.match(prompt.summary, /2\. Leave paused/);
+    assert.deepEqual(buildCodexTuiSelectionChoiceActions(prompt, 'option_2'), [{ type: 'key', key: 'Down' }, { type: 'key', key: 'Enter' }]);
+
+    const moved = parseCodexTuiSelectionPrompt(
+      screen
+        .replace('› As› 1. Resume goal', '› As  1. Resume goal')
+        .replace('      2. Leave paused', '    › 2. Leave paused'),
+    );
+    assert.ok(moved);
+    assert.equal(moved.kind, 'goal');
+    assert.equal(moved.selectedIndex, 1);
+    assert.deepEqual(moved.options.map((o) => o.choice), ['option_1', 'option_2']);
+    assert.deepEqual(buildCodexTuiSelectionChoiceActions(moved, 'option_2'), [{ type: 'key', key: 'Enter' }]);
+  });
+
   it('parses Codex goal replacement selections from the current prompt block only', () => {
     const screen = [
       'Codex TUI appears to be waiting at an update selection prompt.',
