@@ -99,6 +99,112 @@ it('recovers a failed attachment once, preserves the native input, and leaves pe
   assert.equal(calls.length, 2);
 });
 
+it('reattachPersistentAcpTurns preserves chatKind/userId and wires onTurnSettled when the reattached turn finishes', { timeout: 15000 }, async t => {
+  const disabled = process.env.CODELARK_ACP_HOST_DISABLE;
+  process.env.CODELARK_ACP_HOST_DISABLE = '0';
+  t.after(() => {
+    if (disabled === undefined) delete process.env.CODELARK_ACP_HOST_DISABLE;
+    else process.env.CODELARK_ACP_HOST_DISABLE = disabled;
+  });
+
+  let attached!: ReadableStreamDefaultController<string>;
+  const store = initBridgeTestContext({ llm: { streamChat() {
+    return new ReadableStream({ start(controller) {
+      attached = controller;
+      controller.enqueue(sseEvent('status', { session_id: 'native-reattach-settled' }));
+    } });
+  } } });
+  manager.resetStateForTests();
+  const session = store.createSession('ACP reattach settled', 'model', undefined, os.tmpdir());
+  store.updateSession(session.id, { runtime: { activeRuntime: 'agy', agy: { provider: 'acp' } } });
+  const address = { channelType: 'feishu', chatId: 'oc_acp_reattach_settled', chatKind: 'group' as const, userId: 'ou_reattach_user' };
+  store.upsertChannelChat({
+    channelType: address.channelType,
+    chatId: address.chatId,
+    chatKind: address.chatKind,
+    chatUserId: address.userId,
+    bridgeSessionId: session.id,
+  });
+
+  const settledCalls: Array<{ chatId: string; chatKind?: string; chatUserId?: string; inputMessageIds: string[]; isAutomatedWave: boolean; status: string }> = [];
+  manager.setInteractiveTurnSettledHandlerForTests((_adapter, binding, _streamKey, _messageId, context) => {
+    settledCalls.push({
+      chatId: binding.chatId,
+      chatKind: binding.chatKind,
+      chatUserId: binding.chatUserId,
+      inputMessageIds: context.inputMessageIds,
+      isAutomatedWave: context.isAutomatedWave,
+      status: context.status,
+    });
+  });
+
+  const adapter = new RecordingAdapter();
+  const deliveredAddresses: Array<{ chatKind?: string; userId?: string }> = [];
+  const origSend = adapter.send.bind(adapter);
+  adapter.send = async (outbound) => {
+    deliveredAddresses.push({ chatKind: outbound.address.chatKind, userId: outbound.address.userId });
+    return origSend(outbound);
+  };
+  registerAdapter(adapter);
+  const state = (globalThis as any).__bridge_manager__;
+  state.running = true;
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clk-reattach-settled-'));
+  let finishNative!: () => void;
+  const nativeWait = new Promise<void>(resolve => { finishNative = resolve; });
+  const server = await startAcpHostServer({ socketPath: acpHostEndpoint(home), clientFactory: async () => ({
+    connected: true, async request<T>(method: string): Promise<T> {
+      if (method === 'session/new') return { sessionId: 'native-reattach-settled' } as T;
+      if (method === 'session/prompt') { await nativeWait; return { stopReason: 'end_turn' } as T; }
+      return {} as T;
+    },
+    notify() {}, respond() {}, reject() {}, onMessage() { return () => {}; }, onDisconnect() { return () => {}; }, close() {},
+  }) });
+  const host = await tryConnectExistingAcpHost(home); assert.ok(host);
+  t.after(async () => {
+    state.running = false;
+    try { attached?.close(); } catch { /* already completed */ }
+    finishNative();
+    detachSharedAcpHostClient();
+    await server.close(true);
+    manager.resetStateForTests();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const sessionKey = `agy:${session.id}`;
+  await host.ensureSession({ sessionKey, runtime: 'agy', bridgeSessionId: session.id, executable: 'fixture', args: [], cwd: home,
+    label: 'Agy', fingerprint: 'agy-test', initializeParams: { protocolVersion: 1 } });
+  await host.startTurn({ sessionKey, prompt: [{ type: 'text', text: '恢复后继续' }],
+    meta: {
+      runtime: 'agy',
+      bridgeSessionId: session.id,
+      channelType: address.channelType,
+      chatId: address.chatId,
+      requestMessageId: 'om_orig_reattach_1',
+      userText: '恢复后继续',
+    } });
+
+  await manager.schedulePersistentAcpTurnReattachments();
+  await until(() => Boolean(attached) && state.activeTasks.size === 1);
+
+  finishNative();
+  attached.enqueue(sseEvent('text', '重启恢复后的最终回复'));
+  attached.enqueue(sseEvent('result', { outcome: 'completed' }));
+  attached.close();
+  await until(() => settledCalls.length === 1);
+
+  assert.equal(settledCalls[0]!.chatId, 'oc_acp_reattach_settled');
+  assert.equal(settledCalls[0]!.chatKind, 'group');
+  assert.equal(settledCalls[0]!.chatUserId, 'ou_reattach_user');
+  assert.deepEqual(settledCalls[0]!.inputMessageIds, ['om_orig_reattach_1']);
+  assert.equal(settledCalls[0]!.isAutomatedWave, false);
+  assert.equal(settledCalls[0]!.status, 'completed');
+  assert.ok(
+    deliveredAddresses.some((addr) => addr.chatKind === 'group' && addr.userId === 'ou_reattach_user'),
+    'reattached synthetic message should preserve binding chatKind and userId',
+  );
+});
+
 it('cold startup retains both bound Doubao identities and loads cloud observers without new prompts', { timeout: 15000 }, async t => {
   const disabled = process.env.CODELARK_ACP_HOST_DISABLE;
   process.env.CODELARK_ACP_HOST_DISABLE = '0';

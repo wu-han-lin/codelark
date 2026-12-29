@@ -254,6 +254,7 @@ import { ThreadDisplayService } from '../session/thread-display-resolver.js';
 import {
   runInteractiveMessage,
   type InteractiveTaskState,
+  type InteractiveTurnSettledContext,
 } from '../turn/interactive/runner.js';
 import {
   resolveInteractiveTurnEnvironment as resolveInteractiveTurnEnvironmentBase,
@@ -3119,6 +3120,16 @@ function isOrdinaryCursorAcpInput(session: ReturnType<BridgeStore['getSession']>
     && !isPendingTakeoverConfirmationReply(msg.address, msg.text);
 }
 
+type InteractiveTurnSettledListener = (
+  adapter: BaseChannelAdapter,
+  binding: ChannelChat,
+  streamKey: string,
+  messageId: string | undefined,
+  context: InteractiveTurnSettledContext,
+) => Promise<void> | void;
+
+let interactiveTurnSettledListener: InteractiveTurnSettledListener | undefined;
+
 function buildCursorAcpSteerPrompt(session: ReturnType<BridgeStore['getSession']>, msg: InboundMessage): string {
   return prepareTextAttachmentPrompt({
     prompt: sanitizeInput(appendModelContextText(toModelPromptText(msg.text), msg.contextText)).text,
@@ -3179,6 +3190,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
             try {
               if (await steerHandler(sessionId, queuedPrompt, queued.messageId)) {
                 pending.messages.shift();
+                INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.onSteerInputAccepted?.(queued);
                 addInboundGetReaction(adapter, queued, 'runtime_input_accepted');
                 if (queued.updateId != null) adapter.acknowledgeUpdate?.(queued.updateId);
                 continue;
@@ -3203,6 +3215,7 @@ function enqueueCursorAcpInput(adapter: BaseChannelAdapter, msg: InboundMessage,
         try {
           const prompt = buildCursorAcpSteerPrompt(session, msg);
           if (await steerHandler(sessionId, prompt, msg.messageId)) {
+            INTERACTIVE_RUNTIME.getActiveTask(sessionId)?.onSteerInputAccepted?.(msg);
             addInboundGetReaction(adapter, msg, 'runtime_input_accepted');
             if (msg.updateId != null) adapter.acknowledgeUpdate?.(msg.updateId);
             return;
@@ -4707,6 +4720,8 @@ async function sendAgentMessageToSession(options: {
     resolveInteractiveTurnDisplayInfo: () => displayService.binding(syntheticBinding, { stripInternalPrefix: true }),
     listInteractiveTurnBindings: (channelType) => getBridgeContext().store.listChannelChats(channelType),
     codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
+    onTurnSettled: (targetBinding, targetStreamKey, messageId, context) =>
+      interactiveTurnSettledListener?.(adapter, targetBinding, targetStreamKey, messageId, context),
     onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
     onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
     onHostedAcpTurnAck: ackHostedAcpTurn,
@@ -6324,6 +6339,8 @@ async function handleMessage(
       resolveInteractiveTurnDisplayInfo: (binding) => displayService.binding(binding, { stripInternalPrefix: true }),
       listInteractiveTurnBindings: (channelType) => store.listChannelChats(channelType),
       codexTerminalFinalizationTimeoutMs: DESKTOP_TERMINAL_FINALIZATION_TIMEOUT_MS,
+      onTurnSettled: (targetBinding, targetStreamKey, messageId, context) =>
+        interactiveTurnSettledListener?.(adapter, targetBinding, targetStreamKey, messageId, context),
       onHostedAcpCardCheckpoint: syncHostedAcpCardCheckpoint,
       onHostedAcpTurnDetached: (sessionId, turnId) => pendingAcpRecoveries.set(sessionId, turnId),
       onHostedAcpTurnAck: ackHostedAcpTurn,
@@ -6468,6 +6485,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       address: {
         channelType: binding.channelType,
         chatId: binding.chatId,
+        ...(binding.chatKind ? { chatKind: binding.chatKind } : {}),
+        ...(binding.chatUserId ? { userId: binding.chatUserId } : {}),
       },
       text: turn.meta.userText || '',
       timestamp: turn.startedAt,
@@ -6490,6 +6509,8 @@ async function reattachPersistentAcpTurns(activeOnly: boolean): Promise<void> {
       binding.bridgeSessionId,
       async () => {
         await runInteractiveMessage(adapter, syntheticMsg, syntheticMsg.text, undefined, {
+          onTurnSettled: (targetBinding, targetStreamKey, messageId, context) =>
+            interactiveTurnSettledListener?.(adapter, targetBinding, targetStreamKey, messageId, context),
           registerInteractiveTask: (task) => INTERACTIVE_RUNTIME.registerInteractiveTask(task),
           registerBridgeTurn: (activeTurn) => TURN_COORDINATOR.registerInteractiveTurn(activeTurn),
           resetMirrorSessionForInteractiveRun,
@@ -6700,6 +6721,7 @@ function resetStateForTests(): void {
   cursorAcpInputAdmissions.clear();
   queuedWaitingReactions.clear();
   cursorAcpSteerHandler = steerCursorAcpSession;
+  interactiveTurnSettledListener = undefined;
   pendingAcpRecoveries.clear();
   reattachingAcpTurns.clear();
   pendingAcpAcknowledgements.clear();
@@ -6831,6 +6853,9 @@ export const _testOnly = {
   stopConditionMonitor,
   setCursorAcpSteerHandlerForTests: (handler?: typeof steerCursorAcpSession) => {
     cursorAcpSteerHandler = handler || steerCursorAcpSession;
+  },
+  setInteractiveTurnSettledHandlerForTests: (handler?: InteractiveTurnSettledListener) => {
+    interactiveTurnSettledListener = handler;
   },
   resetStateForTests,
 };

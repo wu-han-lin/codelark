@@ -1,4 +1,5 @@
 import type {
+  ChannelChat,
   InboundMessage,
   OutboundAttachment,
   OutboundManualInput,
@@ -31,8 +32,12 @@ import {
 import {
   createStreamState,
   formatStreamRuntimeStatus,
+  updateStreamStatusNote,
 } from '../stream-state.js';
-import { applyUnifiedTurnHistoryUserText } from '../unified-turn-state.js';
+import {
+  applyUnifiedTurnHistorySystemText,
+  applyUnifiedTurnHistoryUserText,
+} from '../unified-turn-state.js';
 import {
   buildInteractiveStreamCardMetadata,
   buildFallbackInteractiveTurnDisplayInfo,
@@ -80,6 +85,14 @@ function generateDraftId(): number {
 
 const DEFAULT_ATTACHMENT_PROMPT = '简单地描述文件';
 const MIRROR_TERMINAL_AFTER_SDK_TIMEOUT_MS = 10_000;
+
+function extractHumanWaveInputId(message: Pick<InboundMessage, 'messageId' | 'raw'>): string | undefined {
+  const id = message.messageId?.trim();
+  if (!id) return undefined;
+  if ((message.raw as { manualIngress?: unknown } | undefined)?.manualIngress === true) return undefined;
+  if (/^(?:manual|every|then|reattach):/.test(id)) return undefined;
+  return id;
+}
 
 function formatStreamingErrorForCard(
   message: string,
@@ -183,6 +196,19 @@ export interface InteractiveTaskState {
     finalText?: string,
   ): Promise<boolean>;
   forceStop?(detail?: string): Promise<boolean>;
+  /** Invoked when an active ACP turn accepts a concurrent mid-turn steer so the UI can roll over to a new reply card. */
+  onSteerInputAccepted?(msg: InboundMessage): void;
+}
+
+export interface InteractiveTurnSettledContext {
+  /** Human input message IDs belonging to the settled wave (empty for automated schedule/task wake-up waves). */
+  inputMessageIds: string[];
+  /** True when the wave was triggered by an automated background schedule/task wake-up rather than a human prompt or steer. */
+  isAutomatedWave: boolean;
+  /** Terminal status of the settled wave or turn. */
+  status: 'completed' | 'interrupted' | 'error';
+  /** True when settled mid-turn while background schedule/task tools remain running. */
+  isBackgroundWaitWave?: boolean;
 }
 
 export type ForwardPermissionRequest = (
@@ -247,7 +273,15 @@ export interface RunInteractiveMessageDeps {
   clearIntervalFn?(handle: unknown): void;
   streamStatusIdleDetectionStartMs?: number;
   streamStatusHeartbeatMs?: number;
+  scheduleWaitSettleAfterTextMs?: number;
   codexTerminalFinalizationTimeoutMs?: number;
+  /** Optional lifecycle hook fired when a background-wait wave or full turn settles. */
+  onTurnSettled?(
+    binding: ChannelChat,
+    streamKey: string,
+    messageId: string | undefined,
+    context: InteractiveTurnSettledContext,
+  ): Promise<void> | void;
   reattachAcpTurn?: {
     turnId: string;
     card?: StreamingCardHandle;
@@ -274,9 +308,10 @@ export async function runInteractiveMessage(
     codexThreadId,
     streamKey: baseStreamKey,
   } = turnEnvironment;
-  const streamKey = deps.reattachAcpTurn?.streamKey || baseStreamKey;
+  let currentStreamKey = deps.reattachAcpTurn?.streamKey || baseStreamKey;
+  let currentRequestMessageId = requestMessageId;
   if (deps.reattachAcpTurn?.card) {
-    adapter.adoptStreamingCardHandle?.(msg.address.chatId, streamKey, deps.reattachAcpTurn.card);
+    adapter.adoptStreamingCardHandle?.(msg.address.chatId, currentStreamKey, deps.reattachAcpTurn.card);
   }
   const nowMs = deps.nowMs ?? (() => Date.now());
   const setIntervalFn = deps.setIntervalFn ?? ((callback: () => void, intervalMs: number) => setInterval(callback, intervalMs));
@@ -364,7 +399,7 @@ export async function runInteractiveMessage(
   const ensureMessageStarted = () => {
     if (!useMessageLifecycle) return;
     if (messageStartCalled) return;
-    adapter.onMessageStart?.(msg.address.chatId, streamKey, requestMessageId);
+    adapter.onMessageStart?.(msg.address.chatId, currentStreamKey, currentRequestMessageId);
     messageStartCalled = true;
   };
 
@@ -388,7 +423,7 @@ export async function runInteractiveMessage(
     adapter,
     address: msg.address,
     requestMessageId,
-    streamKey,
+    streamKey: currentStreamKey,
     sessionId: binding.bridgeSessionId,
     hasStreamingCards: false,
     structuredStreamUiActive: false,
@@ -439,7 +474,7 @@ export async function runInteractiveMessage(
             ? getSessionAcpSessionId(initialSession)
         : turnClassification.codexThreadId,
     requestMessageId,
-    streamKey,
+    streamKey: currentStreamKey,
     startedAt: taskStartedAt,
   });
   deps.recordInteractiveHealthStart(binding.bridgeSessionId);
@@ -522,7 +557,7 @@ export async function runInteractiveMessage(
     adapter,
     channelType: adapter.channelType,
     chatId: msg.address.chatId,
-    streamKey,
+    streamKey: currentStreamKey,
     sessionId: binding.bridgeSessionId,
     streamState,
     taskState,
@@ -551,13 +586,13 @@ export async function runInteractiveMessage(
           const streamMessageId = await resolveStructuredStreamingUiMessageId({
             adapter,
             chatId: msg.address.chatId,
-            streamKey,
+            streamKey: currentStreamKey,
           });
           const queued = enqueueDelivery(adapter, msg.address, () => deliverFinalResponse({
             adapter,
             address: msg.address,
             sessionId: binding.bridgeSessionId,
-            replyToMessageId: streamMessageId || requestMessageId,
+            replyToMessageId: streamMessageId || currentRequestMessageId,
             deliverResponse: deps.deliverResponse,
           }, assembleSdkFinalResponse({ attachments: outboundAttachments }), {
             skipText: true,
@@ -582,6 +617,19 @@ export async function runInteractiveMessage(
   if (useInteractiveStreamUi) {
     streamUi.pushMetadata(cardMetadata);
   }
+  const initialHumanInputId = extractHumanWaveInputId(msg);
+  let scheduleWaveIndex = 0;
+  let currentWaveIsAutomated = !initialHumanInputId;
+  const acceptedSteerIds = new Set<string>();
+  const waveHumanInputIds = new Set<string>();
+  const settledWaveHumanInputIds = new Set<string>();
+  if (initialHumanInputId) {
+    acceptedSteerIds.add(initialHumanInputId);
+    waveHumanInputIds.add(initialHumanInputId);
+  }
+  const collectCurrentWaveHumanInputIds = (): string[] =>
+    [...waveHumanInputIds].filter((id) => !settledWaveHumanInputIds.has(id));
+
   const sdkStreamEvents = createInteractiveSdkStreamEventsController({
     sessionId: binding.bridgeSessionId,
     taskId,
@@ -595,12 +643,77 @@ export async function runInteractiveMessage(
     recordHealthProgress: deps.recordInteractiveHealthProgress,
     recordHealthTool: deps.recordInteractiveHealthTool,
     previewOnPartialText,
+    ...(useInteractiveStreamUi && !isRuntimeMirrorTurn ? {
+      allowBackgroundToolWaitSettle: isAnyAcpTurn,
+      requireContextUsageAfterText: isAgyAcpTurn,
+      ...(deps.scheduleWaitSettleAfterTextMs !== undefined
+        ? { scheduleWaitSettleAfterTextMs: deps.scheduleWaitSettleAfterTextMs }
+        : {}),
+      onScheduleWaitSettled: (latestText) => {
+        const waveIndex = ++scheduleWaveIndex;
+        const settledStreamKey = currentStreamKey;
+        const waveNoticeKey = `${baseStreamKey}:schedule-wave:${waveIndex}`;
+        const waveInputIds = collectCurrentWaveHumanInputIds();
+        const waveAutomated = currentWaveIsAutomated;
+        void enqueueDelivery(adapter, msg.address, async () => {
+          if (finalDeliveryCompletion || currentStreamKey !== settledStreamKey || !sdkStreamEvents.isScheduleWaitSettled()) {
+            return { ok: true };
+          }
+          const completionMessageId = deps.onTurnSettled
+            ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey: settledStreamKey }) || undefined
+            : undefined;
+          const settled = await streamUi.settleScheduleWaitWave(latestText);
+          if (!settled) return { ok: true };
+          if (messageStartCalled) {
+            adapter.onMessageEnd?.(msg.address.chatId, settledStreamKey);
+          }
+          for (const id of waveInputIds) {
+            waveHumanInputIds.delete(id);
+            settledWaveHumanInputIds.add(id);
+          }
+          await deps.onTurnSettled?.(binding, waveNoticeKey, completionMessageId, {
+            inputMessageIds: waveInputIds,
+            isAutomatedWave: waveAutomated,
+            status: 'completed',
+            isBackgroundWaitWave: true,
+          });
+          return { ok: true };
+        }, { queueClass: 'interactive' });
+      },
+      onResumeFromScheduleWait: (wakeSource) => {
+        const nextWaveIndex = ++scheduleWaveIndex;
+        const nextStreamKey = `${baseStreamKey}:wave:${nextWaveIndex}`;
+        // Automated background wake-up wave contains no human input.
+        waveHumanInputIds.clear();
+        currentWaveIsAutomated = true;
+        // Keep only post-wakeup history on the new card; preserve historyTextSnapshot
+        // so cumulative model text slices only the new delta.
+        streamState.historyItems = [];
+        applyUnifiedTurnHistorySystemText(
+          streamState,
+          wakeSource === 'schedule'
+            ? '⏰ 后台定时任务已触发，继续执行'
+            : wakeSource === 'task'
+              ? '⏰ 后台任务已触发，继续执行'
+              : '🔄 模型继续输出',
+        );
+        currentStreamKey = nextStreamKey;
+        taskState.streamKey = nextStreamKey;
+        messageStartCalled = false;
+        streamUi.resumeAfterScheduleWait(nextStreamKey);
+        streamUi.pushMetadata(cardMetadata);
+        streamUi.startStatusHeartbeat();
+        streamUi.feedback.pushHistory(streamState.historyItems);
+        lastSyncedCardSig = '';
+        void syncHostedCardCheckpoint(true);
+      },
+    } : {}),
   });
 
   const endMessageUiOnce = () => {
     if (taskState.uiEnded) return;
     if (messageStartCalled) {
-      adapter.onMessageEnd?.(msg.address.chatId, streamKey);
+      adapter.onMessageEnd?.(msg.address.chatId, currentStreamKey);
     }
     taskState.uiEnded = true;
   };
@@ -618,23 +731,43 @@ export async function runInteractiveMessage(
   ): Promise<boolean> => {
     if (finalDeliveryCompletion) return finalDeliveryCompletion;
     const queued = enqueueDelivery(adapter, msg.address, async () => {
+      const targetStreamKey = currentStreamKey;
+      const completionMessageId = deps.onTurnSettled
+        ? await resolveStructuredStreamingUiMessageId({ adapter, chatId: msg.address.chatId, streamKey: targetStreamKey }) || undefined
+        : undefined;
       const cardFinalized = await streamUi.finalizeOnce(status, responseText);
-      if (!deliveryResponse) return { ok: true };
-      return deliverFinalResponse({
-        adapter,
-        address: msg.address,
-        sessionId: binding.bridgeSessionId,
-        replyToMessageId: requestMessageId,
-        deliverResponse: deps.deliverResponse,
-        deliverManualInput: deps.deliverManualInput
-          ? (input) => deps.deliverManualInput!(binding.id, input)
-          : undefined,
-      }, deliveryResponse, {
-        ...deliveryOptions,
-        skipText: Boolean(deliveryOptions?.skipText) || (
-          Boolean(deliveryOptions?.skipTextWhenCardFinalized) && cardFinalized
-        ),
-      });
+      const result = !deliveryResponse
+        ? { ok: true as const }
+        : await deliverFinalResponse({
+            adapter,
+            address: msg.address,
+            sessionId: binding.bridgeSessionId,
+            replyToMessageId: currentRequestMessageId,
+            deliverResponse: deps.deliverResponse,
+            deliverManualInput: deps.deliverManualInput
+              ? (input) => deps.deliverManualInput!(binding.id, input)
+              : undefined,
+          }, deliveryResponse, {
+            ...deliveryOptions,
+            skipText: Boolean(deliveryOptions?.skipText) || (
+              Boolean(deliveryOptions?.skipTextWhenCardFinalized) && cardFinalized
+            ),
+          });
+      if (result.ok && deps.onTurnSettled) {
+        const waveInputIds = status === 'completed' ? collectCurrentWaveHumanInputIds() : [];
+        for (const id of waveInputIds) {
+          waveHumanInputIds.delete(id);
+          settledWaveHumanInputIds.add(id);
+        }
+        const messageId = completionMessageId || ('messageId' in result ? result.messageId : undefined);
+        await deps.onTurnSettled(binding, targetStreamKey, messageId, {
+          inputMessageIds: waveInputIds,
+          isAutomatedWave: currentWaveIsAutomated,
+          status,
+          isBackgroundWaitWave: false,
+        });
+      }
+      return result;
     }, { queueClass: 'interactive' });
     finalDeliveryCompletion = queued.completion.then((result) => {
       endMessageUiOnce();
@@ -662,16 +795,17 @@ export async function runInteractiveMessage(
 
   const syncHostedCardCheckpoint = async (force = false): Promise<void> => {
     if (!activeHostedTurnId || !deps.onHostedAcpCardCheckpoint) return;
-    const handle = adapter.getStreamingCardHandle?.(msg.address.chatId, streamKey);
+    const checkpointStreamKey = currentStreamKey;
+    const handle = adapter.getStreamingCardHandle?.(msg.address.chatId, checkpointStreamKey);
     if (!handle) return;
-    const sig = `${handle.cardId}:${handle.sequence}`;
+    const sig = `${checkpointStreamKey}:${handle.cardId}:${handle.sequence}`;
     if (!force && sig === lastSyncedCardSig) return;
     lastSyncedCardSig = sig;
     try {
       await deps.onHostedAcpCardCheckpoint(activeHostedTurnId, {
         channelType: msg.address.channelType,
         chatId: msg.address.chatId,
-        streamKey,
+        streamKey: checkpointStreamKey,
         ...handle,
       });
     } catch {
@@ -691,6 +825,65 @@ export async function runInteractiveMessage(
     const normalizedPrompt = (promptText || '').trim();
     if (!normalizedPrompt) return;
     taskState.mirrorSuppressionId = deps.beginMirrorSuppression(binding.bridgeSessionId, promptText || '');
+  };
+
+  taskState.onSteerInputAccepted = (steeredMsg) => {
+    const steeredId = extractHumanWaveInputId(steeredMsg);
+    if (!steeredId || acceptedSteerIds.has(steeredId)) return;
+    acceptedSteerIds.add(steeredId);
+    const resumingFromScheduleWait = streamUi.isScheduleWaitSettled() || sdkStreamEvents.isScheduleWaitSettled();
+    sdkStreamEvents.notifyExternalResume();
+    waveHumanInputIds.add(steeredId);
+    currentWaveIsAutomated = false;
+    const steeredDisplay = formatUserPromptForDisplay(
+      steeredMsg.text.trim() || DEFAULT_ATTACHMENT_PROMPT,
+      steeredMsg.contextText,
+    );
+    // Cursor and Doubao ACP emit native user history items via codelark_steer_update /
+    // user_message_chunk when a steer is consumed or auto-continued. Concurrent-prompt ACP
+    // runtimes (e.g. agy / generic ACP) do not echo steered prompts and need an explicit
+    // user boundary item so Feishu rolls over into a new reply card.
+    const runtimeEmitsSteerUserHistory = isCursorAcpTurn || isDoubaoAcpTurn;
+    if (resumingFromScheduleWait) {
+      const nextWaveIndex = ++scheduleWaveIndex;
+      const nextStreamKey = `${baseStreamKey}:steer:${nextWaveIndex}`;
+      streamState.historyItems = [];
+      if (!runtimeEmitsSteerUserHistory) {
+        applyUnifiedTurnHistoryUserText(streamState, steeredDisplay);
+      }
+      updateStreamStatusNote(streamState, null, nowMs());
+      currentStreamKey = nextStreamKey;
+      currentRequestMessageId = steeredId;
+      taskState.streamKey = nextStreamKey;
+      taskState.latestAcceptedMessageId = steeredId;
+      messageStartCalled = false;
+      streamUi.resumeAfterScheduleWait(nextStreamKey);
+      if (useInteractiveStreamUi) {
+        streamUi.pushMetadata(cardMetadata);
+        streamUi.startStatusHeartbeat();
+        if (streamState.historyItems.length > 0) {
+          streamUi.feedback.pushHistory(streamState.historyItems);
+        }
+        streamUi.pushRunningStatus();
+        lastSyncedCardSig = '';
+        void syncHostedCardCheckpoint(true);
+      }
+      return;
+    }
+    updateStreamStatusNote(streamState, null, nowMs());
+    taskState.latestAcceptedMessageId = steeredId;
+    if (!runtimeEmitsSteerUserHistory) {
+      applyUnifiedTurnHistoryUserText(streamState, steeredDisplay);
+      if (useInteractiveStreamUi) {
+        const stopCallbackData = deps.buildStopCallbackData?.(binding.bridgeSessionId);
+        if (stopCallbackData) {
+          streamUi.feedback.pushActions([[{ text: '停止', callbackData: stopCallbackData, type: 'danger' }]]);
+        }
+        streamUi.feedback.pushHistory(streamState.historyItems);
+        streamUi.pushRunningStatus();
+        void syncHostedCardCheckpoint(true);
+      }
+    }
   };
 
   taskState.forceStop = async (detail = '任务已收到停止请求。') => {
@@ -771,7 +964,7 @@ export async function runInteractiveMessage(
         },
         onThinkingNote: useStatusStreamUi ? sdkStreamEvents.onThinkingNote : undefined,
         onHistoryItem: useInteractiveStreamUi ? sdkStreamEvents.onHistoryItem : undefined,
-        onHistoryReplayComplete: () => adapter.onStreamHistoryReplayComplete?.(msg.address.chatId, streamKey),
+        onHistoryReplayComplete: () => adapter.onStreamHistoryReplayComplete?.(msg.address.chatId, currentStreamKey),
         onAnswerText: streamingArtifacts?.observeAnswerText,
         onContextUsage: useInteractiveStreamUi ? sdkStreamEvents.onContextUsage : undefined,
         onRuntimeIdentity: async (identity) => {
@@ -1013,6 +1206,7 @@ export async function runInteractiveMessage(
     }
     throw error;
   } finally {
+    sdkStreamEvents.dispose();
     if (cardCheckpointTimer) {
       clearInterval(cardCheckpointTimer);
       cardCheckpointTimer = null;

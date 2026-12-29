@@ -92,7 +92,8 @@ export function formatStreamRuntimeStatus(
   if (context.context) parts.push(context.context);
   if (context.lastIo) parts.push(context.lastIo);
   const runtimeText = joinFooterParts(parts);
-  const stale = !pendingUserInput && typeof lastActivityAgeMs === 'number' && lastActivityAgeMs > HEALTH_SLOW_OBSERVED_MS;
+  const isWaitingSchedule = Boolean(statusNote && statusNote.includes('定时任务'));
+  const stale = !pendingUserInput && !isWaitingSchedule && typeof lastActivityAgeMs === 'number' && lastActivityAgeMs > HEALTH_SLOW_OBSERVED_MS;
   const note = (pendingUserInput ? `等待你的回答：${pendingUserInput}`
     : stale ? '长时间未收到新的执行记录，尚未确认当前执行状态。' : statusNote || '').trim();
   const thinking = pendingUserInput || stale ? '' : (thinkingNote || '').trim();

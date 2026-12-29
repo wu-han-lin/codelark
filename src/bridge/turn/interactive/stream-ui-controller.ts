@@ -89,6 +89,11 @@ export interface InteractiveStreamUiController {
   stopStatusUpdates(): void;
   recordInactiveOnce(): void;
   finalizeOnce(status: InteractiveStreamUiTerminalStatus, responseText: string): Promise<boolean>;
+  /** Finalize the current streaming card as completed when entering background/schedule wait. */
+  settleScheduleWaitWave(responseText: string): Promise<boolean>;
+  /** Reset stream UI state to open a fresh streaming card on wake-up or mid-wait steer. */
+  resumeAfterScheduleWait(nextStreamKey?: string): void;
+  isScheduleWaitSettled(): boolean;
   shouldSkipTextDelivery(): boolean;
 }
 
@@ -196,6 +201,7 @@ export function createInteractiveStreamUiController(
   let streamStatusUpdatesClosed = false;
   let structuredStreamInactiveRecorded = false;
   let streamUiFinalizeAttempted = false;
+  let scheduleWaitSettled = false;
 
   const clearStatusHeartbeat = () => {
     if (streamStatusHeartbeat == null) return;
@@ -205,7 +211,7 @@ export function createInteractiveStreamUiController(
 
   const syncState = () => {
     if (!supportsStructuredStreamUi || params.taskState.structuredStreamUiActive) return;
-    if (params.adapter.hasActiveStreamingUi?.(params.chatId, params.streamKey)) {
+    if (params.adapter.hasActiveStreamingUi?.(params.chatId, target.streamKey)) {
       params.taskState.structuredStreamUiActive = true;
     }
   };
@@ -213,7 +219,7 @@ export function createInteractiveStreamUiController(
   const syncSnapshot = () => {
     if (!supportsStructuredStreamUi) return;
     syncState();
-    const snapshot = params.adapter.getStructuredStreamingUiSnapshot?.(params.chatId, params.streamKey);
+    const snapshot = params.adapter.getStructuredStreamingUiSnapshot?.(params.chatId, target.streamKey);
     if (!snapshot) return;
     params.recordSnapshot?.(params.sessionId, snapshot);
   };
@@ -292,6 +298,12 @@ export function createInteractiveStreamUiController(
       stopStatusUpdates();
       this.recordInactiveOnce();
       params.endPreview();
+      if (scheduleWaitSettled) {
+        // Card was already settled as completed when entering background/schedule wait; do not overwrite it.
+        streamUiFinalizeAttempted = true;
+        params.taskState.streamFinalized = true;
+        return true;
+      }
       if (params.deferUntilContent && !hasStructuredContent && !responseText.trim()) return false;
       if (supportsStructuredStreamUi && params.stopCallbackData) {
         feedback.pushActions(buildStopActions(params.stopCallbackData, status));
@@ -308,11 +320,47 @@ export function createInteractiveStreamUiController(
       }
       return params.taskState.streamFinalized;
     },
+    async settleScheduleWaitWave(responseText) {
+      if (scheduleWaitSettled || streamUiFinalizeAttempted) return false;
+      const settledKey = target.streamKey;
+      scheduleWaitSettled = true;
+      stopStatusUpdates();
+      this.recordInactiveOnce();
+      params.endPreview();
+      if (supportsStructuredStreamUi && params.stopCallbackData) {
+        feedback.pushActions(buildStopActions(params.stopCallbackData, 'completed'));
+      }
+      if (!hasStreamingCards) return false;
+      const finalText = appendContextUsageCompactText(responseText, params.streamState.contextUsage);
+      const finalized = await finalizeStreamFeedback(
+        { ...target, streamKey: settledKey },
+        'completed',
+        params.normalizeFinalText(finalText),
+      );
+      if (target.streamKey === settledKey) {
+        params.taskState.streamFinalized = finalized;
+      }
+      return finalized;
+    },
+    resumeAfterScheduleWait(nextStreamKey) {
+      if (nextStreamKey) {
+        target.streamKey = nextStreamKey;
+      }
+      scheduleWaitSettled = false;
+      streamStatusUpdatesClosed = false;
+      structuredStreamInactiveRecorded = false;
+      streamUiFinalizeAttempted = false;
+      hasStructuredContent = false;
+      params.taskState.streamFinalized = false;
+    },
+    isScheduleWaitSettled() {
+      return scheduleWaitSettled;
+    },
     shouldSkipTextDelivery() {
       if (!hasStreamingCards) return false;
       if (!hasStructuredContent) return false;
       if (params.taskState.structuredStreamUiActive) return true;
-      if (params.adapter.hasActiveStreamingUi?.(params.chatId, params.streamKey)) return true;
+      if (params.adapter.hasActiveStreamingUi?.(params.chatId, target.streamKey)) return true;
       return false;
     },
   };

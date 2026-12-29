@@ -227,6 +227,15 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   class SteerAdapter extends RecordingAdapter {
     reactionEvents: Array<{ id: string; emoji: string }> = [];
     removedReactions: Array<{ id: string; reactionId: string; emoji?: string }> = [];
+    streamHistories: Array<{ chatId: string; items: any[]; streamKey?: string }> = [];
+    override onStreamText() {}
+    override onStreamHistory(chatId: string, items: any[], streamKey?: string) {
+      this.streamHistories.push({ chatId, items: structuredClone(items), streamKey });
+    }
+    override onStreamStatus() {}
+    override onStreamMetadata() {}
+    override onStreamActions() {}
+    override async onStreamEnd() { return true; }
     async addMessageReaction(id: string, emoji: string) {
       this.reactionEvents.push({ id, emoji });
       return `${id}:${emoji}`;
@@ -260,11 +269,12 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   await until(() => calls.length === 1);
   await until(() => adapter.reactionEvents.some((e) => e.id === 'om_turn1' && e.emoji === 'Get'));
 
-  // 2. Native steer succeeds -> Get immediately (already sent, never Typing)
+  // 2. Native steer succeeds -> Get immediately (already sent, never Typing) and records latestAcceptedMessageId
   steerAvailable = true;
   await manager.handleMessageWithoutDeliveryWait(adapter, msg('直接 steer 第一条', 'om_steer_1'));
   assert.deepEqual(steeredIds, ['om_steer_1']);
   assert.deepEqual(adapter.reactionEvents.filter((e) => e.id === 'om_steer_1'), [{ id: 'om_steer_1', emoji: 'Get' }]);
+  assert.equal((globalThis as any).__bridge_manager__?.activeTasks?.get(session.id)?.latestAcceptedMessageId, 'om_steer_1');
   assert.equal(calls.length, 1);
 
   // 3. Temporary steer unavailability -> message enters queue and gets Typing (waiting)
@@ -282,6 +292,7 @@ it('ACP steer reacts with Get immediately, queued fallback shows Typing then swa
   await until(() => adapter.removedReactions.some((r) => r.id === 'om_queued_1' && r.emoji === 'Typing'));
   assert.ok(adapter.reactionEvents.some((e) => e.id === 'om_queued_1' && e.emoji === 'Get'));
   assert.deepEqual(adapter.reactionEvents.filter((e) => e.id === 'om_steer_2'), [{ id: 'om_steer_2', emoji: 'Get' }]);
+  assert.equal((globalThis as any).__bridge_manager__?.activeTasks?.get(session.id)?.latestAcceptedMessageId, 'om_steer_2');
 
   // 5. Queued message cancelled by /stop -> Typing is removed and never receives Get
   steerAvailable = false;
