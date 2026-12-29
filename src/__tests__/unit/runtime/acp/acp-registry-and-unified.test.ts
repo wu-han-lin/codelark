@@ -262,6 +262,49 @@ rl.on('line', async (raw) => {
       return;
     }
 
+    if (text === 'INSTANT_COMPLETE_TOOL') {
+      sendNotification('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-instant-1',
+          title: 'File demo.py',
+          kind: 'edit',
+          status: 'completed',
+          rawInput: { path: 'demo.py' },
+          rawOutput: { output: 'edited' },
+        },
+      });
+      sendNotification('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'instant done' },
+        },
+      });
+      sendNotification('session/update', {
+        sessionId,
+        update: {
+          sessionUpdate: 'usage_update',
+          used: 136998,
+          size: 1048576,
+          _meta: {
+            antigravity: {
+              turnUsage: {
+                inputTokens: 173690,
+                outputTokens: 31399,
+                cachedReadTokens: 5060475,
+                thoughtTokens: 14148,
+                totalTokens: 5265564,
+              },
+            },
+          },
+        },
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+
     sendNotification('session/update', {
       sessionId,
       update: {
@@ -543,6 +586,52 @@ describe('ACP registry cache, redaction, and doubao/cursor/agy registry instance
     } finally {
       hostClient.detach();
       await server.close(true);
+    }
+  });
+
+  it('emits tool_result immediately for already-completed tool_call and forwards usage_update as context_usage', async () => {
+    const home = makeTempDir('clk-acp-instant-tool-');
+    const scriptDir = makeTempDir('clk-acp-instant-script-');
+    const agentScript = writeMockAcpAgentScript(scriptDir);
+
+    upsertRegisteredAcpAgent({
+      id: 'instant-acp',
+      name: 'Instant ACP',
+      command: process.execPath,
+      args: [agentScript],
+      approvalPolicy: 'auto_allow',
+      steerStrategy: 'concurrent_prompt',
+      env: { MOCK_ACP_PROFILE: 'instant' },
+    }, { home });
+
+    const provider = new GenericAcpProvider(undefined, { home, useHost: false });
+    try {
+      const events = await readSseEvents(provider.streamChat({
+        prompt: 'INSTANT_COMPLETE_TOOL',
+        sessionId: 'bridge-instant-1',
+        workingDirectory: scriptDir,
+        acpAgentId: 'instant-acp',
+      }));
+      const toolUse = events.find((e) => e.event === 'tool_use');
+      const toolResult = events.find((e) => e.event === 'tool_result');
+      assert.ok(toolUse, 'should emit tool_use');
+      assert.ok(toolResult, 'should immediately emit tool_result for already-completed tool_call');
+      const parsedResult = (typeof toolResult.data === 'string'
+        ? JSON.parse(toolResult.data)
+        : toolResult.data) as Record<string, unknown>;
+      assert.equal(parsedResult.tool_use_id, 'tc-instant-1');
+      assert.equal(parsedResult.is_error, false);
+
+      const usageEv = events.find((e) => e.event === 'context_usage');
+      assert.ok(usageEv, 'should forward ACP usage_update as context_usage SSE');
+      const parsedUsage = (typeof usageEv.data === 'string'
+        ? JSON.parse(usageEv.data)
+        : usageEv.data) as Record<string, any>;
+      assert.equal(parsedUsage.model_context_window, 1048576);
+      assert.equal(parsedUsage.last_token_usage?.input_tokens, 136998);
+      assert.equal(parsedUsage.total_token_usage?.output_tokens, 31399);
+    } finally {
+      await provider.closeAllSessions();
     }
   });
 });

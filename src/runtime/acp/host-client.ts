@@ -30,6 +30,8 @@ import {
   type AcpTurnSnapshot,
   type AcpTurnStartParams,
   type AcpTurnStartResult,
+  type AcpTurnSteerParams,
+  type AcpTurnSteerResult,
   type AcpTurnSubscribeParams,
   type AcpTurnSubscribeResult,
 } from './host-protocol.js';
@@ -216,6 +218,10 @@ export class AcpHostClient {
 
   startTurn(params: AcpTurnStartParams): Promise<AcpTurnStartResult> {
     return this.request<AcpTurnStartResult>('turn/start', params, 30_000);
+  }
+
+  steerTurn(params: AcpTurnSteerParams): Promise<AcpTurnSteerResult> {
+    return this.request<AcpTurnSteerResult>('turn/steer', params, 15_000);
   }
 
   subscribeTurn(params: AcpTurnSubscribeParams): Promise<AcpTurnSubscribeResult> {

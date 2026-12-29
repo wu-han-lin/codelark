@@ -63,6 +63,7 @@ interface DirectSession {
 interface DirectTurn {
   cancel(): Promise<void>;
   setApprovalPolicy(policy: AcpApprovalPolicy): void;
+  steer?(text: string): boolean;
   done: Promise<void>;
 }
 
@@ -238,13 +239,9 @@ export class AcpUnifiedProvider implements LLMProvider {
 
   async steer(sessionId: string, text: string, _messageId: string): Promise<boolean> {
     if (this.plugin.steerMode !== 'concurrent_prompt') return false;
-    const direct = this.direct.sessions.get(sessionId);
-    if (direct?.client?.connected && direct.nativeId && this.direct.turns.has(sessionId)) {
-      await direct.client.request('session/prompt', {
-        sessionId: direct.nativeId,
-        prompt: [{ type: 'text', text }],
-      }, 0);
-      return true;
+    const directTurn = this.direct.turns.get(sessionId);
+    if (directTurn?.steer) {
+      return directTurn.steer(text);
     }
     if (!this.shouldUseHost()) return false;
     const host = this.options.hostClient
@@ -256,14 +253,14 @@ export class AcpUnifiedProvider implements LLMProvider {
     if (!state?.nativeSessionId || !['running', 'waiting_permission'].includes(state.state)) {
       return false;
     }
-    // Note: Only concurrent_prompt-capable servers (like agy acp) support overlapping session/prompt.
-    void host.sessionRpc({
+    // Route concurrent steer through managed turn/steer so acp-host ref-counts in-flight
+    // prompts and does not prematurely end the turn when the prior prompt resolves early.
+    // Falls back to false (queuing) when connected to an older acp-host without turn/steer.
+    const res = await host.steerTurn({
       sessionKey: key,
-      method: 'session/prompt',
-      params: { sessionId: state.nativeSessionId, prompt: [{ type: 'text', text }] },
-      timeoutMs: 0,
-    }).catch(() => {});
-    return true;
+      prompt: [{ type: 'text', text }],
+    }).catch(() => ({ steered: false }));
+    return res.steered === true;
   }
 
   streamChat(params: StreamChatParams): ReadableStream<string> {
@@ -326,14 +323,59 @@ export class AcpUnifiedProvider implements LLMProvider {
       return;
     }
 
+    if (kind === 'usage_update') {
+      const size = typeof update.size === 'number' && Number.isFinite(update.size) ? update.size : undefined;
+      const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined;
+      const turnUsage = record(record(record(update._meta).antigravity).turnUsage);
+      const num = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+      const totalTokenUsage: Record<string, number> = {};
+      if (num(turnUsage.inputTokens) !== undefined) totalTokenUsage.input_tokens = num(turnUsage.inputTokens)!;
+      if (num(turnUsage.cachedReadTokens) !== undefined) totalTokenUsage.cached_input_tokens = num(turnUsage.cachedReadTokens)!;
+      if (num(turnUsage.outputTokens) !== undefined) totalTokenUsage.output_tokens = num(turnUsage.outputTokens)!;
+      if (num(turnUsage.thoughtTokens) !== undefined) totalTokenUsage.reasoning_output_tokens = num(turnUsage.thoughtTokens)!;
+      if (num(turnUsage.totalTokens) !== undefined) totalTokenUsage.total_tokens = num(turnUsage.totalTokens)!;
+      const payload: Record<string, unknown> = {};
+      if (size !== undefined) payload.model_context_window = size;
+      if (used !== undefined) payload.last_token_usage = { input_tokens: used };
+      if (Object.keys(totalTokenUsage).length > 0) payload.total_token_usage = totalTokenUsage;
+      if (Object.keys(payload).length > 0) {
+        emit('context_usage', payload);
+      }
+      return;
+    }
+
     if (kind === 'tool_call') {
       const id = typeof update.toolCallId === 'string' ? update.toolCallId : '';
       if (!id) return;
+      const effectiveKind = typeof update.kind === 'string' ? update.kind : undefined;
       const name = mapAcpToolName(update, `${this.plugin.displayName} Tool`);
-      tools.set(id, { name, kind: typeof update.kind === 'string' ? update.kind : undefined, complete: false });
+      const status = typeof update.status === 'string' ? update.status : '';
+      const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled';
+      tools.set(id, { name, kind: effectiveKind, complete: isTerminal });
       const input = buildAcpInitialToolInput(update, cwd);
       const detail = buildAcpToolDetail(update, name, cwd);
       emit('tool_use', { id, name, input, ...(detail ? { detail } : {}) });
+      if (isTerminal) {
+        const patchInput = buildAcpCompletedPatchInput({ ...update, kind: effectiveKind }, effectiveKind, cwd);
+        if (patchInput) {
+          emit('tool_use', {
+            id,
+            name: 'apply_patch',
+            input: patchInput,
+            detail: buildAcpToolDetail({ ...update, kind: effectiveKind }, 'apply_patch', cwd),
+          });
+        }
+        const output = extractAcpToolOutput(update, name);
+        const completedDetail = buildAcpToolDetail({ ...update, kind: effectiveKind }, name, cwd, output);
+        emit('tool_result', {
+          tool_use_id: id,
+          tool_name: name,
+          output,
+          is_error: status !== 'completed',
+          ...(completedDetail ? { detail: completedDetail } : {}),
+        });
+      }
       return;
     }
 
@@ -348,7 +390,7 @@ export class AcpUnifiedProvider implements LLMProvider {
         emit('tool_use', { id, name, input: buildAcpInitialToolInput(update, cwd) });
       }
       const status = typeof update.status === 'string' ? update.status : '';
-      if (status === 'completed' || status === 'failed') {
+      if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled') {
         const entry = tools.get(id)!;
         entry.complete = true;
         const patchInput = buildAcpCompletedPatchInput({ ...update, kind: effectiveKind }, effectiveKind, cwd);
@@ -366,7 +408,7 @@ export class AcpUnifiedProvider implements LLMProvider {
           tool_use_id: id,
           tool_name: name,
           output,
-          is_error: status === 'failed',
+          is_error: status !== 'completed',
           ...(detail ? { detail } : {}),
         });
       }
@@ -803,7 +845,18 @@ export class AcpUnifiedProvider implements LLMProvider {
           interrupted = true;
           await cancelPrompt();
         };
-        directTurns.set(params.sessionId, { cancel, setApprovalPolicy, done });
+        const steerDirect = (text: string): boolean => {
+          if (!acceptingUpdates || interrupted || !session?.client?.connected || !session.nativeId) return false;
+          const next = session.client.request<Record<string, any>>('session/prompt', {
+            sessionId: session.nativeId,
+            prompt: [{ type: 'text', text }],
+          }, 0);
+          // Prevent unhandled rejection if the steered prompt rejects before the main loop switches to it.
+          void next.catch(() => {});
+          promptPromise = next;
+          return true;
+        };
+        directTurns.set(params.sessionId, { cancel, setApprovalPolicy, steer: steerDirect, done });
         const onAbort = () => { void cancel().catch(() => {}); };
         params.abortController?.signal.addEventListener('abort', onAbort, { once: true });
 
@@ -1047,7 +1100,19 @@ export class AcpUnifiedProvider implements LLMProvider {
           }, 0);
           markAccepted();
           if (params.abortController?.signal.aborted) onAbort();
-          const result = await promptPromise;
+          let result: Record<string, any> | undefined;
+          while (promptPromise) {
+            const awaited: Promise<Record<string, any>> = promptPromise;
+            try {
+              const currentResult = await awaited;
+              if (promptPromise === awaited) {
+                result = currentResult;
+                break;
+              }
+            } catch (err) {
+              if (promptPromise === awaited) throw err;
+            }
+          }
           acceptingUpdates = false;
           if (cancellation) await cancellation;
           const stopReason = interrupted
