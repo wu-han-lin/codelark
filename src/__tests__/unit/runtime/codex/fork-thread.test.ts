@@ -48,6 +48,12 @@ it('remaps inherited card boundaries after native timestamps change and rejects 
   assert.equal(mapped.get(hash(source)), hash(fork));
   assert.ok(readCodexForkPrefix(forkFile, forkId, mapped.get(hash(source))!).includes('turn-A'));
   assert.throws(() => remapCodexForkSignatures(sourceId, forkId, ['missing']), /缺少卡片边界/);
+  fs.writeFileSync(sourceFile, meta(sourceId) + '\n' + source + '\n{"damaged":"later\n');
+  assert.equal(remapCodexForkSignatures(sourceId, forkId, [hash(source)]).get(hash(source)), hash(fork));
+  assert.deepEqual(remapCodexForkSignatures(sourceId, forkId, []), new Map());
+  fs.writeFileSync(sourceFile, meta(sourceId) + '\n{"damaged":"before\n' + source + '\n');
+  assert.throws(() => remapCodexForkSignatures(sourceId, forkId, [hash(source)]), SyntaxError);
+  fs.writeFileSync(sourceFile, meta(sourceId) + '\n' + source + '\n');
   fs.appendFileSync(forkFile, fork + '\n');
   assert.throws(() => remapCodexForkSignatures(sourceId, forkId, [hash(source)]), /无法唯一对应/);
 });
