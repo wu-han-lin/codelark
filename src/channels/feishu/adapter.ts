@@ -142,6 +142,8 @@ interface FeishuCardState {
   sequence: number;
   /** CardKit streaming lifetime ended; keep updating this message as a normal card. */
   streamingModeExpired?: boolean;
+  /** Successful same-card streaming reopenings after Feishu's 600s streaming timeout. */
+  streamingReopenCount?: number;
   continuationIndex: number;
   startTime: number;
   taskItems: TaskProgressInfo[];
@@ -1232,6 +1234,9 @@ function isFeishuCardElementLimitError(error: unknown): boolean {
   return /(?:code=|code:\s*)3003(?:05|15)\b/.test(message)
     || /\belement exceeds the limit\b/i.test(message);
 }
+
+/** Max times to reopen streaming mode on a single card (~600s each, ~8 hours total). */
+const STREAMING_MODE_MAX_REOPENS = 48;
 
 function isFeishuCardStreamingExpiredError(error: unknown): boolean {
   const code = error && typeof error === 'object' ? (error as Record<string, unknown>).code : undefined;
@@ -5150,10 +5155,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
               },
               onError: async (err) => {
                 const current = this.activeCards.get(streamKey);
-                if (!current || current.cardId !== cardId) return;
+                if (!current || current.cardId !== cardId || current.terminalWriteStarted) return;
                 if (isFeishuCardStreamingExpiredError(err)) {
-                  current.streamingModeExpired = true;
-                  this.markCardFlushQueued(current);
+                  await this.handleStreamingModeExpired(streamKey, current);
                   return;
                 }
                 if (isFeishuCardPayloadLimitError(err)) {
@@ -5256,8 +5260,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         }
       } catch (err) {
         if (isFeishuCardStreamingExpiredError(err)) {
-          state.streamingModeExpired = true;
-          this.markCardFlushQueued(state);
+          await this.handleStreamingModeExpired(streamKey, state);
           break;
         } else if (isFeishuCardPayloadLimitError(err)) {
           const rolled = await this.forceStreamingCardContinuationRollover(
@@ -6084,8 +6087,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       return true;
     } catch (err) {
       if (isFeishuCardStreamingExpiredError(err) && !state.streamingModeExpired) {
-        state.streamingModeExpired = true;
-        this.markCardFlushQueued(state);
+        await this.handleStreamingModeExpired(streamKey, state);
         return false;
       }
       if (isFeishuCardPayloadLimitError(err) || isFeishuCardElementLimitError(err)) {
@@ -6205,6 +6207,44 @@ export class FeishuAdapter extends BaseChannelAdapter {
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
     }
+  }
+
+  /**
+   * Feishu CardKit closes streaming mode after ~600s (200850/300309). Reopen streaming_mode
+   * on the same card to preserve incremental updates; fall back to full-card refreshes only
+   * when reopening fails or reaches the per-card cap.
+   */
+  private async handleStreamingModeExpired(streamKey: string, state: FeishuCardState): Promise<void> {
+    const reopened = await this.reopenStreamingMode(streamKey, state);
+    if (this.activeCards.get(streamKey) !== state || state.terminalWriteStarted) return;
+    state.streamingModeExpired = !reopened;
+    this.markCardFlushQueued(state);
+  }
+
+  private async reopenStreamingMode(streamKey: string, state: FeishuCardState): Promise<boolean> {
+    const cardkit = (this.restClient as any)?.cardkit?.v1;
+    const stillActive = () => this.activeCards.get(streamKey) === state && !state.terminalWriteStarted;
+    if (typeof cardkit?.card?.settings !== 'function' || !stillActive()) return false;
+    if ((state.streamingReopenCount || 0) >= STREAMING_MODE_MAX_REOPENS) return false;
+    try {
+      state.sequence += 1;
+      const result = await this.withFeishuRequestTimeout(streamKey, 'card.settings:reopen_stream', () => cardkit.card.settings({
+        path: { card_id: state.cardId },
+        data: { settings: JSON.stringify({ config: { streaming_mode: true } }), sequence: state.sequence },
+      }));
+      assertFeishuApiOk(result, 'card.settings:reopen_stream');
+    } catch (error) {
+      console.warn('[feishu-adapter] Streaming mode reopen failed; falling back to full card refresh:', {
+        streamKey, cardId: state.cardId, error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+    if (!stillActive()) return false;
+    state.streamingReopenCount = (state.streamingReopenCount || 0) + 1;
+    console.log('[feishu-adapter] Streaming mode reopened on the same card:', {
+      event: 'feishu.card.streaming_reopened', streamKey, cardId: state.cardId, reopenCount: state.streamingReopenCount,
+    });
+    return true;
   }
 
   private dispatchFeishuRequestInBackground<T>(
