@@ -101,6 +101,7 @@ import {
   LARGE_FILE_UPLOAD_THRESHOLD_BYTES,
   registerPendingLargeFileUpload,
 } from '../../bridge/command/file-upload-confirmations.js';
+import { hasRecordedInboundMessage, recordInboundMessage } from '../../storage/inbound-message-ledger.js';
 
 /** Max number of message_ids to keep for dedup. */
 const DEDUP_MAX = 1000;
@@ -113,6 +114,23 @@ function isFeishuMessageRedelivery(createTime: string | undefined, now = Date.no
   return Number.isFinite(sentAt)
     && sentAt > 0
     && now - sentAt > FEISHU_REDELIVERY_AGE_MS;
+}
+
+/** Grace period before receiver start to cover Bridge restart downtime and startup latency. */
+const FEISHU_RESTART_GRACE_MS = 5 * 60_000;
+/** Window after receiver start during which late Feishu deliveries from the restart window are accepted. */
+const FEISHU_RESTART_ACCEPT_WINDOW_MS = 30 * 60_000;
+
+/**
+ * Messages sent while Bridge is restarting or starting up may be redelivered by Feishu
+ * several minutes later. Accept deliveries created near this receiver's start time and
+ * arriving within 30 minutes of startup, provided they are not already in the inbound ledger.
+ */
+function isFeishuRestartWindowDelivery(createTime: string | undefined, now: number, receiverStartedAt: number): boolean {
+  const sentAt = Number(createTime);
+  return Number.isFinite(sentAt)
+    && sentAt >= receiverStartedAt - FEISHU_RESTART_GRACE_MS
+    && now - receiverStartedAt <= FEISHU_RESTART_ACCEPT_WINDOW_MS;
 }
 
 /** Max file download size (20 MB). */
@@ -2498,6 +2516,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return String(key);
   });
   private seenMessageIds = new Map<string, boolean>();
+  /** Receiver startup timestamp used to identify late deliveries from the restart window. */
+  private readonly receiverStartedAt = Date.now();
   private botOpenId: string | null = null;
   private botId: string | null = null;
   private botName: string | null = null;
@@ -7834,7 +7854,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
 
     const receivedAt = Date.now();
-    if (isFeishuMessageRedelivery(msg.create_time, receivedAt)) {
+    const inboundDedupKey = `feishu-inbound:${this.channelType}:${msg.message_id}`;
+    const restartWindowDelivery = isFeishuMessageRedelivery(msg.create_time, receivedAt)
+      && isFeishuRestartWindowDelivery(msg.create_time, receivedAt, this.receiverStartedAt)
+      && !hasRecordedInboundMessage(inboundDedupKey);
+    if (restartWindowDelivery) {
+      console.warn('[feishu-adapter] Accepted late delivery from the Bridge restart window:', {
+        event: 'feishu.message.restart_window_accepted',
+        messageId: msg.message_id,
+        chatId,
+        createTime: msg.create_time,
+        ageMs: receivedAt - Number(msg.create_time),
+        receiverStartedAt: this.receiverStartedAt,
+      });
+    } else if (isFeishuMessageRedelivery(msg.create_time, receivedAt)) {
       const ageMs = receivedAt - Number(msg.create_time);
       console.warn('[feishu-adapter] Suppressed stale redelivered message:', {
         event: 'feishu.message.redelivery_suppressed',
@@ -7858,6 +7891,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!customerService) this.notifyRedeliveredInboundMessage(chatId, msg.message_id);
       return;
     }
+    // Persist inbound IDs so a later restart-window redelivery is never processed twice.
+    recordInboundMessage(inboundDedupKey);
 
     // Track last message ID per chat for typing indicator
     const commandText = this.stripMentionMarkers(msg.message_type === 'text' ? this.parseTextContent(msg.content)
@@ -8882,6 +8917,7 @@ export const _testOnly = {
   extractSelectStaticOptionValue,
   parseFeishuPostContent,
   isFeishuMessageRedelivery,
+  isFeishuRestartWindowDelivery,
   shouldBypassProxy,
   withHttpProxyOptions,
 };
