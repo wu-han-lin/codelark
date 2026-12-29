@@ -2,7 +2,7 @@ import '../../../setup/test-setup.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { FeishuCardMath, findMarkdownFormulas } from '../../../../channels/feishu/math.js';
-import { renderMathPng } from '../../../../channels/feishu/math-renderer.js';
+import { renderMathPng, renderMathSvg } from '../../../../channels/feishu/math-renderer.js';
 import { inlineMathMarkdown } from '../../../../channels/feishu/math-inline.js';
 import MarkdownIt from 'markdown-it';
 import { splitMathMarkdown } from '../../../../channels/feishu/math-emphasis.js';
@@ -125,6 +125,30 @@ it('renders real fractions, sums, matrices and aligned equations into bounded PN
     assert.ok(png.readUInt32BE(20) > 32 && png.readUInt32BE(20) < 400);
   }
   assert.throws(() => renderMathPng(String.raw`\notARealCommand{x}`, true));
+});
+
+it('parses text-mode LaTeX escapes like \\_ inside \\text{} while remaining lenient on unescaped identifiers', () => {
+  const escaped = renderMathSvg(
+    String.raw`d = \text{logp\_diff} = \log p_{\text{student}}(x) - \log p_{\text{teacher}}(x)`,
+    true,
+  );
+  const escapedChars = [...escaped.svg.matchAll(/data-c="([^"]+)"/g)].map(match => match[1]);
+  assert.ok(escapedChars.includes('5F'), 'underscore glyph must be rendered');
+  assert.equal(escapedChars.includes('5C'), false, 'backslash before underscore must not leak in \\text{}');
+
+  const unescaped = renderMathSvg(String.raw`d = \text{logp_diff} + \text{R&D #1 a^b}`, true);
+  const unescapedChars = [...unescaped.svg.matchAll(/data-c="([^"]+)"/g)].map(match => match[1]);
+  assert.ok(unescapedChars.includes('5F'));
+  assert.equal(unescapedChars.includes('5C'), false);
+
+  const mixed = renderMathSvg(
+    String.raw`\begin{aligned} a &= \text{100\% \& \#1} \\ b &= \text{for $x_1^2 > 0$, \textbf{k1\_teacher\_student}} \end{aligned}`,
+    true,
+  );
+  const mixedChars = [...mixed.svg.matchAll(/data-c="([^"]+)"/g)].map(match => match[1]);
+  assert.ok(mixedChars.includes('5F'));
+  assert.equal(mixedChars.includes('5C'), false);
+  assert.ok(mixed.svg.includes('data-mml-node="msubsup"'), 'inline math inside \\text{} keeps subscript/superscript');
 });
 
 it('uses explicit image dimensions, deduplicates concurrent uploads and leaves source/callbacks intact', async () => {
