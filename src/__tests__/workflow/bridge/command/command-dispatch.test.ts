@@ -2140,12 +2140,13 @@ describe('command-dispatch', () => {
     assert.equal(card?.form?.layout, 'two_column');
     assert.equal(card?.form?.inputElementId, undefined);
     assert.equal(card?.form?.controlBar?.selects, undefined);
-    assert.deepEqual(card?.form?.controlBar?.actions?.map((action) => action.text), ['刷新']);
+    assert.deepEqual(card?.form?.controlBar?.actions?.map((action) => action.text), ['刷新', '同步上游模型']);
     assert.equal(card?.form?.submitText, '保存');
     assert.deepEqual(card?.sections?.[0]?.fields?.map(([label]) => label), ['当前后端', '运行状态']);
     assert.deepEqual(card?.sections?.[1]?.fields?.map(([label]) => label), ['终端用途', '类型', '共享镜像']);
     assert.equal(card?.sections?.[0]?.fields?.some(([label]) => label === '目录'), false);
     assert.deepEqual(card?.form?.selects?.map((select) => select.elementId), [
+      'defaultModel',
       'defaultMode',
       'defaultProvider',
       'codexSandboxMode',
@@ -2153,6 +2154,7 @@ describe('command-dispatch', () => {
       'codexReasoningEffort',
     ]);
     assert.deepEqual(card?.form?.selects?.map((select) => select.label), [
+      '模型 (runtime.codex.model)',
       'YOLO模式 (runtime.codex.yolo_mode)',
       'Provider（运行方式） (runtime.codex.provider)',
       '文件系统权限 (runtime.codex.sandbox_mode)',
@@ -2161,7 +2163,8 @@ describe('command-dispatch', () => {
     ]);
     assert.equal(card?.form?.extraInputs?.some((input) => input.elementId === 'clk_cwd'), false);
     assert.equal(card?.form?.extraInputs?.some((input) => input.elementId === 'tmuxCaptureLines'), false);
-    assert.equal(card?.form?.extraInputs?.some((input) => input.elementId === 'defaultModel'), true);
+    assert.equal(card?.form?.selects?.some((select) => select.elementId === 'defaultModel'), true);
+    assert.equal(card?.form?.extraInputs?.some((input) => input.elementId === 'cdx_model_custom'), true);
     assert.equal(card?.form?.selects?.some((select) => select.elementId === 'codexSandboxMode'), true);
     assert.match(card?.footer?.[0] || '', /当前 agent.*<text_tag color='orange'>Codex<\/text_tag>/);
     assert.deepEqual(
@@ -2544,8 +2547,9 @@ describe('command-dispatch', () => {
     } as any, '/current-config codex', deps);
     assert.equal(config.resolve('runtime.codex.model', scope).source, 'home');
     assert.equal(config.get('runtime.codex.model', scope), 'home-model');
-    assert.equal(sent.at(-1)?.richCard?.form?.extraInputs?.find((input: any) => input.elementId === 'defaultModel')?.defaultValue, '');
-    assert.match(sent.at(-1)?.richCard?.form?.extraInputs?.find((input: any) => input.elementId === 'defaultModel')?.placeholder || '', /当前：home-model/);
+    const resetModelSelect = sent.at(-1)?.richCard?.form?.selects?.find((select: any) => select.elementId === 'defaultModel');
+    assert.equal(resetModelSelect?.selectedCallbackData, 'clk:config:inherit');
+    assert.match(resetModelSelect?.placeholder || '', /当前：home-model/);
 
     await handleBridgeCommand(adapter, {
       address,
@@ -2701,7 +2705,7 @@ describe('command-dispatch', () => {
       assert.equal(sent.at(-1)?.richCard?.form?.layout, 'two_column');
       assert.equal(sent.at(-1)?.richCard?.form?.inputElementId, undefined);
       assert.equal(sent.at(-1)?.richCard?.form?.controlBar?.selects, undefined);
-      assert.deepEqual(sent.at(-1)?.richCard?.form?.controlBar?.actions?.map((action) => action.text), ['刷新']);
+      assert.deepEqual(sent.at(-1)?.richCard?.form?.controlBar?.actions?.map((action) => action.text), ['刷新', '同步上游模型']);
       assert.deepEqual(sent.at(-1)?.richCard?.form?.selects?.map((select) => select.elementId), [
         'claudeMode',
         'claudeProvider',
@@ -6719,16 +6723,16 @@ enabled = true
     assert.equal(sent.at(-1)?.richCard?.subtitle, '写入 ~/.codelark/config.toml · Codex');
     assert.equal(sent.at(-1)?.richCard?.form?.submitCallbackData, buildCommandCallbackData('/set --group runtime.codex'));
     assert.deepEqual(
-      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.elementId).slice(0, 4),
-      ['defaultMode', 'defaultProvider', 'codexSkipGitRepoCheck', 'codexSandboxMode'],
+      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.elementId).slice(0, 5),
+      ['defaultModel', 'defaultMode', 'defaultProvider', 'codexSkipGitRepoCheck', 'codexSandboxMode'],
     );
     assert.deepEqual(
-      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.formName).slice(0, 4),
-      ['cdx_mode', 'cdx_provider', 'cdx_skip_git', 'cdx_sandbox'],
+      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.formName).slice(0, 5),
+      ['cdx_model', 'cdx_mode', 'cdx_provider', 'cdx_skip_git', 'cdx_sandbox'],
     );
     assert.deepEqual(
-      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.label).slice(0, 2),
-      ['YOLO模式', 'Provider（运行方式）'],
+      sent.at(-1)?.richCard?.form?.selects?.map((select: any) => select.label).slice(0, 3),
+      ['模型', 'YOLO模式', 'Provider（运行方式）'],
     );
     const initialProviderSelect = sent.at(-1)?.richCard?.form?.selects?.find((select: any) => select.elementId === 'defaultProvider');
     const providerOptions = initialProviderSelect?.options.map((option: any) => option.text) || [];
@@ -6741,11 +6745,11 @@ enabled = true
     );
     assert.deepEqual(
       sent.at(-1)?.richCard?.form?.extraInputs?.map((input: any) => input.elementId),
-      ['defaultModel'],
+      ['cdx_model_custom'],
     );
     assert.deepEqual(
       sent.at(-1)?.richCard?.form?.extraInputs?.map((input: any) => input.formName),
-      ['cdx_model'],
+      ['cdx_model_custom'],
     );
 
     await handleBridgeCommand(

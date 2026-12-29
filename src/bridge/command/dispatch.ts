@@ -56,6 +56,8 @@ import {
   currentSessionSettingDefinitions,
   handleSetCommand,
   handleSetFormCommand,
+  MODEL_PICKER_CUSTOM_FORM_NAMES,
+  MODEL_PICKER_CUSTOM_VALUE,
   SESSION_CONFIG_INHERIT_VALUE,
   setCommandSelectedGroup,
   settingConfigPath,
@@ -100,6 +102,18 @@ import {
   attachDoubaoModelPickerControls,
   sessionDoubaoModelOverride,
 } from './doubao-model-picker.js';
+import {
+  attachModelTabPickerToFormCard,
+  extractModelTabArg,
+  isTabbedModelPickerRuntime,
+  MODEL_REFRESH_ARG,
+  MODEL_TAB_ARG,
+  resolvePostSyncRequestedTab,
+  RUNTIME_MODEL_PICKER_SPECS,
+  syncRuntimeModels,
+  type ModelCatalogSyncResult,
+  type PickerModelEntry,
+} from './model-tab-picker.js';
 import {
   attachAgyModelPickerControls,
   sessionAgyModelOverride,
@@ -286,12 +300,42 @@ async function deliverCurrentCommandAfterNewSession(options: {
 async function buildCurrentCommandRichCardWithCursorModels(
   options: Parameters<typeof buildCurrentCommandRichCard>[0],
   requestedPage?: number,
+  requestedModelTab?: string,
+  syncNotice?: string,
+  syncResult?: ModelCatalogSyncResult<PickerModelEntry>,
 ): Promise<OutboundRichCard | undefined> {
   const card = buildCurrentCommandRichCard(options);
   if (!card || !options.binding) return card;
   const session = options.store.getSession(options.binding.bridgeSessionId);
   if (!session) return card;
   const section = options.configSection || options.previewRuntime || getSessionActiveRuntime(session) || 'codex';
+  if (isTabbedModelPickerRuntime(section)) {
+    const spec = RUNTIME_MODEL_PICKER_SPECS[section];
+    const targetId = mappedRuntimeSessionId(options.store, options.binding, section) || session.id;
+    const configService = createConfigService({ migrate: false });
+    const resolved = configService.resolve(spec.configPath, {
+      kind: 'session',
+      sessionId: targetId,
+    });
+    const overridden = resolved.source === 'session';
+    const effectiveValue = typeof resolved.value === 'string' && resolved.value.trim()
+      ? resolved.value.trim()
+      : undefined;
+    return attachModelTabPickerToFormCard({
+      runtime: section,
+      card,
+      target: 'session',
+      configuredSlug: overridden ? effectiveValue : undefined,
+      effectiveDefaultSlug: overridden ? undefined : effectiveValue,
+      overridden,
+      requestedTab: requestedModelTab,
+      tabCommand: (tabKey) => `/current-runtime ${section} ${MODEL_TAB_ARG}=${tabKey}`,
+      refreshCommand: (tabKey) => `/current-runtime ${section}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
+      syncNotice,
+      syncResult,
+      scopeSessionId: session.id,
+    }).card;
+  }
   if (section === 'agy') {
     const targetId = mappedRuntimeSessionId(options.store, options.binding, 'agy') || session.id;
     try {
@@ -363,8 +407,28 @@ async function buildSetCommandRichCardWithCursorModels(
   selectedGroup: Parameters<typeof buildSetCommandRichCard>[0],
   address: ChannelAddress,
   requestedPage?: number,
+  requestedModelTab?: string,
+  syncNotice?: string,
+  syncResult?: ModelCatalogSyncResult<PickerModelEntry>,
 ): Promise<OutboundRichCard> {
   const card = buildSetCommandRichCard(selectedGroup, address);
+  if (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude') {
+    const runtime = selectedGroup === 'runtime.claude' ? 'claude' : 'codex';
+    const config = createConfigService({ migrate: false, env: {} }).snapshot().config;
+    const configured = (runtime === 'claude' ? config.runtime.claude.model : config.runtime.codex.model).trim();
+    return attachModelTabPickerToFormCard({
+      runtime,
+      card,
+      target: 'global',
+      configuredSlug: configured || undefined,
+      overridden: Boolean(configured),
+      requestedTab: requestedModelTab,
+      tabCommand: (tabKey) => `/set --group ${selectedGroup} ${MODEL_TAB_ARG}=${tabKey}`,
+      refreshCommand: (tabKey) => `/set --group ${selectedGroup}${tabKey ? ` ${MODEL_TAB_ARG}=${tabKey}` : ''} ${MODEL_REFRESH_ARG}`,
+      syncNotice,
+      syncResult,
+    }).card;
+  }
   if (selectedGroup === 'runtime.agy') {
     try {
       const models = await listAgyModels();
@@ -550,8 +614,13 @@ async function handleCurrentConfigFormCommand(options: {
     return { response: '配置未保存：话题的 @ 规则跟随所属群。请刷新 /current，或使用 /require-at on|off 修改整个群的规则。' };
   }
   for (const definition of definitions) {
-    const rawValue = currentSettingFormValue(formValue, definition);
+    let rawValue = currentSettingFormValue(formValue, definition);
     if (rawValue === undefined) continue;
+    const customModelFormName = MODEL_PICKER_CUSTOM_FORM_NAMES[definition.key];
+    if (customModelFormName && rawValue === MODEL_PICKER_CUSTOM_VALUE) {
+      rawValue = normalizeFormString(formValue[customModelFormName]);
+      if (!rawValue) return { response: '配置未保存：请在自定义模型（slug）中填写模型名称。' };
+    }
     const configPath = settingConfigPath(definition);
     if (cursorModelConfiguration === 'external'
       && (configPath === 'runtime.cursor.model' || configPath === 'runtime.cursor.reasoningEffort')) {
@@ -569,7 +638,9 @@ async function handleCurrentConfigFormCommand(options: {
       continue;
     }
     const currentValue = definition.read(currentConfig);
-    if (rawValue === (currentValue === '-' || currentValue === 'auto' ? '' : currentValue)) continue;
+    const pinInheritedModel = Boolean(customModelFormName)
+      && service.resolve(configPath, scope).source !== 'session';
+    if (!pinInheritedModel && rawValue === (currentValue === '-' || currentValue === 'auto' ? '' : currentValue)) continue;
     const written = definition.write(rawValue, currentConfig);
     if (!written.ok) return { response: `配置未保存：${definition.tomlPath} ${written.message}\n\n用法：${definition.usage}` };
     mergePatch(patch, written.patch);
@@ -693,7 +764,9 @@ async function handleCurrentRuntimeCommand(options: {
   const binding = options.binding || router.resolve(options.msg.address);
   const cursorPage = extractCursorModelPageArg(options.args);
   if (cursorPage.invalid) return { response: 'Cursor 模型分页参数无效，请重新打开配置卡。' };
-  const section = parseCurrentConfigSectionArg(cursorPage.args);
+  const modelTab = extractModelTabArg(cursorPage.args);
+  if (modelTab.invalid) return { response: '模型分类参数无效，请重新打开配置卡。' };
+  const section = parseCurrentConfigSectionArg(modelTab.args);
   if (!section) {
     return { response: '请选择有效配置分栏：common、codex、claude、kimi、cursor、zcode、doubao、agy 或 acp。' };
   }
@@ -701,12 +774,19 @@ async function handleCurrentRuntimeCommand(options: {
   const session = options.store.getSession(binding.bridgeSessionId);
   if (!session) return { response: '当前会话不存在，无法切换 runtime。' };
 
+  let syncNotice: string | undefined;
+  let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
+  if (modelTab.refresh && isTabbedModelPickerRuntime(section)) {
+    syncResult = await syncRuntimeModels(section);
+    syncNotice = syncResult.summary;
+  }
+
   return {
-    response: `已打开 ${section === 'common' ? '通用' : section} 配置。`,
+    response: syncNotice || `已打开 ${section === 'common' ? '通用' : section} 配置。`,
     richCard: await buildCurrentCommandRichCardWithCursorModels({
       msg: options.msg, binding, store: options.store,
       threadDisplay: options.threadDisplay, configSection: section,
-    }, cursorPage.page),
+    }, cursorPage.page, resolvePostSyncRequestedTab(syncResult, modelTab.tab), syncNotice, syncResult),
   };
 }
 
@@ -1276,9 +1356,14 @@ export async function handleBridgeCommand(
         response = 'Cursor 模型分页参数无效，请重新发送 `/set --group runtime.cursor`。';
         break;
       }
-      const setArgs = cursorPage.args;
+      const modelTab = extractModelTabArg(cursorPage.args);
+      if (modelTab.invalid) {
+        response = '模型分类参数无效，请重新打开 `/set` 配置卡。';
+        break;
+      }
+      const setArgs = modelTab.args;
       const formValue = extractCardActionFormValue(msg.raw);
-      if (formValue) {
+      if (formValue && !modelTab.refresh) {
         const result = handleSetFormCommand({
           args: setArgs,
           formValue,
@@ -1287,19 +1372,32 @@ export async function handleBridgeCommand(
         });
         response = result.response;
         responseRichCard = result.richCard
-          ? await buildSetCommandRichCardWithCursorModels(setCommandSelectedGroup(setArgs), msg.address, cursorPage.page)
+          ? await buildSetCommandRichCardWithCursorModels(setCommandSelectedGroup(setArgs), msg.address, cursorPage.page, modelTab.tab)
           : undefined;
         setConfigCard = true;
       } else {
+        const selectedGroup = setCommandSelectedGroup(setArgs);
+        let syncNotice: string | undefined;
+        let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
+        if (modelTab.refresh && (selectedGroup === 'runtime.codex' || selectedGroup === 'runtime.claude')) {
+          syncResult = await syncRuntimeModels(selectedGroup === 'runtime.claude' ? 'claude' : 'codex');
+          syncNotice = syncResult.summary;
+        }
         response = handleSetCommand({
           args: setArgs,
           markdown: responseParseMode === 'Markdown',
         });
+        if (syncNotice) {
+          response = `${syncNotice}\n\n${response}`;
+        }
         if (!setArgs.trim() || setArgs.trim().startsWith('--group')) {
           responseRichCard = await buildSetCommandRichCardWithCursorModels(
-            setCommandSelectedGroup(setArgs),
+            selectedGroup,
             msg.address,
             cursorPage.page,
+            resolvePostSyncRequestedTab(syncResult, modelTab.tab),
+            syncNotice,
+            syncResult,
           );
           setConfigCard = true;
         }
@@ -1398,8 +1496,23 @@ export async function handleBridgeCommand(
         response = 'Cursor 模型分页参数无效，请重新发送 `/current cursor`。';
         break;
       }
-      const configSection = parseCurrentConfigSectionArg(cursorPage.args);
+      const modelTab = extractModelTabArg(cursorPage.args);
+      if (modelTab.invalid) {
+        response = '模型分类参数无效，请重新发送 `/current`。';
+        break;
+      }
+      const configSection = parseCurrentConfigSectionArg(modelTab.args);
       const previewRuntime = configSection === 'common' ? undefined : configSection;
+      let syncNotice: string | undefined;
+      let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
+      if (modelTab.refresh) {
+        const session = commandBinding ? store.getSession(commandBinding.bridgeSessionId) : null;
+        const effectiveSection = configSection || previewRuntime || getSessionActiveRuntime(session) || 'codex';
+        if (isTabbedModelPickerRuntime(effectiveSection)) {
+          syncResult = await syncRuntimeModels(effectiveSection);
+          syncNotice = syncResult.summary;
+        }
+      }
       response = handleCurrentCommand({
         msg,
         binding: commandBinding,
@@ -1408,6 +1521,9 @@ export async function handleBridgeCommand(
         markdown: responseParseMode === 'Markdown',
         previewRuntime,
       });
+      if (syncNotice) {
+        response = `${syncNotice}\n\n${response}`;
+      }
       responseRichCard = await buildCurrentCommandRichCardWithCursorModels({
         msg,
         binding: commandBinding,
@@ -1415,7 +1531,7 @@ export async function handleBridgeCommand(
         threadDisplay,
         previewRuntime,
         configSection,
-      }, cursorPage.page);
+      }, cursorPage.page, resolvePostSyncRequestedTab(syncResult, modelTab.tab), syncNotice, syncResult);
       threadTableCardScope = responseRichCard ? 'current' : undefined;
       break;
     }

@@ -75,9 +75,6 @@ import {
 import { getConfiguredChannelInstance } from '../../channels/adapter-runtime/channel-runtime.js';
 import { resolveCursorCapabilities } from './cursor-transport.js';
 
-const AVAILABLE_CODEX_MODELS = listSelectableCodexModels();
-const AVAILABLE_CODEX_MODEL_MAP = new Map(AVAILABLE_CODEX_MODELS.map((model) => [model.slug, model]));
-
 export function getDisplayedCodexThreads(limit: number): CodexSessionSummary[] | null {
   try {
     return listCodexSessions(limit);
@@ -786,21 +783,22 @@ export function resolveDisplayedModel(
 }
 
 export function formatDisplayedModel(model: string): string {
-  const metadata = AVAILABLE_CODEX_MODEL_MAP.get(model) || findSelectableCodexModel(model);
+  const metadata = findSelectableCodexModel(model);
   return metadata && isCliOnlyCodexModel(metadata)
     ? `${model}（仅 IM / CLI）`
     : model;
 }
 
 export function getAvailableModelChoicesText(): string {
-  if (AVAILABLE_CODEX_MODELS.length === 0) {
+  const models = listSelectableCodexModels();
+  if (models.length === 0) {
     return '当前没有可用模型缓存，无法展示候选；仍可发送 `/model <slug>` 直接指定模型。';
   }
-  return `可选模型：${AVAILABLE_CODEX_MODELS.map((model) => formatDisplayedModel(model.slug)).join('、')}`;
+  return `可选模型：${models.map((model) => (isCliOnlyCodexModel(model) ? `${model.slug}（仅 IM / CLI）` : model.slug)).join('、')}`;
 }
 
 export function getSelectableCodexModel(slug: string) {
-  return AVAILABLE_CODEX_MODEL_MAP.get(slug) || findSelectableCodexModel(slug);
+  return findSelectableCodexModel(slug);
 }
 
 export function expandHomePath(rawPath: string): string {

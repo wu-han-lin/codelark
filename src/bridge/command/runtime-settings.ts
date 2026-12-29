@@ -77,6 +77,18 @@ import {
   CURSOR_DESKTOP_MODEL_CONTROL_NOTICE,
   parseCursorModelPickerArgs,
 } from './cursor-model-picker.js';
+import {
+  buildRuntimeModelSyncChangesCard,
+  buildRuntimeModelTabPickerCard,
+  isTabbedModelPickerRuntime,
+  parseModelTabPickerArgs,
+  resolvePostSyncRequestedTab,
+  RUNTIME_MODEL_PICKER_SPECS,
+  syncRuntimeModels,
+  type ModelCatalogSyncResult,
+  type PickerModelEntry,
+  type TabbedModelPickerRuntime,
+} from './model-tab-picker.js';
 import { resolveCursorCapabilities } from '../session/cursor-transport.js';
 import {
   buildRuntimeSwitchWhileRunningResponse,
@@ -1749,6 +1761,7 @@ export async function handleModelCommandRequest(options: {
   markdown: boolean;
   listCursorModels?: () => Promise<CursorAvailableModel[]>;
   listDoubaoModels?: (opts?: { forceRefresh?: boolean }) => Promise<DoubaoModelInfo[]>;
+  syncTabbedRuntimeModels?: (runtime: TabbedModelPickerRuntime) => Promise<ModelCatalogSyncResult<PickerModelEntry>>;
   listAgyModels?: (opts?: { forceRefresh?: boolean }) => Promise<AgyModelInfo[]>;
   desktopModels?: { get: typeof getCursorDesktopModels; set: typeof setCursorDesktopModel };
 }): Promise<{ response: string; richCard?: OutboundRichCard }> {
@@ -1930,6 +1943,75 @@ export async function handleModelCommandRequest(options: {
       }
     }
     return { response: handleModelCommand(options) };
+  }
+  if (isTabbedModelPickerRuntime(targetRuntime)) {
+    const modelPicker = parseModelTabPickerArgs(effectiveArgs);
+    if (modelPicker.invalid) {
+      const runtimeLabel = RUNTIME_MODEL_PICKER_SPECS[targetRuntime].runtimeLabel;
+      return {
+        response: buildCommandFields(
+          `${runtimeLabel} 模型选择器参数无效`,
+          [['命令', '`/model`']],
+          ['请重新发送 `/model` 打开模型选择器。'],
+          options.markdown,
+        ),
+      };
+    }
+    const buildPickerCard = (
+      requestedTab?: string,
+      syncNotice?: string,
+      syncResult?: ModelCatalogSyncResult<PickerModelEntry>,
+    ) => {
+      const latestSession = options.store.getSession(targetSession.id) || targetSession;
+      const effectiveModel = targetRuntime === 'codex'
+        ? formatDisplayedModel(resolveCommandCodexModel(binding, latestSession))
+        : (getSessionClaudeModel(latestSession) || resolveClaudeRuntimeConfig(latestSession, binding).model || undefined);
+      return buildRuntimeModelTabPickerCard({
+        runtime: targetRuntime,
+        session: latestSession,
+        address: options.msg.address,
+        effectiveModel,
+        requestedTab,
+        scopeSessionId: session.id,
+        crossRuntime,
+        ...(syncNotice ? { syncNotice } : {}),
+        ...(syncResult ? { syncResult } : {}),
+        ...(crossRuntimeNote ? { extraFooter: [crossRuntimeNote] } : {}),
+      });
+    };
+    if (modelPicker.requested) {
+      if (modelPicker.changes && !modelPicker.refresh) {
+        const latestSession = options.store.getSession(targetSession.id) || targetSession;
+        const changesView = buildRuntimeModelSyncChangesCard({
+          runtime: targetRuntime,
+          session: latestSession,
+          address: options.msg.address,
+          scopeSessionId: session.id,
+          crossRuntime,
+        });
+        return { response: changesView.response, richCard: changesView.card };
+      }
+      let syncNotice: string | undefined;
+      let syncResult: ModelCatalogSyncResult<PickerModelEntry> | undefined;
+      if (modelPicker.refresh) {
+        syncResult = await (options.syncTabbedRuntimeModels || syncRuntimeModels)(targetRuntime);
+        syncNotice = syncResult.summary;
+      }
+      const effectiveTab = resolvePostSyncRequestedTab(syncResult, modelPicker.tab);
+      const picker = buildPickerCard(effectiveTab, syncNotice, syncResult);
+      const baseResponse = handleModelCommand({
+        ...options,
+        args: parsedRuntime.runtime ? `--runtime ${parsedRuntime.runtime}` : '',
+      });
+      const response = syncNotice ? `${syncNotice}\n\n${baseResponse}` : baseResponse;
+      return picker ? { response, richCard: picker.card } : { response };
+    }
+    const response = handleModelCommand(options);
+    if (options.msg.callbackData) {
+      const picker = buildPickerCard();
+      return picker ? { response, richCard: picker.card } : { response };
+    }
+    return { response };
   }
   const pickerRequest = parseCursorModelPickerArgs(effectiveArgs);
   if (targetRuntime !== 'cursor') {

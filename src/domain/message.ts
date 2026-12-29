@@ -225,6 +225,8 @@ export interface OutboundRichCard {
   };
   footer?: string[];
   selects?: OutboundCardActionSelect[];
+  tabLabel?: string;
+  tabs?: OutboundCardActionButton[];
   actions?: OutboundCardActionButton[][];
   template?: 'blue' | 'wathet' | 'turquoise' | 'green' | 'yellow' | 'orange' | 'red' | 'carmine' | 'violet' | 'purple' | 'indigo' | 'grey';
   maxSections?: number;

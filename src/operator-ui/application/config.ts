@@ -31,9 +31,6 @@ import {
 import { listSelectableCodexModels, readConfiguredCodexModel } from '../../runtime/codex/models.js';
 import { readDefaultsConfig, resolveConfigPaths } from '../../configuration/sources.js';
 
-const availableCodexModels = listSelectableCodexModels();
-const availableCodexModelSlugs = new Set(availableCodexModels.map((model) => model.slug));
-
 function hasPayloadKey(payload: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(payload, key);
 }
@@ -148,6 +145,7 @@ export function parseUiConfigPayload(
   payload: Record<string, unknown>,
   currentCodexModel = '',
 ): UiConfigPayload {
+  const availableCodexModelSlugs = new Set(listSelectableCodexModels().map((model) => model.slug));
   return uiConfigPayloadSchema.extend({
     defaultModel: optionalString().refine(
       (value) => (
@@ -178,7 +176,7 @@ export function configV2ToPayload(config: ConfigV2, presentation: UiConfigPresen
     defaultProviderInherited,
     defaultProviderDefaultValue: presentation.defaultProviderDefaultValue || '',
     codexDefaultModel: readConfiguredCodexModel() || '',
-    availableModels: availableCodexModels,
+    availableModels: listSelectableCodexModels(),
     defaultMode: config.runtime.codex.yoloMode === 'on' || config.runtime.codex.yoloMode === 'yolo' ? 'yolo' : 'normal',
     codexSkipGitRepoCheck: config.runtime.codex.skipGitRepoCheck === true,
     codexSandboxMode: config.runtime.codex.sandboxMode || 'workspace-write',

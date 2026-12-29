@@ -86,6 +86,10 @@ import {
   normalizeReasoningEffort,
   normalizeSandboxMode,
 } from '../../runtime/options.js';
+import {
+  createModelCatalogRefreshScheduler,
+  type ModelCatalogRefreshScheduler,
+} from '../../runtime/model-catalog-scheduler.js';
 import { buildDoctorPromptFromLogs } from '../diagnostics/doctor.js';
 import {
   resolveCommandAlias,
@@ -1910,6 +1914,7 @@ interface BridgeManagerState extends BridgeAdapterRuntimeState, BridgeInteractiv
   thenSessionWakeups: Map<string, NodeJS.Timeout>;
   autoStartChecked: boolean;
   dailyVersionUpdateRuntime: DailyVersionUpdateRuntime | null;
+  modelCatalogScheduler: ModelCatalogRefreshScheduler | null;
 }
 
 interface EveryTaskRuntimeState {
@@ -1960,6 +1965,7 @@ function getState(): BridgeManagerState {
       sessionLocks: new Map(),
       autoStartChecked: false,
       dailyVersionUpdateRuntime: null,
+      modelCatalogScheduler: null,
     };
   }
   // Backfill sessionLocks for states created before this field existed
@@ -3584,6 +3590,9 @@ export async function start(): Promise<void> {
   startPersistedEveryTasks();
   startPersistedThenTasks();
   startPersistedConditionMonitors();
+  state.modelCatalogScheduler?.stop();
+  state.modelCatalogScheduler = createModelCatalogRefreshScheduler();
+  state.modelCatalogScheduler.start();
 
   console.log(`[bridge-manager] Bridge started with ${startedCount} adapter(s)`);
   void runStartupNotificationFlow().catch((err) => {
@@ -3617,6 +3626,10 @@ export async function stop(): Promise<void> {
   if (state.claudeMirrorWakeTimer) {
     clearTimeout(state.claudeMirrorWakeTimer);
     state.claudeMirrorWakeTimer = null;
+  }
+  if (state.modelCatalogScheduler) {
+    state.modelCatalogScheduler.stop();
+    state.modelCatalogScheduler = null;
   }
 
   // Abort all event loops
@@ -6734,6 +6747,10 @@ function resetStateForTests(): void {
   state.cursorMirrorSyncInFlight = false;
   state.zcodeMirrorSyncInFlight = false;
   state.dailyVersionUpdateRuntime = null;
+  if (state.modelCatalogScheduler) {
+    state.modelCatalogScheduler.stop();
+    state.modelCatalogScheduler = null;
+  }
   if (state.reconcileTimer) {
     clearInterval(state.reconcileTimer);
     state.reconcileTimer = null;
